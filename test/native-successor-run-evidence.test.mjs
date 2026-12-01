@@ -51,12 +51,18 @@ test('installed-volume qualification dependencies are pinned and required',()=>{
     'packages/deployment/tests/test_local_https_named_volume.py',
     'packages/deployment/tests/fixtures/sqlite-image-conformance/Dockerfile',
     'packages/deployment/tests/fixtures/sqlite-image-conformance/maintenance.py',
-    'packages/deployment/src/project_forge_deployment/box_platform_assets.py'
+    'packages/deployment/src/project_forge_deployment/box_platform_assets.py',
+    ...['__init__','local_https_auth','errors','local_extensions','local_runtime','local_spec',
+      'profiles','app_runtime','app_runtime_remote','box_platform','box_platform_remote',
+      'ssh','keys','security'].map(name=>`packages/deployment/src/project_forge_deployment/${name}.py`)
   ]) {
     assert.ok(REQUIRED_CODE_PATHS.includes(path));
     const x=fixture();
     delete x.code[path];
     assert.throws(()=>verifySuccessorRunEvidence(x));
+    const changed=fixture();
+    changed.code[path].sha='0'.repeat(40);
+    assert.throws(()=>verifySuccessorRunEvidence(changed));
   }
 });
 test('extract one exact final proof block without treating command echoes as proof',()=>{

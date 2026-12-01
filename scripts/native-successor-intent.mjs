@@ -62,6 +62,8 @@ export function composeSuccessorIntent({selection,prior,observed,evidence,source
       manifestSha256:selection.manifestSha256,componentDigests:observed.componentDigests,
       coreVersion:observed.coreVersion}
   });
+  const [major,minor,patch]=selection.version.split('.').map(Number);
+  const volumeProofRequired=major>4||(major===4&&(minor>36||(minor===36&&patch>=6)));
   // Compare the exact success proof from the selected private run, not a
   // candidate's self-declared authority. The protected caller binds its origin.
   need(equal(sourceProof,{
@@ -72,7 +74,9 @@ export function composeSuccessorIntent({selection,prior,observed,evidence,source
     changedComponents:comparison.changedComponents,components:evidence.components,
     reproducibleArchive:true,disposableAllComponents:true,disposableGeneratedConsumers:true,
     previousAcceptanceAuthenticatedHere:false,releaseAuthorized:false,published:false,
-    productionAuthorized:false,sourceOwnershipTransferred:false
+    productionAuthorized:false,sourceOwnershipTransferred:false,
+    ...(volumeProofRequired?{installedLocalHttpsVolumeProof:
+      comparison.changedComponents.includes('deployment')?'passed':'not-required'}:{})
   }),'Exact source qualification proof differs');
   const intent=constructNativeIntent({
     package:{name:'@mriekki/project-forge',version:selection.version},

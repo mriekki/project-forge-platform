@@ -34,7 +34,21 @@ export const REQUIRED_CODE_PATHS=Object.freeze([
   'packages/deployment/tests/test_local_https_named_volume.py',
   'packages/deployment/tests/fixtures/sqlite-image-conformance/Dockerfile',
   'packages/deployment/tests/fixtures/sqlite-image-conformance/maintenance.py',
-  'packages/deployment/src/project_forge_deployment/box_platform_assets.py'
+  'packages/deployment/src/project_forge_deployment/box_platform_assets.py',
+  'packages/deployment/src/project_forge_deployment/__init__.py',
+  'packages/deployment/src/project_forge_deployment/local_https_auth.py',
+  'packages/deployment/src/project_forge_deployment/errors.py',
+  'packages/deployment/src/project_forge_deployment/local_extensions.py',
+  'packages/deployment/src/project_forge_deployment/local_runtime.py',
+  'packages/deployment/src/project_forge_deployment/local_spec.py',
+  'packages/deployment/src/project_forge_deployment/profiles.py',
+  'packages/deployment/src/project_forge_deployment/app_runtime.py',
+  'packages/deployment/src/project_forge_deployment/app_runtime_remote.py',
+  'packages/deployment/src/project_forge_deployment/box_platform.py',
+  'packages/deployment/src/project_forge_deployment/box_platform_remote.py',
+  'packages/deployment/src/project_forge_deployment/ssh.py',
+  'packages/deployment/src/project_forge_deployment/keys.py',
+  'packages/deployment/src/project_forge_deployment/security.py'
 ]);
 export const REQUIRED_STEPS=Object.freeze([
   'Checkout exact event main source',

@@ -31,7 +31,21 @@ const pins=Object.freeze({
   "packages/deployment/tests/test_local_https_named_volume.py": "cb75071c9afd3db2f048642e032e82db4e67769c",
   "packages/deployment/tests/fixtures/sqlite-image-conformance/Dockerfile": "76c9b7dbeaa8b1f3156f0e8323cb4c7eaa44a711",
   "packages/deployment/tests/fixtures/sqlite-image-conformance/maintenance.py": "3bdf6393484e2a78c3fa2a91f89f66ba988266ac",
-  "packages/deployment/src/project_forge_deployment/box_platform_assets.py": "badb6aa2067eeafe13d21a0f3d94b60ec0044711"
+  "packages/deployment/src/project_forge_deployment/box_platform_assets.py": "badb6aa2067eeafe13d21a0f3d94b60ec0044711",
+  "packages/deployment/src/project_forge_deployment/__init__.py": "d8f6a541094c084f6dd1fc12c9fdd3772032db46",
+  "packages/deployment/src/project_forge_deployment/local_https_auth.py": "a6d72ed02535eef8cf26341d844b9304ed804cf4",
+  "packages/deployment/src/project_forge_deployment/errors.py": "c8bdf7174b4c1ed4bcd6d1051cd9bf6e1b06398b",
+  "packages/deployment/src/project_forge_deployment/local_extensions.py": "d3ace5e8c9ac5ab4f908ad89a0e9e01f84cb0542",
+  "packages/deployment/src/project_forge_deployment/local_runtime.py": "78287e25c12dce1e9157dcafa247e36906d7c6a1",
+  "packages/deployment/src/project_forge_deployment/local_spec.py": "9b7ac49f5d831de9ff308debde7b9eed1ddb60fa",
+  "packages/deployment/src/project_forge_deployment/profiles.py": "862667685d02b93b130e140d6769e543b4615177",
+  "packages/deployment/src/project_forge_deployment/app_runtime.py": "bdc8a763079476475251f750c9229f1fecca5be0",
+  "packages/deployment/src/project_forge_deployment/app_runtime_remote.py": "15484f776042ebea4e3637f47b72ed392a9d0cbc",
+  "packages/deployment/src/project_forge_deployment/box_platform.py": "d4b57e21fba0de4d9ee149c2c044fc284e19dfcc",
+  "packages/deployment/src/project_forge_deployment/box_platform_remote.py": "11cc01413f67d45f82a84b738aaec187125a8fd9",
+  "packages/deployment/src/project_forge_deployment/ssh.py": "b329d10f8b4b3784bdfe69d219b64a8772a7d3b0",
+  "packages/deployment/src/project_forge_deployment/keys.py": "ec6bdac4f01bafae794c5d69a6ffc2bf7527c1a8",
+  "packages/deployment/src/project_forge_deployment/security.py": "88032808024fa87d948a129ee8bcf2aa811ee6ac"
 });
 const title='[project-forge-native-successor-preview]';
 const sha=/^[0-9a-f]{40}$/;

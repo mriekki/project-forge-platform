@@ -240,10 +240,10 @@ test('stable candidate verifier refuses rehearsal/private and inconsistent archi
 import {composeSuccessorIntent} from '../scripts/native-successor-intent.mjs';
 import {classifyNativeIntentRecovery} from '../scripts/native-source-receipt.mjs';
 
-function successorFixture(changed=true, changedComponent='feedback') {
+function successorFixture(changed=true, changedComponent='feedback', version='4.36.1') {
   const predecessor=fixture(()=>{},true);
   const receipt=JSON.parse(predecessor.receiptBytes);
-  const version='4.36.1', sourceCommit='d'.repeat(40);
+  const sourceCommit='d'.repeat(40);
   const ids=Object.keys(receipt.components).sort();
   const old=Object.fromEntries(ids.map(id=>{
     const {version:ignored,...rest}=receipt.components[id];return [id,rest];
@@ -335,6 +335,22 @@ test('successor intent refuses stale, altered, incomplete and independently mism
     x=>x.observed.manifestBytes[0]^=1,
     x=>x.selection.releaseAuthorized=true
   ]) {const input=successorFixture();mutate(input);assert.throws(()=>composeSuccessorIntent(input));}
+});
+test('successor intent requires installed-volume proof for new releases without changing historical proofs',()=>{
+  const changed=successorFixture(true,'deployment','4.36.6');
+  changed.sourceProof.installedLocalHttpsVolumeProof='passed';
+  assert.deepEqual(composeSuccessorIntent(changed).changedComponents,['deployment']);
+  const unchanged=successorFixture(false,'feedback','4.36.6');
+  unchanged.sourceProof.installedLocalHttpsVolumeProof='not-required';
+  assert.deepEqual(composeSuccessorIntent(unchanged).changedComponents,[]);
+  for(const [fixture,value] of [
+    [successorFixture(true,'deployment','4.36.6'),undefined],
+    [successorFixture(true,'deployment','4.36.6'),'not-required'],
+    [successorFixture(false,'feedback','4.36.6'),'passed']
+  ]) {
+    if(value!==undefined) fixture.sourceProof.installedLocalHttpsVolumeProof=value;
+    assert.throws(()=>composeSuccessorIntent(fixture));
+  }
 });
 
 import {verifyPreview} from '../scripts/native-successor-admission-preview.mjs';
