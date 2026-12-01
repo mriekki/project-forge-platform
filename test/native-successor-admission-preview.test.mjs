@@ -5,6 +5,7 @@ import {execFileSync, spawnSync} from 'node:child_process';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {resolveSuccessorPreview} from '../scripts/native-successor-admission-preview.mjs';
+import {REQUIRED_CODE_PATHS} from '../scripts/native-successor-run-evidence.mjs';
 const r={sourceCommit:'a'.repeat(40),workflowRunId:123,runAttempt:1,previousVersion:'4.36.0',
   previousReceiptSha256:'b'.repeat(64),version:'4.36.1',manifestSha256:'c'.repeat(64),candidateSha256:'d'.repeat(64)};
 function event(){return {action:'opened',sender:{login:'owner'},issue:{
@@ -112,4 +113,24 @@ test('successor witness is encoded before GitHub log masking and never logged as
  assert.match(finalize,/PROJECT_FORGE_SUCCESSOR_ADMISSION_WITNESS_END/);
  assert.match(finalize,/Buffer\.from\(JSON\.stringify\(witness\),'utf8'\)\.toString\('base64url'\)/);
  assert.doesNotMatch(finalize,/console\.log\(JSON\.stringify\(witness\)\)/);
+});
+
+test('admission pin inventory matches exact reviewed relocation harness and retains HTTPS proof',()=>{
+  const script=fs.readFileSync(new URL('../scripts/native-successor-admission-preview.mjs',import.meta.url),'utf8');
+  const match=script.match(/const pins=Object\.freeze\(\{([\s\S]*?)\}\);/);
+  assert.ok(match);
+  const pins=JSON.parse('{'+match[1]+'}');
+  assert.deepEqual(Object.keys(pins).sort(),[...REQUIRED_CODE_PATHS].sort());
+  const changed={
+    '.github/workflows/native-successor-main-qualification.yml':'59c55d448bbc55e9d56530add32a1d9f5a5141a7',
+    'tests/release/generated_consumer_selected_proof.py':'4a1228cea6300f7372b5fc4a6e2a571989857e66',
+    'tools/shared/verify_bootstrap_relocation.py':'14b9734ff7ed181225cd1d7ceb5afcb1d61fbf66',
+    'evidence/migration/bootstrap-accepted-40999197.json':'31f8c3175e2353d6db770d7703d7daec95c21e29',
+    'tests/migration/test_bootstrap_relocation.py':'6f397973ec6996f1dc423ade56a2b3b4d34055c9',
+    'tools/shared/verify_current_main_snapshot.py':'48158c418c4dacdd39206a5d8a068995d76f954b',
+    'tools/npm/qualify_native_successor.py':'548e2eb18de91cfc1974edef2925ec4062f997c1',
+    'packages/deployment/tests/test_local_https_named_volume.py':'cb75071c9afd3db2f048642e032e82db4e67769c'
+  };
+  for(const [path,sha] of Object.entries(changed)) assert.equal(pins[path],sha);
+  assert.ok(Object.values(pins).every(sha=>/^[0-9a-f]{40}$/.test(sha)));
 });
