@@ -60,6 +60,101 @@ jobs:
       - name: Diagnose alignment on the exact Node 24 runtime (EVIDENCE ONLY)
         if: matrix.node == '24'
         run: node scripts/evidence-260-alignment-diagnostic.mjs
+      - name: Checkout exact merged main for read-only stable audit (EVIDENCE ONLY)
+        if: matrix.node == '24'
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: 98c76fd048c0427bfb156e25f3c3698ae65601f3
+          path: exact-main-health
+          persist-credentials: false
+      - name: Run exact merged-main stable audit body without incident writes (EVIDENCE ONLY)
+        if: matrix.node == '24'
+        working-directory: exact-main-health
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD)" = '98c76fd048c0427bfb156e25f3c3698ae65601f3'
+          npm ci
+          set -euo pipefail
+
+          npm test
+          node scripts/check-chatgpt-contract-alignment.mjs
+
+          node --input-type=module <<'NODE'
+          import { createHash } from 'node:crypto';
+          import { readFileSync } from 'node:fs';
+
+          const descriptorUrl = 'https://raw.githubusercontent.com/mriekki/project-forge-platform/main/chatgpt/current.json';
+          const platformBaseUrl = 'https://raw.githubusercontent.com/mriekki/project-forge-platform/main/';
+
+          async function fetchBytes(url) {
+            const response = await fetch(url, {
+              headers: {
+                'cache-control': 'no-cache',
+                'user-agent': 'project-forge-stable-health'
+              }
+            });
+            if (!response.ok) {
+              throw new Error(`HTTP ${response.status} fetching ${url}`);
+            }
+            return Buffer.from(await response.arrayBuffer());
+          }
+
+          const localDescriptor = readFileSync('chatgpt/current.json');
+          const liveDescriptorBytes = await fetchBytes(descriptorUrl);
+          if (!liveDescriptorBytes.equals(localDescriptor)) {
+            throw new Error('Live stable descriptor does not match checked-out main');
+          }
+
+          const descriptor = JSON.parse(liveDescriptorBytes.toString('utf8'));
+          if (descriptor.schemaVersion !== 1 || descriptor.channel !== 'stable') {
+            throw new Error('Live stable descriptor identity is invalid');
+          }
+          if (descriptor.controlPlane?.repository !== 'mriekki/project-forge-control-plane') {
+            throw new Error('Live stable descriptor points at an unexpected Control Plane');
+          }
+          if (descriptor.bootstrapUrl !== descriptorUrl) {
+            throw new Error('Live stable descriptor bootstrapUrl is not canonical');
+          }
+          if (!Array.isArray(descriptor.documents) || descriptor.documents.length === 0) {
+            throw new Error('Live stable descriptor has no immutable document set');
+          }
+
+          for (const document of descriptor.documents) {
+            if (typeof document?.path !== 'string' || !/^[0-9a-f]{64}$/.test(document?.sha256 ?? '')) {
+              throw new Error('Live stable descriptor contains an invalid document pin');
+            }
+            const bytes = await fetchBytes(platformBaseUrl + document.path);
+            const digest = createHash('sha256').update(bytes).digest('hex');
+            if (digest !== document.sha256) {
+              throw new Error(`Live immutable contract hash mismatch: ${document.path}`);
+            }
+          }
+
+          const policyUrl = descriptor.controlPlane?.invitationPolicyUrl;
+          if (typeof policyUrl !== 'string' || !policyUrl.startsWith('https://')) {
+            throw new Error('Live stable descriptor has no HTTPS invitation policy URL');
+          }
+          const policy = JSON.parse((await fetchBytes(policyUrl)).toString('utf8'));
+          if (policy.schemaVersion !== 1 || !Number.isInteger(policy.expiryDays) || policy.expiryDays < 1) {
+            throw new Error('Live invitation policy is unavailable or invalid');
+          }
+
+          console.log(`Live stable contract v${descriptor.contractVersion}: verified`);
+          console.log(`Live invitation policy: verified (${policy.expiryDays} days)`);
+          NODE
+
+          PACKAGE="$(node -p "require('./chatgpt/current.json').generation.package")"
+          VERSION="$(node -p "require('./chatgpt/current.json').generation.packageVersion")"
+          ACTUAL_VERSION="$(npm view "${PACKAGE}@${VERSION}" version)"
+          test "$ACTUAL_VERSION" = "$VERSION"
+
+          SMOKE_ROOT="$(mktemp -d)"
+          trap 'rm -rf "$SMOKE_ROOT"' EXIT
+          cd "$SMOKE_ROOT"
+          ACTUAL_CLI="$(npx --yes "${PACKAGE}@${VERSION}" version)"
+          test "$ACTUAL_CLI" = "${PACKAGE} ${VERSION}"
+
+          echo "Stable package ${PACKAGE}@${VERSION}: registry and neutral CLI smoke verified"
       - name: Check pinned npm 11 successor publisher configuration (NO PUBLISH)
         if: matrix.node == '22'
         shell: bash
