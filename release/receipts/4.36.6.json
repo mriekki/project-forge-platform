@@ -1,0 +1,72 @@
+{
+  "schemaVersion": 2,
+  "kind": "project-forge-native-source-release",
+  "package": {
+    "name": "@mriekki/project-forge",
+    "version": "4.36.6"
+  },
+  "platformSource": "e3e8a7d357888cbfe9b7b4f1c3fcb591c29aed68",
+  "source": {
+    "mode": "native-monorepo",
+    "commit": "10f72904d3011cbbac8288450e4f813590361e4c",
+    "previousVersion": "4.36.5",
+    "previousReceiptSha256": "6adb74a479f68c4bc73a04e2cc686e7d390ebad78c8aaebe728e32811a0abdfb",
+    "manifestSha256": "723d763910d900d8b11e2f80cb722a7c03f1889df4792c5a0f6290df95858e7d",
+    "qualificationEvent": "issues"
+  },
+  "components": {
+    "authentication": {
+      "revision": "91427346012dbb86c596ba831abcf6eb5a9f365a",
+      "revisionKind": "private-monorepo-git-commit",
+      "mappedInputSha256": "ea4722591bc5ce7169c59c0a1991fa635765e4f766ff53807ad9ffcead0f0eaa"
+    },
+    "core": {
+      "revision": "10f72904d3011cbbac8288450e4f813590361e4c",
+      "revisionKind": "private-monorepo-git-commit",
+      "mappedInputSha256": "c045f37ace3e4c730738782b248d645d66c432139632e483f246ab944f9b3782",
+      "version": "4.5.1"
+    },
+    "deployment": {
+      "revision": "10f72904d3011cbbac8288450e4f813590361e4c",
+      "revisionKind": "private-monorepo-git-commit",
+      "mappedInputSha256": "293a4e9e68aa3829b782e9cf9b2bdc061537411503f7d36f9e2785bc9b5c10aa"
+    },
+    "feedback": {
+      "revision": "2398264365b45b41da572621acf85e22a1bd8a5a",
+      "revisionKind": "original-owner-git-commit",
+      "mappedInputSha256": "9ee84df20e1ce0fd7d26453eb738d709b925e7e3014e6a3535d5bc242a10aa04"
+    },
+    "release-notes": {
+      "revision": "d752769c7633797e09955ef3377fa1997f9a1114",
+      "revisionKind": "original-owner-git-commit",
+      "mappedInputSha256": "1d74e7dc4004df8d9bfe3ec0936dfa314c02519bfe2be48f0278c9e19c74d2a8"
+    }
+  },
+  "ci": {
+    "nativeSourceMain": {
+      "result": "success",
+      "workflowRunId": 46560977463,
+      "runAttempt": 1
+    },
+    "platformMain": {
+      "result": "success",
+      "workflowRunId": 46566236766,
+      "runAttempt": 1
+    }
+  },
+  "artifact": {
+    "releaseCandidateSha256": "3c241446e33a78518e97a88a897d9ecdde4bce3c5fe6f9819eab366dfd9f79a5",
+    "registryShasum": "181103335baaf5e2cbe5de2a1ecf0f496d93b356"
+  },
+  "publication": {
+    "publishedAt": "2026-12-01T03:19:08Z",
+    "workflowRunId": 46566389086,
+    "publisher": "github-oidc",
+    "registryIdentity": "verified",
+    "neutralNpxSmoke": "verified",
+    "provenance": {
+      "signed": true,
+      "transparencyLogUrl": "https://search.sigstore.dev/?logIndex=4193908863"
+    }
+  }
+}
