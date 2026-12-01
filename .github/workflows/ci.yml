@@ -57,6 +57,9 @@ jobs:
           else
             node scripts/check-optional-generation-policy.mjs
           fi
+      - name: Diagnose alignment on the exact Node 24 runtime (EVIDENCE ONLY)
+        if: matrix.node == '24'
+        run: node scripts/evidence-260-alignment-diagnostic.mjs
       - name: Check pinned npm 11 successor publisher configuration (NO PUBLISH)
         if: matrix.node == '22'
         shell: bash
