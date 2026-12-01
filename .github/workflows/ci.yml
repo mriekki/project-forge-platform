@@ -41,6 +41,22 @@ jobs:
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: node scripts/validate-native-selection-pr.mjs
+      - name: Require exact Control Plane qualification of advertised stable profiles (NO PUBLISH)
+        if: matrix.node == '22'
+        shell: bash
+        env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            [[ "$PR_BASE_SHA" =~ ^[0-9a-f]{40}$ ]]
+            previous="$(mktemp)"
+            trap 'rm -f "$previous"' EXIT
+            git show "${PR_BASE_SHA}:chatgpt/current.json" > "$previous"
+            node scripts/check-optional-generation-policy.mjs --previous-descriptor "$previous"
+          else
+            node scripts/check-optional-generation-policy.mjs
+          fi
       - name: Check pinned npm 11 successor publisher configuration (NO PUBLISH)
         if: matrix.node == '22'
         shell: bash

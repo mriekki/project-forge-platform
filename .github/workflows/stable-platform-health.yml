@@ -133,7 +133,7 @@ jobs:
               `Platform commit: \`${context.sha}\``,
               `Workflow run: ${process.env.RUN_URL}`,
               '',
-              'The audit checks repository tests, stable descriptor/package alignment, live immutable contract hashes, invitation policy availability, exact npm package visibility, and a neutral exact-version CLI smoke.',
+              'The audit checks repository tests, stable descriptor/package alignment, live immutable contract hashes, exact Control Plane optional-profile qualification, invitation policy availability, exact npm package visibility, and a neutral exact-version CLI smoke.',
               '',
               'This issue is managed automatically and will be closed after a successful health run.',
             ].join('\n');
