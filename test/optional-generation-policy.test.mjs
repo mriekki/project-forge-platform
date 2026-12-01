@@ -15,7 +15,7 @@ const descriptor = (version = '4.36.6', advertised = profiles, rev = revision) =
 const tuples = (version = '4.36.6', rev = revision, ps = profiles) =>
   ps.map(profile => ({ bootstrapRevision: rev, packageVersion: version, profile }));
 const policy = (qualifiedProfiles = tuples()) => ({ schemaVersion: 2, qualifiedProfiles });
-const ref = sha => ({ ref: 'refs/heads/main', url: refUrl, object: { type: 'commit', sha,
+const ref = sha => ({ ref: 'refs/heads/main', url: 'https://api.github.com/repos/' + cp + '/git/refs/heads/main', object: { type: 'commit', sha,
   url: 'https://api.github.com/repos/' + cp + '/git/commits/' + sha } });
 const rawUrl = sha => 'https://raw.githubusercontent.com/' + cp + '/' + sha + '/config/optional-generation-approvals.json';
 
@@ -70,7 +70,7 @@ test('reject missing one/both tuples, wrong version/revision and invalid ads or 
     policy([{ ...tuples()[0], profile: 'unknown' }]), policy([null])]) {
     assert.throws(() => validateOptionalPolicy(descriptor(), p));
   }
-  for (const d of [descriptor('04.36.6'), descriptor('4.36.6', [profiles[0], profiles[0]]),
+  for (const d of [descriptor('04.36.6'), descriptor('4.36.6\n'), descriptor('4.36.6', [profiles[0], profiles[0]]),
     descriptor('4.36.6', ['greenfield-project']), descriptor('4.36.6', null),
     descriptor('4.36.6', profiles, 'A'.repeat(40))]) {
     assert.throws(() => validateOptionalPolicy(d, policy()));
