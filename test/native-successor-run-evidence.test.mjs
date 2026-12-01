@@ -46,6 +46,19 @@ test('reject stale main, wrong owner, wrong run, wrong job, unreviewed code and 
     x=>delete x.code[REQUIRED_CODE_PATHS[2]]
   ]) {const x=fixture();mutate(x);assert.throws(()=>verifySuccessorRunEvidence(x));}
 });
+test('installed-volume qualification dependencies are pinned and required',()=>{
+  for(const path of [
+    'packages/deployment/tests/test_local_https_named_volume.py',
+    'packages/deployment/tests/fixtures/sqlite-image-conformance/Dockerfile',
+    'packages/deployment/tests/fixtures/sqlite-image-conformance/maintenance.py',
+    'packages/deployment/src/project_forge_deployment/box_platform_assets.py'
+  ]) {
+    assert.ok(REQUIRED_CODE_PATHS.includes(path));
+    const x=fixture();
+    delete x.code[path];
+    assert.throws(()=>verifySuccessorRunEvidence(x));
+  }
+});
 test('extract one exact final proof block without treating command echoes as proof',()=>{
   const p={schemaVersion:1,kind:'project-forge-offline-native-successor-proof',
     releaseAuthorized:false,published:false,productionAuthorized:false};

@@ -240,7 +240,7 @@ test('stable candidate verifier refuses rehearsal/private and inconsistent archi
 import {composeSuccessorIntent} from '../scripts/native-successor-intent.mjs';
 import {classifyNativeIntentRecovery} from '../scripts/native-source-receipt.mjs';
 
-function successorFixture(changed=true) {
+function successorFixture(changed=true, changedComponent='feedback') {
   const predecessor=fixture(()=>{},true);
   const receipt=JSON.parse(predecessor.receiptBytes);
   const version='4.36.1', sourceCommit='d'.repeat(40);
@@ -249,7 +249,7 @@ function successorFixture(changed=true) {
     const {version:ignored,...rest}=receipt.components[id];return [id,rest];
   }));
   const next=structuredClone(old);
-  if(changed) next.feedback={revision:sourceCommit,revisionKind:'private-monorepo-git-commit',
+  if(changed) next[changedComponent]={revision:sourceCommit,revisionKind:'private-monorepo-git-commit',
     mappedInputSha256:'8'.repeat(64)};
   const componentDigests=Object.fromEntries(ids.map(id=>[id,next[id].mappedInputSha256]));
   const historicalSourceCommit='e'.repeat(40),shellTree='f'.repeat(40);
@@ -271,7 +271,7 @@ function successorFixture(changed=true) {
     candidateSha256:hash('sha256',candidate.archiveBytes),platformSource:'c'.repeat(40),
     qualificationEvent:'issues',nativeSourceMain:{result:'success',workflowRunId:40,runAttempt:1},
     platformMain:{result:'success',workflowRunId:41,runAttempt:1}};
-  const changedComponents=changed?['feedback']:[];
+  const changedComponents=changed?[changedComponent]:[];
   const evidence={schemaVersion:2,kind:'project-forge-native-stable-candidate-evidence',
     sourceCommit,manifestSha256:selection.manifestSha256,packageVersion:version,components:next,
     changedComponents,previousVersion:selection.previousVersion,previousReceiptSha256:selection.previousReceiptSha256,
@@ -339,8 +339,10 @@ test('successor intent refuses stale, altered, incomplete and independently mism
 
 import {verifyPreview} from '../scripts/native-successor-admission-preview.mjs';
 
-function previewFixture(changed=true) {
-  const x=successorFixture(changed);
+function previewFixture(changed=true, changedComponent='feedback') {
+  const x=successorFixture(changed,changedComponent);
+  x.sourceProof.installedLocalHttpsVolumeProof=
+    changed && changedComponent==='deployment'?'passed':'not-required';
   const {manifestBytes,sourceCommit,previousSourceCommit,historicalSourceCommit,shellTree,componentDigests,coreVersion}=x.observed;
   const {version,previousVersion,previousReceiptSha256,manifestSha256,candidateSha256}=x.selection;
   return {selection:{version,previousVersion,previousReceiptSha256,manifestSha256,candidateSha256,sourceCommit,
@@ -359,6 +361,21 @@ test('independent preview compares exact native predecessor, selection, assembly
       assert.equal(result[k],false);
   }
 });
+test('independent preview requires the correct installed-volume proof for deployment changes',()=>{
+  const changed=previewFixture(true,'deployment');
+  assert.deepEqual(verifyPreview(changed).changedComponents,['deployment']);
+  const unchanged=previewFixture(false);
+  assert.deepEqual(verifyPreview(unchanged).changedComponents,[]);
+  for(const [fixture,value] of [
+    [previewFixture(true,'deployment'),'not-required'],
+    [previewFixture(true,'deployment'),undefined],
+    [previewFixture(false),'passed']
+  ]) {
+    if(value===undefined) delete fixture.sourceProof.installedLocalHttpsVolumeProof;
+    else fixture.sourceProof.installedLocalHttpsVolumeProof=value;
+    assert.throws(()=>verifyPreview(fixture));
+  }
+});
 test('independent preview rejects mismatched predecessor, manifest, source proof or candidate archive',()=>{
   for(const mutate of [
     x=>x.prior.registry.dist.integrity='wrong',
@@ -369,6 +386,7 @@ test('independent preview rejects mismatched predecessor, manifest, source proof
     x=>x.evidence.releaseAuthorized=true,
     x=>x.sourceProof.disposableGeneratedConsumers=false,
     x=>x.sourceProof.candidateSha256='0'.repeat(64),
+    x=>x.sourceProof.unreviewedField=true,
     x=>x.archiveBytes[0]^=1
   ]){const x=previewFixture();mutate(x);assert.throws(()=>verifyPreview(x));}
 });

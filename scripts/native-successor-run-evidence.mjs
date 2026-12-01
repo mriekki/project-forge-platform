@@ -30,7 +30,11 @@ export const REQUIRED_CODE_PATHS=Object.freeze([
   'tools/npm/build_versioned_preview.py',
   'tools/release/native_revision_plan.py',
   'tools/release/plan_component_revisions.py',
-  'tests/release/generated_consumer_selected_proof.py'
+  'tests/release/generated_consumer_selected_proof.py',
+  'packages/deployment/tests/test_local_https_named_volume.py',
+  'packages/deployment/tests/fixtures/sqlite-image-conformance/Dockerfile',
+  'packages/deployment/tests/fixtures/sqlite-image-conformance/maintenance.py',
+  'packages/deployment/src/project_forge_deployment/box_platform_assets.py'
 ]);
 export const REQUIRED_STEPS=Object.freeze([
   'Checkout exact event main source',
