@@ -86,3 +86,38 @@ test('reviewed harness binds exact selected tree, run, predecessor and trace',()
  assert.throws(()=>verifyReviewedHarness(log+'\nPROJECT_FORGE_NATIVE_SUCCESSOR_HARNESS_BEGIN',h));
  assert.throws(()=>verifyReviewedHarness(log.replace('PROOF_BEGIN','UNREVIEWED'),h));
 });
+
+test('relocated Bootstrap requires current and historical proof plus exact new harness dependencies',()=>{
+  const relocation = [
+    'tools/shared/verify_bootstrap_relocation.py',
+    'evidence/migration/bootstrap-accepted-40999197.json',
+    'tests/migration/test_bootstrap_relocation.py',
+  ];
+  for (const path of relocation) {
+    assert.ok(REQUIRED_CODE_PATHS.includes(path));
+    const absent=fixture();
+    delete absent.code[path];
+    assert.throws(()=>verifySuccessorRunEvidence(absent));
+    const wrong=fixture();
+    wrong.code[path].sha='0'.repeat(40);
+    assert.throws(()=>verifySuccessorRunEvidence(wrong));
+    const unreviewed=fixture();
+    delete unreviewed.policy.codePins[path];
+    assert.throws(()=>verifySuccessorRunEvidence(unreviewed));
+  }
+  const old=fixture(), path=REQUIRED_CODE_PATHS[0];
+  old.policy.codePins[path]='59c55d448bbc55e9d56530add32a1d9f5a5141a7';
+  old.code[path].sha='feee1cdf8bd289e07b1cb0878588dedfcf10c154';
+  assert.throws(()=>verifySuccessorRunEvidence(old));
+  old.code[path].sha=old.policy.codePins[path];
+  assert.equal(verifySuccessorRunEvidence(old).releaseAuthorized,false);
+  const step='Verify accepted Bootstrap relocation and pinned historical imports';
+  assert.ok(REQUIRED_STEPS.includes(step));
+  for(const mutate of [
+    x=>{x.jobs.jobs[0].steps=x.jobs.jobs[0].steps.filter(s=>s.name!==step);},
+    x=>{x.jobs.jobs[0].steps.find(s=>s.name===step).conclusion='skipped';}
+  ]) {
+    const x=fixture();mutate(x);
+    assert.throws(()=>verifySuccessorRunEvidence(x));
+  }
+});

@@ -14,10 +14,13 @@ import {loadPackageData} from '../src/package-data.mjs';
 import {strictJson} from './strict-json.mjs';
 
 const pins=Object.freeze({
-  ".github/workflows/native-successor-main-qualification.yml": "feee1cdf8bd289e07b1cb0878588dedfcf10c154",
+  ".github/workflows/native-successor-main-qualification.yml": "59c55d448bbc55e9d56530add32a1d9f5a5141a7",
   "tools/release/resolve_successor_request.py": "de3ed44e85b848ffd463102843fd5847e34791ce",
   "tools/release/verify_main_identity.py": "a7919cce83e31c11b506594481837dad5c86c10e",
   "tools/shared/verify_current_main_snapshot.py": "48158c418c4dacdd39206a5d8a068995d76f954b",
+  "tools/shared/verify_bootstrap_relocation.py": "14b9734ff7ed181225cd1d7ceb5afcb1d61fbf66",
+  "evidence/migration/bootstrap-accepted-40999197.json": "31f8c3175e2353d6db770d7703d7daec95c21e29",
+  "tests/migration/test_bootstrap_relocation.py": "6f397973ec6996f1dc423ade56a2b3b4d34055c9",
   "tools/npm/qualify_native_successor.py": "548e2eb18de91cfc1974edef2925ec4062f997c1",
   "tools/npm/select_native_stable.py": "0bf0aeac8b2ca6e828cfd77a75df4b0aabca3b78",
   "tools/npm/assemble_selected_stable.py": "f60247c196271d01f1e33d9437e58a1fa7da4380",
@@ -27,7 +30,7 @@ const pins=Object.freeze({
   "tools/npm/build_versioned_preview.py": "be0e792bf9aa6bce49e6031cf7cd5740e876c997",
   "tools/release/native_revision_plan.py": "afa230b1a4961768be0d5e22a2ee14c953c290b7",
   "tools/release/plan_component_revisions.py": "3e93f443d4165b201a30c6aa717a9fa6f266ffae",
-  "tests/release/generated_consumer_selected_proof.py": "49eb45383f822eb2a742c8cd14f73dd6d75a4bf5",
+  "tests/release/generated_consumer_selected_proof.py": "4a1228cea6300f7372b5fc4a6e2a571989857e66",
   "packages/deployment/tests/test_local_https_named_volume.py": "cb75071c9afd3db2f048642e032e82db4e67769c",
   "packages/deployment/tests/fixtures/sqlite-image-conformance/Dockerfile": "76c9b7dbeaa8b1f3156f0e8323cb4c7eaa44a711",
   "packages/deployment/tests/fixtures/sqlite-image-conformance/maintenance.py": "3bdf6393484e2a78c3fa2a91f89f66ba988266ac",
