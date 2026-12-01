@@ -1,6 +1,6 @@
 # Project Forge Work Item Status
 
-This optional local VS Code extension decorates Project Forge work-item folders in the Explorer from repository evidence and provides read-only helpers for Project Forge human-review surfaces.
+This optional VS Code extension provides a read-only **Project Forge Work Items** view, decorates uniquely mapped local work-item folders, and provides read-only helpers for human-review surfaces. It supports the configured `local-docs` and `github-issues` models, including Issue-only Projects.
 
 ## Installation and activation
 
@@ -12,13 +12,15 @@ Installer status describes file placement only. `FILES PRESENT` does not prove t
 
 ## Work-item status
 
-- `●` — in progress, supported by the current work-item branch or an open pull request.
-- `✓` — complete, supported by a merged pull request to the repository default branch.
-- no badge — no status is asserted.
+Open **Project Forge Work Items** in the Explorer. Each workspace has its own read-only groups and diagnostics. Click an Issue or expand an item to open its verified linked specification or PR. No local folder is required for Issue-backed work.
 
-The status decoration is evidence-derived and non-authoritative. It does not rename or edit work-item folders/documents and does not maintain a second status database. It reads local Git state and, when available, GitHub CLI pull-request metadata. Project Forge's normal repository/PR/CI evidence remains authoritative.
+- `●` — active development evidence (current unambiguous work-item branch or open linked PR).
+- `✓` — Issue closed as completed in Issue mode; merged default-branch PR in local-docs mode. Neither is independent proof of acceptance, CI or deployment.
+- no badge — no execution status is asserted. Open does not imply ready; other/unknown closures are distinct; reopening clears completion.
 
-Use **Project Forge: Refresh Work Item Status** from the Command Palette to refresh immediately. The extension also refreshes periodically and when common local Git/work-item evidence changes.
+The extension reads local Git and explicit same-repository GitHub CLI evidence from the verified github.com origin, using the existing authenticated CLI. It does not rename or edit work-item folders/documents, mutate Issues or maintain a second status database. Unsupported remotes, unavailable CLI/auth/network, incomplete responses and mapping conflicts are reported rather than guessed. A refresh can take time for larger repositories; responses exceeding the bounded time/output budget are treated as unavailable.
+
+Use **Project Forge: Refresh Work Item Status** to refresh immediately, or **Project Forge: Work Item Diagnostics** to verify active host execution, source and evidence availability. The extension refreshes on focus, workspace/evidence changes and periodically. The installer still reports file placement only.
 
 ## Human review artifact helper
 

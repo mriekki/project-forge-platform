@@ -1,0 +1,24 @@
+{
+  "schemaVersion": 1,
+  "kind": "project-forge-reviewed-native-successor-selection",
+  "source": {
+    "sourceCommit": "10f72904d3011cbbac8288450e4f813590361e4c",
+    "workflowRunId": 46560977463,
+    "runAttempt": 1,
+    "previousVersion": "4.36.5",
+    "previousReceiptSha256": "6adb74a479f68c4bc73a04e2cc686e7d390ebad78c8aaebe728e32811a0abdfb",
+    "version": "4.36.6",
+    "manifestSha256": "723d763910d900d8b11e2f80cb722a7c03f1889df4792c5a0f6290df95858e7d",
+    "candidateSha256": "3c241446e33a78518e97a88a897d9ecdde4bce3c5fe6f9819eab366dfd9f79a5"
+  },
+  "preview": {
+    "platformCommit": "69c8e5014968053e4b1c783b019bb41d9cbca40d",
+    "workflowId": 426438852,
+    "runId": 46565196323,
+    "runAttempt": 1
+  },
+  "authorization": {
+    "issueNumber": 474,
+    "issueId": 6711368599
+  }
+}

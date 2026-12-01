@@ -48,7 +48,7 @@ From the repository root inspect only what is needed:
 - `SCAFFOLD_PLAN.json` when present;
 - `.github/project-forge-workspace.json` and Project Forge/component baselines when present;
 - `scripts/setup.ps1` on Windows or `scripts/setup.sh` on macOS/Linux; WSL2 is the supported generated Linux setup path;
-- `tools/project-forge-vscode/work-item-status/install.py` and `docs/work-items` when present;
+- `tools/project-forge-vscode/work-item-status/install.py`, configured work-item source and `docs/work-items` when present;
 - current Git branch/status/upstream evidence so setup does not overwrite unrelated work;
 - workstation-local setup/readiness evidence when present;
 - actual workstation OS/platform and machine-local identity needed to describe this workspace instance.
@@ -134,19 +134,19 @@ A temporary process `PATH` adjustment may prove a diagnosis but does not by itse
 
 Stop before destructive replacement, unrelated machine mutation, secret disclosure, or repair outside the declared setup contract.
 
-### Work-item Explorer decoration
+### Work-item editor view and Explorer decoration
 
-When `tools/project-forge-vscode/work-item-status/install.py` exists, treat the Project Forge-owned VS Code work-item status extension as routine workstation setup when local `docs/work-items` folders are present.
+When `tools/project-forge-vscode/work-item-status/install.py` exists, treat the Project Forge-owned VS Code work-item status extension as routine workstation setup when the workspace uses `github-issues` (including Issue-only Projects) or `local-docs` with local `docs/work-items` folders. Resolve the actual workspace source first; report invalid configuration rather than guessing.
 
-For `/setup status`, remain read-only. If `docs/work-items` exists, run:
+For `/setup status`, remain read-only. For either applicable work-item model, run:
 
 ```text
 python tools/project-forge-vscode/work-item-status/install.py status --json
 ```
 
-Report the returned state as the `Work-item Explorer` setup dimension. If `docs/work-items` does not exist, report `NOT APPLICABLE` and do not create a local work-item hierarchy merely to enable badges.
+Report the returned state as the `Work-item Explorer` setup dimension. If neither tracking model is applicable, report `NOT APPLICABLE`; do not create a local work-item hierarchy merely to enable badges. File presence is not activation; verify the actual host through **Project Forge: Work Item Diagnostics** when available.
 
-For normal `/setup` and `/setup local`, when `docs/work-items` exists, run the bounded Project Forge installer:
+For normal `/setup` and `/setup local`, when either tracking model is applicable, run the bounded Project Forge installer:
 
 ```text
 python tools/project-forge-vscode/work-item-status/install.py install --json
@@ -155,7 +155,7 @@ python tools/project-forge-vscode/work-item-status/install.py install --json
 This installation is already authorized by `/setup` as routine workstation preparation; do not require a second `/work-item-status enable` confirmation. The installer may replace older versions of this same Project Forge extension only and must not install unrelated extensions, alter Project files, or change Git/GitHub state.
 If the result has `reloadRequired: true`, tell the developer to reload VS Code once after setup. Do not repeatedly reinstall an already-ready version merely because the editor has not yet been reloaded.
 
-If a Project has local `docs/work-items` but the package-managed installer is absent, report:
+If the configured tracking model is applicable but the package-managed installer is absent, report:
 
 ```text
 PROJECT FORGE UPDATE NEEDED
@@ -235,6 +235,29 @@ Mount only project-owned local persistence as required. Verify the declared heal
 Only after applicable prerequisites, persistence, build/tests, runtime, and health checks pass should local readiness be recorded as ready.
 
 ### Optional local Auth HTTPS ingress (WSL2 + Docker Desktop)
+
+Before HTTPS runtime setup, distinguish persistence initialization from ordinary
+run/deploy/resume. A fresh local HTTPS Auth app-data volume is not initialized
+implicitly. If the Project supplies a reviewed maintenance contract, `/setup
+local` must present `https init-plan`, require `[LOCAL HTTPS AUTH INITIALIZE]`
+for `init-apply` with the reviewed `--plan-sha256`, and then verify `init-check`
+or runtime status using the same
+exact immutable image and app-data volume. Never run initialization or migration
+during `/run`, ordinary HTTPS apply, resume, or stop/start.
+For Projects opting into explicit initialization, carry
+`--require-persistence-initialization` on the HTTPS plan/apply commands; ordinary
+apply requires the reviewed deployment plan's `--plan-sha256` and refuses startup
+until the exact verified initialized volume is proven.
+
+An existing app-data volume with no exact initialization and key/recovery evidence
+is `PERSISTENCE BLOCKED`; do not reset it, recreate it, copy data, or invent a
+maintenance command. Repeat initialization is refused. Missing contracts, stale
+plans, image/volume drift, concurrent writers, interrupted initialization, or
+compatibility failure require exact Project-owned repair guidance. Use
+`init-reconcile` only with the same reviewed image and contract to recheck a
+provably completed initialization or recover a fresh owned volume when no
+maintenance operation began. For `fresh-owned`, review a new initialization
+plan before applying; never retry an uncertain initializer.
 
 Use the Deployment Kit's local HTTPS Auth runtime only when the approved
 Project requirements select the Auth Kit and the exact local app/image,

@@ -38,7 +38,7 @@ After opening/reloading the intended editor workspace:
 - [ ] `Coach` is discoverable when the workspace includes coaching.
 - [ ] expected Project Forge skills are discoverable, including `/start-work`, `/deliver`, and `/wait-what` when included by the distribution/capability set.
 - [ ] `/ux-review` is discoverable and agent-invoked `web-guidance` is available for relevant frontend work when included.
-- [ ] when local `docs/work-items` folders exist, the Project Forge Work Item Status extension is installed/updated by setup and its Explorer decoration is available after any requested one-time VS Code reload; otherwise this check is not applicable.
+- [ ] when the workspace uses `github-issues` or when local `docs/work-items` folders exist for `local-docs`, the Project Forge Work Item Status extension is installed/updated by setup and its work-item view is available after any requested one-time VS Code reload; verify actual host diagnostics and uniquely mapped Explorer decorations where local folders exist. Issue-only Projects require no local hierarchy; other workspaces are not applicable.
 - [ ] path-specific instructions are present when the workspace declares them.
 - [ ] path-specific instructions are recognized/applied for matching files when the host supports them.
 - [ ] the human controls the routine model/tier; the workspace does not silently pin or upgrade it.

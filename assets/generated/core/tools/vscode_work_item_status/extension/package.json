@@ -1,8 +1,8 @@
 {
   "name": "project-forge-work-item-status",
   "displayName": "Project Forge Work Item Status",
-  "description": "Shows evidence-backed Project Forge work-item status badges and provides read-only review-surface helpers in VS Code.",
-  "version": "0.3.0",
+  "description": "Read-only Project Forge work-item view and Explorer decorations for local documents or GitHub Issues, with review-surface helpers.",
+  "version": "0.4.0",
   "publisher": "project-forge",
   "license": "UNLICENSED",
   "engines": {
@@ -20,7 +20,11 @@
   "activationEvents": [
     "workspaceContains:docs/work-items/*",
     "onCommand:projectForge.openReviewArtifact",
-    "onLanguageModelTool:projectForge_openReviewArtifact"
+    "onLanguageModelTool:projectForge_openReviewArtifact",
+    "workspaceContains:.github/project-forge-workspace.json",
+    "onView:projectForge.workItems",
+    "onCommand:projectForge.refreshWorkItemStatus",
+    "onCommand:projectForge.workItemDiagnostics"
   ],
   "main": "./extension.js",
   "extensionKind": [
@@ -29,18 +33,23 @@
   "capabilities": {
     "untrustedWorkspaces": {
       "supported": false,
-      "description": "The extension reads local Git state and optional GitHub CLI pull-request evidence, and may open workspace review artifacts on explicit Project Forge commands."
+      "description": "Reads local Git state and optional authenticated GitHub Issue and PR evidence; opens exact workspace-contained review artifacts on explicit commands."
     }
   },
   "contributes": {
     "commands": [
       {
         "command": "projectForge.refreshWorkItemStatus",
-        "title": "Project Forge: Refresh Work Item Status"
+        "title": "Project Forge: Refresh Work Item Status",
+        "icon": "$(refresh)"
       },
       {
         "command": "projectForge.openReviewArtifact",
         "title": "Project Forge: Open Review Artifact"
+      },
+      {
+        "command": "projectForge.workItemDiagnostics",
+        "title": "Project Forge: Work Item Diagnostics"
       }
     ],
     "languageModelTools": [
@@ -65,6 +74,28 @@
           "additionalProperties": false
         }
       }
-    ]
+    ],
+    "views": {
+      "explorer": [
+        {
+          "id": "projectForge.workItems",
+          "name": "Project Forge Work Items"
+        }
+      ]
+    },
+    "menus": {
+      "view/title": [
+        {
+          "command": "projectForge.refreshWorkItemStatus",
+          "when": "view == projectForge.workItems",
+          "group": "navigation"
+        },
+        {
+          "command": "projectForge.workItemDiagnostics",
+          "when": "view == projectForge.workItems",
+          "group": "1_diagnostics"
+        }
+      ]
+    }
   }
 }

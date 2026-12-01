@@ -119,7 +119,75 @@ setfacl -m g::---,u:1654:r--,m::r-- <protected-host-file>
 
 Keep the parent directories private. The runtime checks access before applying
 the plan; if `setfacl` is unavailable, install the workstation's ACL tooling
-before retrying rather than broadening file permissions.
+before retrying rather than broadening file permissions. Some Docker Desktop
+bind-mount configurations do not propagate named-user ACLs into containers.
+If the preflight still fails, use a Project-owner-approved private file
+ownership or group-access arrangement that the container can actually read;
+do not make the secret world-readable.
+
+Explicit SQLite initialization is opt-in and separate from HTTPS deployment:
+
+```sh
+python tools/project-forge-deployment/project-forge-deploy.py local https init-plan \
+  --owner-repo <owner/repository> --environment <environment> --app-slug <slug> \
+  --image sha256:<64-hex-image-id> \
+  --maintenance-contract <reviewed-project-owned-contract.json>
+
+python tools/project-forge-deployment/project-forge-deploy.py local https init-apply \
+  --owner-repo <owner/repository> --environment <environment> --app-slug <slug> \
+  --image sha256:<64-hex-image-id> \
+  --maintenance-contract <reviewed-project-owned-contract.json> \
+  --plan-sha256 <reviewed-init-plan-sha256>
+
+python tools/project-forge-deployment/project-forge-deploy.py local https init-check \
+  --owner-repo <owner/repository> --environment <environment> --app-slug <slug> \
+  --image sha256:<64-hex-image-id> \
+  --maintenance-contract <reviewed-project-owned-contract.json>
+```
+
+`init-plan` is read-only. `init-check` uses a temporary read-only volume mount
+and records its operation in the local lifecycle state; it does not modify
+the database or key files. `init-apply` requires the separate
+`[LOCAL HTTPS AUTH INITIALIZE]` confirmation and binds the exact image ID,
+named volume identity, Docker engine and reviewed maintenance contract digest.
+Supply the `planSha256` from the reviewed `init-plan`; a changed plan requires
+fresh review and confirmation. Initialization requires Docker's default
+connection without `DOCKER_HOST`, `DOCKER_CONTEXT`, `DOCKER_CONFIG`,
+`DOCKER_TLS_VERIFY`, `DOCKER_CERT_PATH` or `DOCKER_API_VERSION` overrides.
+It never runs in ordinary HTTPS plan/apply/resume or `/run`. It refuses repeat
+initialization, existing unverified data, changed volumes/images, concurrent
+runtime writers and interrupted or stale plans. After a provably completed
+initialization, `init-reconcile` with the same image and contract can inspect
+and remove an exact interrupted maintenance container, then repeat only the
+read-only compatibility check under separate recovery confirmation. If
+the volume was created but the response was lost before any maintenance
+operation began, reconciliation may report `fresh-owned`. Review a new
+`init-plan` and confirm its digest before initialization; the fresh-volume
+preparation still refuses a nonempty volume. If initialization completion or
+container cleanup cannot be proved, preserve the volume for
+Project-owned repair; do not retry initialization. The Project-owned contract
+contains `contractVersion: 1`, a fixed `entrypoint`, `firstInstallArgs` and
+`compatibilityArgs` arrays, a `databaseFile` basename, `keysPath: "/data/keys"`,
+and `imageEnvironment`: the reviewed, exact non-secret `NAME=value` entries
+already baked into the image. Do not include secrets, shell commands, or
+provider/admin inputs. The compatibility command must genuinely read SQLite
+including any uncheckpointed WAL without creating or changing sidecars.
+The existing pinned Caddy image must already be available locally for
+fresh-volume preparation and key metadata inspection; the Kit does not
+pull it during initialization. Maintenance
+containers use no network, non-root UID/GID 1654:1654, a read-only rootfs and
+the exact `/data` named volume. Existing data, sidecars, Data Protection keys
+and recovery markers are preserved and must not be reset or copied by the Kit.
+Opted-in Projects add `--require-persistence-initialization` to normal HTTPS
+`plan` and `apply`, and supply the reviewed deployment plan's `planSha256` as
+`--plan-sha256` to `apply`. Ordinary runtime startup refuses until the exact
+verified initialization handoff is present. Resume also requires continuity of
+previously observed Data Protection key metadata; if continuity cannot be
+proved, preserve the volume and seek Project-owned recovery.
+The opt-in lifecycle uses a newer persistence-state schema. Rolling back the
+package does not authorize an older runtime to read or rewrite that state;
+preserve the volume and use a separately reviewed recovery procedure if the
+older tool refuses it.
 
 Trust operations are deliberately separate:
 
