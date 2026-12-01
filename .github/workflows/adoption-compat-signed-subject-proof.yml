@@ -1,0 +1,56 @@
+name: Adoption compatibility signed subject proof (NO ACTIVATION)
+on:
+  pull_request:
+    paths:
+      - 'scripts/adoption-compat-verify-subject.mjs'
+      - 'test/adoption-compat-verify-subject.test.mjs'
+      - '.github/workflows/adoption-compat-signed-subject-proof.yml'
+permissions:
+  contents: read
+jobs:
+  signed-prior-proof:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: '22'
+      - name: Verify actual prior signed archive with independently pinned official npm runtime
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          scratch="$(mktemp -d)"
+          trap 'rm -rf "$scratch"' EXIT
+          curl --fail --silent --show-error --max-time 60 --proto '=https' \
+            https://registry.npmjs.org/npm/-/npm-11.21.0.tgz > "$scratch/npm.tgz"
+          node -e 'const fs=require("node:fs"),c=require("node:crypto");if("sha512-"+c.createHash("sha512").update(fs.readFileSync(process.argv[1])).digest("base64")!=="sha512-Zov8KhamNneiLdELtj5YALtNmJW4L4fCLTzjfpzXG2w6MSHcf0UxgdlK5uloCuksWT+7mGUU7wi79cO6RqivPg==")process.exit(2)' "$scratch/npm.tgz"
+          python3 - "$scratch" <<'PY'
+          import pathlib,sys,tarfile
+          root=pathlib.Path(sys.argv[1])
+          with tarfile.open(root/'npm.tgz','r:gz') as tar:
+              seen=set()
+              members=tar.getmembers()
+              assert len(members)<50000 and sum(m.size for m in members)<128*1024*1024
+              for m in members:
+                  parts=m.name.split('/')
+                  assert parts[0]=='package' and all(p and p not in ('.','..') and '\\' not in p for p in parts)
+                  assert m.name.casefold() not in seen and (m.isfile() or m.isdir())
+                  seen.add(m.name.casefold())
+              tar.extractall(root/'runtime',filter='data')
+          PY
+          unset GH_TOKEN GITHUB_TOKEN NODE_AUTH_TOKEN NPM_TOKEN NODE_OPTIONS NODE_PATH
+          node --input-type=module - "$scratch/runtime/package" <<'NODE'
+          import fs from 'node:fs';
+          import {verifyPriorSignedSubject} from './scripts/adoption-compat-verify-subject.mjs';
+          const result=await verifyPriorSignedSubject({
+            receiptBytes:fs.readFileSync('release/receipts/4.36.6.json'),
+            receiptSha256:'f2ef303c1a4aaef79995cbf6801af526628b83dfb54be294e43f1c85883b4d2d',
+            version:'4.36.6',npmRoot:process.argv[2]
+          });
+          if(!result.archiveVerified||!result.certificateVerified||result.executionAuthorized||result.publicationRunVerified)process.exit(2);
+          console.log(JSON.stringify(result));
+          NODE
