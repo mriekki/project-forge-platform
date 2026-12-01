@@ -7,7 +7,7 @@ import {isDeepStrictEqual as equal} from 'node:util';
 import {pathToFileURL} from 'node:url';
 import {verifySuccessorRunEvidence,extractSuccessorProof,verifyReviewedHarness,REQUIRED_CODE_PATHS} from './native-successor-run-evidence.mjs';
 import {verifyPriorRegistryArchive,readReleaseArchiveProjection} from './prior-registry-archive.mjs';
-import {compareSuccessorEvidence} from './verify-native-successor-evidence.mjs';
+import {compareSuccessorEvidence,volumeProofProjection} from './verify-native-successor-evidence.mjs';
 import {validateNativeReceipt} from './native-source-receipt.mjs';
 import {verifyAssets} from './verify-assets.mjs';
 import {loadPackageData} from '../src/package-data.mjs';
@@ -202,7 +202,7 @@ export function verifyPreview({selection,prior,observed,manifestBytes,evidence,s
     changedComponents:match.changedComponents,components:evidence.components,reproducibleArchive:true,
     disposableAllComponents:true,disposableGeneratedConsumers:true,previousAcceptanceAuthenticatedHere:false,
     releaseAuthorized:false,published:false,productionAuthorized:false,sourceOwnershipTransferred:false,
-    installedLocalHttpsVolumeProof:match.changedComponents.includes('deployment')?'passed':'not-required'}),
+    ...volumeProofProjection(selection.version,match.changedComponents,sourceProof)}),
     'Exact private qualification proof differs from independent rebuild');
   return {result:'NATIVE_SUCCESSOR_PREVIEW_MATCH',version:selection.version,
     sourceCommit:selection.sourceCommit,manifestSha256:selection.manifestSha256,

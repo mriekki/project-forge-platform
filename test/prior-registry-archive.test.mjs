@@ -355,10 +355,7 @@ test('successor intent requires installed-volume proof for new releases without 
 
 import {verifyPreview} from '../scripts/native-successor-admission-preview.mjs';
 
-function previewFixture(changed=true, changedComponent='feedback') {
-  const x=successorFixture(changed,changedComponent);
-  x.sourceProof.installedLocalHttpsVolumeProof=
-    changed && changedComponent==='deployment'?'passed':'not-required';
+function previewFromSuccessor(x) {
   const {manifestBytes,sourceCommit,previousSourceCommit,historicalSourceCommit,shellTree,componentDigests,coreVersion}=x.observed;
   const {version,previousVersion,previousReceiptSha256,manifestSha256,candidateSha256}=x.selection;
   return {selection:{version,previousVersion,previousReceiptSha256,manifestSha256,candidateSha256,sourceCommit,
@@ -366,6 +363,29 @@ function previewFixture(changed=true, changedComponent='feedback') {
     prior:x.prior,manifestBytes,evidence:x.evidence,sourceProof:x.sourceProof,archiveBytes:x.rebuiltArchive,
     observed:{sourceCommit,previousSourceCommit,historicalSourceCommit,shellTree,componentDigests,coreVersion}};
 }
+function previewFixture(changed=true, changedComponent='feedback', version='4.36.1') {
+  const x=successorFixture(changed,changedComponent,version);
+  x.sourceProof.installedLocalHttpsVolumeProof=
+    changed && changedComponent==='deployment'?'passed':'not-required';
+  return previewFromSuccessor(x);
+}
+test('preview and intent apply the same historical and current proof schema',()=>{
+  for(const [version,changed,component,value,valid] of [
+    ['4.36.1',true,'feedback',undefined,true],
+    ['4.36.1',true,'feedback','not-required',true],
+    ['4.36.1',true,'feedback','passed',false],
+    ['4.36.6',true,'deployment','passed',true],
+    ['4.36.6',true,'deployment',undefined,false],
+    ['4.36.6',false,'feedback','not-required',true]
+  ]) {
+    const x=successorFixture(changed,component,version);
+    if(value!==undefined) x.sourceProof.installedLocalHttpsVolumeProof=value;
+    for(const verify of [()=>composeSuccessorIntent(x),()=>verifyPreview(previewFromSuccessor(x))]) {
+      if(valid) assert.doesNotThrow(verify);
+      else assert.throws(verify);
+    }
+  }
+});
 test('independent preview compares exact native predecessor, selection, assembly and source proof before a mirror exists',()=>{
   for(const changed of [true,false]){
     const x=previewFixture(changed);
@@ -378,14 +398,14 @@ test('independent preview compares exact native predecessor, selection, assembly
   }
 });
 test('independent preview requires the correct installed-volume proof for deployment changes',()=>{
-  const changed=previewFixture(true,'deployment');
+  const changed=previewFixture(true,'deployment','4.36.6');
   assert.deepEqual(verifyPreview(changed).changedComponents,['deployment']);
-  const unchanged=previewFixture(false);
+  const unchanged=previewFixture(false,'feedback','4.36.6');
   assert.deepEqual(verifyPreview(unchanged).changedComponents,[]);
   for(const [fixture,value] of [
-    [previewFixture(true,'deployment'),'not-required'],
-    [previewFixture(true,'deployment'),undefined],
-    [previewFixture(false),'passed']
+    [previewFixture(true,'deployment','4.36.6'),'not-required'],
+    [previewFixture(true,'deployment','4.36.6'),undefined],
+    [previewFixture(false,'feedback','4.36.6'),'passed']
   ]) {
     if(value===undefined) delete fixture.sourceProof.installedLocalHttpsVolumeProof;
     else fixture.sourceProof.installedLocalHttpsVolumeProof=value;

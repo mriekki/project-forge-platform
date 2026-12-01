@@ -7,7 +7,7 @@
 import {createHash} from 'node:crypto';
 import {isDeepStrictEqual as equal} from 'node:util';
 import {verifyPriorRegistryArchive,readReleaseArchiveProjection} from './prior-registry-archive.mjs';
-import {compareSuccessorEvidence} from './verify-native-successor-evidence.mjs';
+import {compareSuccessorEvidence,volumeProofProjection} from './verify-native-successor-evidence.mjs';
 import {validateNativeReceipt,constructNativeIntent} from './native-source-receipt.mjs';
 import {verifyNativeStableCandidate} from './native-stable-candidate-verifier.mjs';
 
@@ -62,8 +62,6 @@ export function composeSuccessorIntent({selection,prior,observed,evidence,source
       manifestSha256:selection.manifestSha256,componentDigests:observed.componentDigests,
       coreVersion:observed.coreVersion}
   });
-  const [major,minor,patch]=selection.version.split('.').map(Number);
-  const volumeProofRequired=major>4||(major===4&&(minor>36||(minor===36&&patch>=6)));
   // Compare the exact success proof from the selected private run, not a
   // candidate's self-declared authority. The protected caller binds its origin.
   need(equal(sourceProof,{
@@ -75,8 +73,7 @@ export function composeSuccessorIntent({selection,prior,observed,evidence,source
     reproducibleArchive:true,disposableAllComponents:true,disposableGeneratedConsumers:true,
     previousAcceptanceAuthenticatedHere:false,releaseAuthorized:false,published:false,
     productionAuthorized:false,sourceOwnershipTransferred:false,
-    ...(volumeProofRequired?{installedLocalHttpsVolumeProof:
-      comparison.changedComponents.includes('deployment')?'passed':'not-required'}:{})
+    ...volumeProofProjection(selection.version,comparison.changedComponents,sourceProof)
   }),'Exact source qualification proof differs');
   const intent=constructNativeIntent({
     package:{name:'@mriekki/project-forge',version:selection.version},
