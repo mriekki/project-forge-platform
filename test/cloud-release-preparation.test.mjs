@@ -59,7 +59,9 @@ test('release skill supports equivalent cloud and local preparation with optiona
   assert.match(skill, /local checkout dirtiness must not block cloud preparation/i);
   assert.match(skill, /End-to-end release authorization/);
   assert.match(skill, /Granular authorization/);
-  assert.match(skill, /bare `\/release-project-forge` invocation authorizes safe release-preparation mechanics but not npm publication/i);
+  assert.match(skill, /bare `\/release-project-forge` invocation is read-only unless a bounded action is authorized/i);
+  assert.match(skill, /Obtain explicit exact-candidate owner publication authorization and the dedicated one-use native authorization record/i);
+  assert.match(skill, /historical authorization modes above cannot supply native exact-candidate publication authorization/i);
   assert.match(skill, /cloud agent's GitHub connection is the live CI-evidence authority for changed private components/i);
   assert.match(skill, /changed.*component revision must have live green post-merge CI/i);
   assert.match(skill, /unchanged.*component revision.*validated durable receipt/i);
