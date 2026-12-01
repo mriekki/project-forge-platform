@@ -10,6 +10,8 @@ import http.client
 import ipaddress
 import json
 import os
+import re
+import selectors
 import shutil
 import ssl
 import stat
@@ -26,14 +28,15 @@ from .errors import DeploymentKitError
 from .local_extensions import snapshot_material
 from .local_runtime import _preflight_material
 from .local_spec import normalize_workstation_spec
-from .profiles import config_root
 
 LOCAL_HTTPS_AUTH_SCHEMA_VERSION = 1
+LOCAL_HTTPS_AUTH_PERSISTENCE_SCHEMA_VERSION = 2
 LOCAL_HTTPS_AUTH_DEPLOY_WRITE_PHRASE = "[LOCAL HTTPS AUTH DEPLOY]"
 LOCAL_HTTPS_AUTH_TRUST_WRITE_PHRASE = "[LOCAL HTTPS AUTH TRUST WRITE]"
 LOCAL_HTTPS_AUTH_TRUST_REMOVE_PHRASE = "[LOCAL HTTPS AUTH TRUST REMOVE]"
 LOCAL_HTTPS_AUTH_REMOVE_PHRASE = "[LOCAL HTTPS AUTH REMOVE]"
 LOCAL_HTTPS_AUTH_RECOVER_PHRASE = "[LOCAL HTTPS AUTH RECOVER]"
+LOCAL_HTTPS_AUTH_INITIALIZE_WRITE_PHRASE = "[LOCAL HTTPS AUTH INITIALIZE]"
 LOCAL_HTTPS_AUTH_PORT = 443
 LOCAL_HTTPS_AUTH_ORIGIN = "https://localhost"
 LOCAL_HTTPS_AUTH_SECRET_FILE = "/run/secrets/pf-google-client-secret"
@@ -67,12 +70,21 @@ class _LifecycleLockContention(DeploymentKitError):
     pass
 
 
-def _docker() -> str:
+def _docker(*, maintenance: bool = False) -> str:
     executable = shutil.which("docker")
     if not executable:
         raise DeploymentKitError("Local HTTPS Auth requires an available Docker CLI and engine.")
+    if maintenance:
+        context = _maintenance_run(executable, ["context", "show"], check=False)
+        if context.returncode != 0 or context.stdout.strip() != "default":
+            raise DeploymentKitError("Local HTTPS Auth requires the reviewed Docker Desktop 'default' context.")
+        completed = _maintenance_run(executable, ["info", "--format", "{{.OperatingSystem}}"], check=False)
+        if completed.returncode != 0 or "docker desktop" not in completed.stdout.lower():
+            raise DeploymentKitError("Local HTTPS Auth requires the reviewed Docker Desktop engine.")
+        return executable
     context = subprocess.run(
         [executable, "context", "show"],
+        stdin=subprocess.DEVNULL,
         text=True,
         encoding="utf-8",
         errors="replace",
@@ -83,6 +95,7 @@ def _docker() -> str:
         raise DeploymentKitError("Local HTTPS Auth requires the reviewed Docker Desktop 'default' context.")
     completed = subprocess.run(
         [executable, "info", "--format", "{{.OperatingSystem}}"],
+        stdin=subprocess.DEVNULL,
         text=True,
         encoding="utf-8",
         errors="replace",
@@ -101,6 +114,7 @@ def _docker() -> str:
 def _workspace_identity() -> str:
     completed = subprocess.run(
         ["git", "-C", str(Path.cwd()), "rev-parse", "--show-toplevel", "HEAD"],
+        stdin=subprocess.DEVNULL,
         text=True,
         encoding="utf-8",
         errors="replace",
@@ -114,8 +128,9 @@ def _workspace_identity() -> str:
     return hashlib.sha256(str(Path.cwd().resolve()).encode("utf-8")).hexdigest()
 
 
-def _docker_engine_identity(docker: str) -> str:
-    completed = _run(docker, ["info", "--format", "{{.ID}}"])
+def _docker_engine_identity(docker: str, *, maintenance: bool = False) -> str:
+    runner = _maintenance_run if maintenance else _run
+    completed = runner(docker, ["info", "--format", "{{.ID}}"])
     engine_id = completed.stdout.strip()
     if not engine_id:
         raise DeploymentKitError("Docker did not report the engine identity.")
@@ -125,6 +140,7 @@ def _docker_engine_identity(docker: str) -> str:
 def _run(docker: str, args: list[str], *, check: bool = True) -> subprocess.CompletedProcess[str]:
     completed = subprocess.run(
         [docker, *args],
+        stdin=subprocess.DEVNULL,
         text=True,
         encoding="utf-8",
         errors="replace",
@@ -137,7 +153,11 @@ def _run(docker: str, args: list[str], *, check: bool = True) -> subprocess.Comp
     return completed
 
 
-def _inspect(docker: str, resource_type: str, name: str) -> dict[str, Any] | None:
+def _inspect(
+    docker: str, resource_type: str, name: str, *, maintenance: bool = False
+) -> dict[str, Any] | None:
+    if maintenance:
+        return _maintenance_inspect(docker, resource_type, name)
     completed = _run(docker, [resource_type, "inspect", name], check=False)
     if completed.returncode != 0:
         detail = (completed.stderr or completed.stdout).lower()
@@ -179,7 +199,11 @@ def _resource_names(spec: dict[str, Any]) -> dict[str, str]:
 
 
 def _state_root(spec: dict[str, Any]) -> Path:
-    return config_root() / "local-https-auth" / _identity(spec)
+    override = os.environ.get("PROJECT_FORGE_HOME")
+    root = Path(override).expanduser() if override else Path.home() / ".project-forge"
+    if not root.is_absolute():
+        raise DeploymentKitError("PROJECT_FORGE_HOME must be an absolute path.")
+    return root / "local-https-auth" / _identity(spec)
 
 
 def _state_file(spec: dict[str, Any]) -> Path:
@@ -194,17 +218,56 @@ def _caddyfile(spec: dict[str, Any]) -> Path:
     return _state_root(spec) / "Caddyfile"
 
 
+def _open_state_root(spec: dict[str, Any], *, create: bool) -> int | None:
+    path = Path(os.path.abspath(_state_root(spec)))
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    descriptor = os.open(path.anchor, flags)
+    try:
+        for component in path.parts[1:]:
+            if create:
+                try:
+                    os.mkdir(component, 0o700, dir_fd=descriptor)
+                except FileExistsError:
+                    pass
+            try:
+                child = os.open(component, flags, dir_fd=descriptor)
+            except FileNotFoundError:
+                if not create:
+                    os.close(descriptor)
+                    return None
+                raise
+            os.close(descriptor)
+            descriptor = child
+        return descriptor
+    except OSError as error:
+        os.close(descriptor)
+        raise DeploymentKitError("Local HTTPS Auth state directory is unavailable or contains a symlink.") from error
+
+
 def _load_state(spec: dict[str, Any]) -> dict[str, Any] | None:
     path = _state_file(spec)
-    if not path.is_file():
+    root = _open_state_root(spec, create=False)
+    if root is None:
         return None
     try:
-        value = json.loads(path.read_text(encoding="utf-8"))
+        try:
+            descriptor = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=root)
+        except FileNotFoundError:
+            return None
+        with os.fdopen(descriptor, encoding="utf-8") as handle:
+            if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+                raise DeploymentKitError("Local HTTPS Auth state is not a regular file.")
+            value = json.load(handle)
     except (OSError, UnicodeError, json.JSONDecodeError) as error:
         raise DeploymentKitError(f"Cannot read local HTTPS Auth state {path}: {error}") from error
+    finally:
+        os.close(root)
     if (
         not isinstance(value, dict)
-        or value.get("schemaVersion") != LOCAL_HTTPS_AUTH_SCHEMA_VERSION
+        or value.get("schemaVersion") not in {
+            LOCAL_HTTPS_AUTH_SCHEMA_VERSION,
+            LOCAL_HTTPS_AUTH_PERSISTENCE_SCHEMA_VERSION,
+        }
         or value.get("ownerRepo") != spec["ownerRepo"]
         or value.get("appSlug") != spec["appSlug"]
         or value.get("environment") != spec["environment"]
@@ -214,34 +277,45 @@ def _load_state(spec: dict[str, Any]) -> dict[str, Any] | None:
 
 
 def _safe_state_write(spec: dict[str, Any], state: dict[str, Any]) -> None:
-    root = _state_root(spec)
-    root.mkdir(parents=True, exist_ok=True, mode=0o700)
-    path = _state_file(spec)
-    temporary = path.with_suffix(".tmp")
-    temporary.write_text(json.dumps(state, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    os.chmod(temporary, 0o600)
-    temporary.replace(path)
+    root = _open_state_root(spec, create=True)
+    assert root is not None
+    name = _state_file(spec).name
+    temporary = f"{name}.{uuid.uuid4().hex}.tmp"
+    created = False
+    try:
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+        descriptor = os.open(temporary, flags, 0o600, dir_fd=root)
+        created = True
+        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+            handle.write(json.dumps(state, indent=2, sort_keys=True) + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, name, src_dir_fd=root, dst_dir_fd=root)
+        os.fsync(root)
+    finally:
+        try:
+            if created:
+                os.unlink(temporary, dir_fd=root)
+        except FileNotFoundError:
+            pass
+        finally:
+            os.close(root)
 
 
 @contextmanager
 def _lifecycle_lock(spec: dict[str, Any], timeout_seconds: float = 10.0):
-    root = _state_root(spec)
-    root.mkdir(parents=True, exist_ok=True, mode=0o700)
-    os.chmod(root, 0o700)
+    root = _open_state_root(spec, create=True)
+    assert root is not None
     host_descriptor = None
+    descriptor = None
     host_path = Path("/run/lock/project-forge-local-https-auth.lock")
-    host_flags = os.O_RDWR | os.O_CREAT
-    if hasattr(os, "O_NOFOLLOW"):
-        host_flags |= os.O_NOFOLLOW
-    host_descriptor = os.open(host_path, host_flags, 0o600)
-    os.chmod(host_path, 0o600)
-    path = root / "lifecycle.lock"
-    flags = os.O_RDWR | os.O_CREAT
-    if hasattr(os, "O_NOFOLLOW"):
-        flags |= os.O_NOFOLLOW
-    descriptor = os.open(path, flags, 0o600)
     try:
-        os.chmod(path, 0o600)
+        os.fchmod(root, 0o700)
+        flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW
+        host_descriptor = os.open(host_path, flags, 0o600)
+        os.fchmod(host_descriptor, 0o600)
+        descriptor = os.open("lifecycle.lock", flags, 0o600, dir_fd=root)
+        os.fchmod(descriptor, 0o600)
         deadline = time.monotonic() + timeout_seconds
         while True:
             try:
@@ -257,14 +331,17 @@ def _lifecycle_lock(spec: dict[str, Any], timeout_seconds: float = 10.0):
         yield
     finally:
         try:
-            fcntl.flock(descriptor, fcntl.LOCK_UN)
+            if descriptor is not None:
+                fcntl.flock(descriptor, fcntl.LOCK_UN)
         finally:
-            os.close(descriptor)
+            if descriptor is not None:
+                os.close(descriptor)
             if host_descriptor is not None:
                 try:
                     fcntl.flock(host_descriptor, fcntl.LOCK_UN)
                 finally:
                     os.close(host_descriptor)
+            os.close(root)
 
 
 def _owner_labels(spec: dict[str, Any], component: str) -> dict[str, str]:
@@ -279,6 +356,41 @@ def _owner_labels(spec: dict[str, Any], component: str) -> dict[str, str]:
 
 def _labels_match(actual: object, expected: dict[str, str]) -> bool:
     return isinstance(actual, dict) and all(actual.get(key) == value for key, value in expected.items())
+
+
+def _persistence_volume_identity(
+    spec: dict[str, Any], volume: dict[str, Any], generation: str
+) -> dict[str, str]:
+    if not isinstance(generation, str) or not re.fullmatch(r"[0-9a-f]{32}", generation):
+        raise DeploymentKitError("The initialized volume generation is unavailable.")
+    labels = {
+        **_owner_labels(spec, "app-data"),
+        f"{_AUTH_LABEL_PREFIX}.workspace": spec["workspaceIdentity"],
+        f"{_AUTH_LABEL_PREFIX}.generation": generation,
+    }
+    name = _resource_names(spec)["appDataVolume"]
+    created = volume.get("CreatedAt")
+    mountpoint = volume.get("Mountpoint")
+    if (
+        volume.get("Name") != name
+        or volume.get("Driver") != "local"
+        or volume.get("Scope") != "local"
+        or volume.get("Options") not in (None, {})
+        or volume.get("Labels") != labels
+        or not isinstance(created, str)
+        or not created
+        or not isinstance(mountpoint, str)
+        or not mountpoint.startswith("/")
+    ):
+        raise DeploymentKitError("The initialized app-data volume identity is unsupported or changed.")
+    return {
+        "name": name,
+        "createdAt": created,
+        "driver": "local",
+        "scope": "local",
+        "mountpoint": mountpoint,
+        "generation": generation,
+    }
 
 
 def _parse_environment(items: dict[str, str] | Iterable[tuple[str, str]]) -> dict[str, str]:
@@ -330,6 +442,7 @@ def normalize_local_https_auth_spec(
     run_as: str,
     environment_variables: dict[str, str] | Iterable[tuple[str, str]],
     read_only_mounts: list[dict[str, str]] | None = None,
+    require_persistence_initialization: bool = False,
 ) -> dict[str, Any]:
     if run_as != _AUTH_UID_GID:
         raise DeploymentKitError("Local Auth Kit containers must run as the reviewed non-root UID/GID 1654:1654.")
@@ -420,6 +533,8 @@ def normalize_local_https_auth_spec(
     normalized.pop("hostAddress")
     normalized.pop("hostPort")
     normalized["exposure"] = "localhost-https"
+    if require_persistence_initialization:
+        normalized["requirePersistenceInitialization"] = True
     normalized["publicOrigin"] = LOCAL_HTTPS_AUTH_ORIGIN
     normalized["caddyImage"] = CADDY_IMAGE
     normalized["networkSubnets"] = {name: str(value) for name, value in candidate_subnets.items()}
@@ -430,6 +545,1022 @@ def normalize_local_https_auth_spec(
         json.dumps(normalized, sort_keys=True, separators=(",", ":")).encode("utf-8")
     ).hexdigest()
     return normalized
+
+
+_MAINTENANCE_IMAGE_ID = re.compile(r"sha256:[0-9a-f]{64}")
+_MAINTENANCE_CONTAINER_ID = re.compile(r"[0-9a-f]{64}")
+_MAINTENANCE_LABEL = "com.mriekki.project-forge.local-https-auth-initialize"
+_MAINTENANCE_OUTPUT_LIMIT = 1024 * 1024
+_DOCKER_CONNECTION_OVERRIDES = (
+    "DOCKER_HOST", "DOCKER_CONTEXT", "DOCKER_CONFIG",
+    "DOCKER_TLS_VERIFY", "DOCKER_CERT_PATH", "DOCKER_API_VERSION",
+)
+
+
+def _require_default_docker_connection() -> None:
+    if any(key in os.environ for key in _DOCKER_CONNECTION_OVERRIDES):
+        raise DeploymentKitError(
+            "Local Auth maintenance cannot use Docker connection overrides; "
+            "clear them and create a fresh plan for Docker Desktop's default context."
+        )
+
+
+def _safe_contract_file(path_value: str) -> dict[str, Any]:
+    path = Path(path_value).expanduser()
+    if not path.is_file() or path.is_symlink():
+        raise DeploymentKitError("The maintenance contract must be a regular non-symlink file.")
+    try:
+        stat_value = path.stat()
+        if stat_value.st_size > 64 * 1024:
+            raise DeploymentKitError("The maintenance contract is too large.")
+        contract = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError) as error:
+        raise DeploymentKitError("Cannot read the reviewed maintenance contract.") from error
+    return contract if isinstance(contract, dict) else {}
+
+
+def normalize_local_https_auth_maintenance_spec(
+    *,
+    owner_repo: str,
+    environment: str,
+    app_slug: str,
+    image: str,
+    maintenance_contract: str,
+) -> dict[str, Any]:
+    if not isinstance(image, str) or not _MAINTENANCE_IMAGE_ID.fullmatch(image):
+        raise DeploymentKitError("Explicit local Auth initialization requires an exact sha256 image ID.")
+    contract = _safe_contract_file(maintenance_contract)
+    if contract.get("contractVersion") != 1:
+        raise DeploymentKitError("Unsupported local Auth maintenance contract version.")
+    entrypoint = contract.get("entrypoint")
+    if (
+        not isinstance(entrypoint, str)
+        or not entrypoint.startswith("/")
+        or Path(entrypoint).name.casefold() in {"sh", "bash", "pwsh", "powershell"}
+    ):
+        raise DeploymentKitError("The maintenance entrypoint must be an absolute fixed executable.")
+
+    def fixed_arguments(key: str) -> list[str]:
+        values = contract.get(key)
+        if not isinstance(values, list) or not 1 <= len(values) <= 32:
+            raise DeploymentKitError(f"The maintenance contract {key} must contain 1 to 32 fixed arguments.")
+        for value in values:
+            if (
+                not isinstance(value, str)
+                or not value
+                or len(value) > 256
+                or any(character in value for character in ("\x00", "\n", "\r"))
+            ):
+                raise DeploymentKitError(f"The maintenance contract contains an invalid {key} argument.")
+        return list(values)
+
+    first_install_args = fixed_arguments("firstInstallArgs")
+    compatibility_args = fixed_arguments("compatibilityArgs")
+    image_environment = contract.get("imageEnvironment", [])
+    if not isinstance(image_environment, list) or len(image_environment) > 32:
+        raise DeploymentKitError("The maintenance contract imageEnvironment must be a bounded list.")
+    environment_names: set[str] = set()
+    for item in image_environment:
+        if not isinstance(item, str) or "=" not in item or len(item) > 512:
+            raise DeploymentKitError("The maintenance contract contains an invalid image environment entry.")
+        name, value = item.split("=", 1)
+        if (
+            not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name)
+            or name in environment_names
+            or _is_inline_secret_environment_key(name)
+            or any(token in name.casefold() for token in ("google", "oauth", "clientid", "feedback", "admin"))
+            or any(character in value for character in ("\x00", "\n", "\r"))
+        ):
+            raise DeploymentKitError("The maintenance contract contains a forbidden image environment entry.")
+        environment_names.add(name)
+    database_file = contract.get("databaseFile")
+    keys_path = contract.get("keysPath")
+    if (
+        not isinstance(database_file, str)
+        or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", database_file)
+    ):
+        raise DeploymentKitError("The maintenance contract has an unsupported database filename.")
+    if keys_path != _AUTH_KEYS_PATH:
+        raise DeploymentKitError("The maintenance contract must use the reviewed /data/keys path.")
+    if set(contract) - {
+        "contractVersion", "entrypoint", "firstInstallArgs",
+        "compatibilityArgs", "databaseFile", "keysPath", "imageEnvironment",
+    }:
+        raise DeploymentKitError("The maintenance contract contains unsupported fields.")
+    contract_sha256 = hashlib.sha256(
+        json.dumps(contract, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+    result = {
+        "ownerRepo": owner_repo,
+        "appSlug": app_slug,
+        "environment": environment,
+        "workspaceIdentity": _workspace_identity(),
+        "dockerContext": "default",
+        "dockerEngineId": None,
+        "image": image,
+        "maintenanceContract": contract,
+        "maintenanceContractSha256": contract_sha256,
+    }
+    return result
+
+
+def _maintenance_plan_digest(plan: dict[str, Any]) -> str:
+    projection = {
+        key: value
+        for key, value in plan.items()
+        if key not in {"planSha256"}
+    }
+    return hashlib.sha256(
+        json.dumps(projection, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+
+
+def _resolve_preparation_image(docker: str) -> str:
+    image = _inspect(docker, "image", CADDY_IMAGE, maintenance=True)
+    if not isinstance(image, dict):
+        raise DeploymentKitError("The pinned local volume-preparation image is unavailable; obtain it separately.")
+    image_id = image.get("Id")
+    digest = CADDY_IMAGE.split("@", 1)[1]
+    if (
+        not isinstance(image_id, str)
+        or not _MAINTENANCE_IMAGE_ID.fullmatch(image_id)
+        or f"caddy@{digest}" not in (image.get("RepoDigests") or [])
+    ):
+        raise DeploymentKitError("The local volume-preparation image does not match the pinned image.")
+    return image_id
+
+
+def plan_local_https_auth_initialization(spec: dict[str, Any]) -> dict[str, Any]:
+    _require_supported_host()
+    _require_default_docker_connection()
+    docker = _docker(maintenance=True)
+    engine_id = _docker_engine_identity(docker, maintenance=True)
+    if spec["dockerEngineId"] is not None and engine_id != spec["dockerEngineId"]:
+        raise DeploymentKitError("The Docker engine changed after initialization planning; create a fresh plan.")
+    spec["dockerEngineId"] = engine_id
+    image = _inspect(docker, "image", spec["image"], maintenance=True)
+    if not isinstance(image, dict) or image.get("Id") != spec["image"]:
+        raise DeploymentKitError("The exact reviewed application image ID is unavailable.")
+    names = _resource_names(spec)
+    snapshot = _resource_snapshot(docker, spec, maintenance=True)
+    volume = snapshot["volumes"]["appDataVolume"]
+    if snapshot["containers"]["appContainer"] is not None or snapshot["containers"]["caddyContainer"] is not None:
+        raise DeploymentKitError("An existing local HTTPS Auth container is attached; stop or reconcile it before initialization.")
+    state = _load_state(spec)
+    recorded_volume_id = state.get("resourceIds", {}).get("appDataVolume") if state else None
+    persistence = state.get("persistence") if state else None
+    if volume is None:
+        if state:
+            raise DeploymentKitError(
+                "Existing local HTTPS Auth state requires explicit reconciliation before initialization."
+            )
+        mode = "fresh"
+    else:
+        observed_volume_id = _volume_id(volume)
+        if not isinstance(persistence, dict) or persistence.get("lifecycle") not in {"verified-current", "fresh-owned"}:
+            raise DeploymentKitError(
+                "The app-data volume exists without verified initialization; existing data is blocked."
+            )
+        if recorded_volume_id != observed_volume_id:
+            raise DeploymentKitError("The app-data volume identity changed; create a fresh plan.")
+        generation = persistence.get("volumeGeneration")
+        if (
+            state.get("workspaceIdentity") != spec["workspaceIdentity"]
+            or state.get("dockerEngineId") != engine_id
+            or _persistence_volume_identity(spec, volume, generation) != persistence.get("volumeIdentity")
+        ):
+            raise DeploymentKitError("The initialized volume ownership or engine identity changed.")
+        if persistence.get("imageId") != spec["image"]:
+            raise DeploymentKitError("The initialized volume was approved for a different image; create a fresh plan.")
+        if (
+            persistence.get("contractSha256") != spec["maintenanceContractSha256"]
+            or persistence.get("maintenanceContract") != spec["maintenanceContract"]
+        ):
+            raise DeploymentKitError("The initialized volume was approved for a different maintenance contract.")
+        _assert_volume_unattached(docker, names["appDataVolume"])
+        mode = "fresh-owned" if persistence["lifecycle"] == "fresh-owned" else "already-verified"
+    plan = {
+        "schemaVersion": 1,
+        "action": "initialize-local-https-auth",
+        "ownerRepo": spec["ownerRepo"],
+        "appSlug": spec["appSlug"],
+        "environment": spec["environment"],
+        "workspaceIdentity": spec["workspaceIdentity"],
+        "dockerEngineId": spec["dockerEngineId"],
+        "appDataVolume": names["appDataVolume"],
+        "appImage": spec["image"],
+        "maintenanceContractSha256": spec["maintenanceContractSha256"],
+        "maintenanceContract": spec["maintenanceContract"],
+        "mode": mode,
+        "preparationImageId": _resolve_preparation_image(docker) if mode in {"fresh", "fresh-owned"} else None,
+        "inventorySnapshot": _snapshot_hash(snapshot),
+        "stateSnapshot": hashlib.sha256(
+            json.dumps(state, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        ).hexdigest(),
+        "spec": spec,
+    }
+    plan["planSha256"] = _maintenance_plan_digest(plan)
+    return plan
+
+
+def _maintenance_run(
+    docker: str,
+    args: list[str],
+    *,
+    timeout_seconds: int = 60,
+    check: bool = True,
+) -> subprocess.CompletedProcess[str]:
+    _require_default_docker_connection()
+    environment = dict(os.environ)
+    for key in _DOCKER_CONNECTION_OVERRIDES:
+        environment.pop(key, None)
+    try:
+        process = subprocess.Popen(
+            [docker, *args],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=environment,
+        )
+    except OSError:
+        raise DeploymentKitError("Local Auth maintenance Docker command failed to start.") from None
+    deadline = time.monotonic() + timeout_seconds
+    output = {"stdout": bytearray(), "stderr": bytearray()}
+    try:
+        with selectors.DefaultSelector() as selector:
+            assert process.stdout is not None and process.stderr is not None
+            selector.register(process.stdout, selectors.EVENT_READ, "stdout")
+            selector.register(process.stderr, selectors.EVENT_READ, "stderr")
+            while selector.get_map():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise DeploymentKitError("Local Auth maintenance Docker command timed out.")
+                for key, _ in selector.select(remaining):
+                    chunk = os.read(key.fileobj.fileno(), 65536)
+                    if not chunk:
+                        selector.unregister(key.fileobj)
+                        key.fileobj.close()
+                        continue
+                    if len(output["stdout"]) + len(output["stderr"]) + len(chunk) > _MAINTENANCE_OUTPUT_LIMIT:
+                        raise DeploymentKitError("Local Auth maintenance Docker output limit exceeded.")
+                    output[key.data].extend(chunk)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise DeploymentKitError("Local Auth maintenance Docker command timed out.")
+            try:
+                returncode = process.wait(timeout=remaining)
+            except subprocess.TimeoutExpired:
+                raise DeploymentKitError("Local Auth maintenance Docker command timed out.") from None
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait()
+        if process.stdout is not None:
+            process.stdout.close()
+        if process.stderr is not None:
+            process.stderr.close()
+    completed = subprocess.CompletedProcess(
+        [docker, *args], returncode,
+        output["stdout"].decode("utf-8", errors="replace"),
+        output["stderr"].decode("utf-8", errors="replace"),
+    )
+    if check and completed.returncode != 0:
+        raise DeploymentKitError("Local Auth maintenance Docker command failed.")
+    return completed
+
+
+def _maintenance_inspect(docker: str, kind: str, identity: str) -> dict[str, Any] | None:
+    completed = _maintenance_run(docker, [kind, "inspect", identity], check=False)
+    if completed.returncode != 0:
+        error = completed.stderr.strip().casefold()
+        name = identity.casefold()
+        absent = {
+            "container": {f"error response from daemon: no such container: {name}"},
+            "network": {f"error response from daemon: network {name} not found"},
+            "volume": {
+                f"error response from daemon: get {name}: no such volume",
+                f"error response from daemon: no such volume: {name}",
+            },
+            "image": {
+                f"error response from daemon: no such image: {name}",
+                f"error response from daemon: no such image: {name}:latest",
+            },
+        }
+        if error in absent.get(kind, set()):
+            return None
+        raise DeploymentKitError("Local Auth maintenance inspection failed; state is uncertain.")
+    try:
+        records = json.loads(completed.stdout)
+    except (json.JSONDecodeError, TypeError):
+        raise DeploymentKitError("Docker returned malformed maintenance inspection evidence.")
+    if not isinstance(records, list) or len(records) != 1 or not isinstance(records[0], dict):
+        raise DeploymentKitError("Docker returned unexpected maintenance inspection evidence.")
+    return records[0]
+
+
+def _create_persistence_volume(
+    docker: str, spec: dict[str, Any], name: str, generation: str
+) -> dict[str, Any]:
+    labels = {
+        **_owner_labels(spec, "app-data"),
+        f"{_AUTH_LABEL_PREFIX}.workspace": spec["workspaceIdentity"],
+        f"{_AUTH_LABEL_PREFIX}.generation": generation,
+    }
+    _maintenance_run(docker, ["volume", "create", *_docker_labels(labels), name])
+    volume = _maintenance_inspect(docker, "volume", name)
+    if volume is None:
+        raise DeploymentKitError("The created app-data volume could not be inspected.")
+    _persistence_volume_identity(spec, volume, generation)
+    return volume
+
+
+def _assert_volume_attachments(docker: str, name: str, allowed: set[str]) -> None:
+    result = _maintenance_run(
+        docker, ["ps", "--all", "--quiet", "--no-trunc", "--filter", f"volume={name}"]
+    )
+    if set(result.stdout.splitlines()) != allowed:
+        raise DeploymentKitError(
+            "The app-data volume has unexpected attached containers; explicitly reconcile before maintenance."
+        )
+
+
+def _assert_volume_unattached(docker: str, name: str) -> None:
+    _assert_volume_attachments(docker, name, set())
+
+
+def _validate_maintenance_container(
+    info: dict[str, Any] | None,
+    *,
+    cid: str,
+    name: str,
+    nonce: str,
+    image: str,
+    entrypoint: str,
+    arguments: list[str],
+    environment: list[str],
+    volume_name: str,
+    read_only: bool,
+    user: str = _AUTH_UID_GID,
+    cap_add: list[str] | None = None,
+) -> None:
+    config = info.get("Config") if isinstance(info, dict) else None
+    host = info.get("HostConfig") if isinstance(info, dict) else None
+    mounts = info.get("Mounts") if isinstance(info, dict) else None
+    if not isinstance(config, dict) or not isinstance(host, dict) or not isinstance(mounts, list):
+        raise DeploymentKitError("The maintenance container execution boundary mismatch.")
+    volumes = config.get("Volumes") or {}
+    env = config.get("Env") or []
+    healthcheck = config.get("Healthcheck")
+    restart = host.get("RestartPolicy")
+    added_capabilities = host.get("CapAdd") or []
+    if (
+        info.get("Id") != cid
+        or info.get("Name") != f"/{name}"
+        or info.get("Image") != image
+        or info.get("Path") != entrypoint
+        or info.get("Args") != arguments
+        or config.get("Entrypoint") != [entrypoint]
+        or config.get("Cmd") != arguments
+        or not isinstance(config.get("Labels"), dict)
+        or config["Labels"].get(_MAINTENANCE_LABEL) != nonce
+        or config.get("User") != user
+        or not isinstance(env, list)
+        or any(not isinstance(item, str) for item in env)
+        or sorted(env) != sorted(environment)
+        or not isinstance(healthcheck, dict)
+        or healthcheck.get("Test") != ["NONE"]
+        or not isinstance(volumes, dict)
+        or set(volumes) - {"/data"}
+        or host.get("NetworkMode") != "none"
+        or host.get("Privileged") is not False
+        or host.get("ReadonlyRootfs") is not True
+        or not isinstance(restart, dict)
+        or restart.get("Name") != "no"
+        or host.get("PortBindings") not in (None, {})
+        or host.get("PublishAllPorts") is not False
+        or host.get("CapDrop") != ["ALL"]
+        or not isinstance(added_capabilities, list)
+        or any(not isinstance(item, str) for item in added_capabilities)
+        or sorted(added_capabilities) != sorted(f"CAP_{capability}" for capability in (cap_add or []))
+        or host.get("SecurityOpt") != ["no-new-privileges"]
+        or host.get("Tmpfs") != {"/tmp": "rw,nosuid,nodev,size=64m"}
+        or host.get("Binds") not in (None, [])
+        or len(mounts) != 1
+        or not isinstance(mounts[0], dict)
+        or mounts[0].get("Type") != "volume"
+        or mounts[0].get("Name") != volume_name
+        or mounts[0].get("Destination") != "/data"
+        or mounts[0].get("RW") is not (not read_only)
+    ):
+        raise DeploymentKitError("The maintenance container execution boundary mismatch.")
+
+
+def _prepare_fresh_maintenance_volume(
+    plan: dict[str, Any],
+) -> None:
+    docker = _docker(maintenance=True)
+    if _docker_engine_identity(docker, maintenance=True) != plan["dockerEngineId"]:
+        raise DeploymentKitError("The Docker engine changed after initialization planning; create a fresh plan.")
+    image_id = _resolve_preparation_image(docker)
+    if image_id != plan.get("preparationImageId"):
+        raise DeploymentKitError("The pinned volume-preparation image changed; create a fresh plan.")
+    image = _inspect(docker, "image", image_id, maintenance=True)
+    config = image.get("Config") if isinstance(image, dict) else None
+    environment = config.get("Env") if isinstance(config, dict) else None
+    if not isinstance(environment, list) or any(not isinstance(item, str) for item in environment):
+        raise DeploymentKitError("The pinned volume-preparation image environment is unavailable.")
+    _execute_maintenance_container(
+        plan,
+        image=image_id,
+        entrypoint="/bin/sh",
+        arguments=[
+            "-c",
+            'test -z "$(ls -A /data)" && mkdir /data/keys && '
+            "chown 1654:1654 /data /data/keys && chmod 700 /data /data/keys",
+        ],
+        environment=environment,
+        read_only=False,
+        user="0:0",
+        cap_add=["CHOWN", "FOWNER", "DAC_OVERRIDE"],
+        purpose="prepare",
+    )
+
+
+def _owned_maintenance_container(
+    info: dict[str, Any] | None, cid: str, name: str, nonce: str
+) -> bool:
+    config = info.get("Config") if isinstance(info, dict) else None
+    labels = config.get("Labels") if isinstance(config, dict) else None
+    return (
+        isinstance(info, dict)
+        and info.get("Id") == cid
+        and info.get("Name") == f"/{name}"
+        and isinstance(labels, dict)
+        and labels.get(_MAINTENANCE_LABEL) == nonce
+    )
+
+
+def _execute_maintenance_container(
+    plan: dict[str, Any],
+    *,
+    image: str,
+    entrypoint: str,
+    arguments: list[str],
+    environment: list[str],
+    read_only: bool,
+    user: str,
+    cap_add: list[str],
+    purpose: str,
+    allowed_attachments: frozenset[str] = frozenset(),
+) -> dict[str, Any]:
+    spec = plan["spec"]
+    docker = _docker(maintenance=True)
+    state = _load_state(spec)
+    if not isinstance(state, dict) or not isinstance(state.get("persistence"), dict):
+        raise DeploymentKitError("Maintenance requires the exact recorded persistence state.")
+    nonce = uuid.uuid4().hex
+    name = f"pf-local-auth-init-{nonce}"
+    operation = {"purpose": purpose, "nonce": nonce, "name": name, "phase": "create-intent"}
+    state["persistence"]["operation"] = operation
+    _safe_state_write(spec, state)
+    _assert_volume_attachments(docker, plan["appDataVolume"], set(allowed_attachments))
+    create_args = [
+        "create", "--pull", "never", "--name", name,
+        "--label", f"{_MAINTENANCE_LABEL}={nonce}",
+        "--network", "none", "--restart", "no", "--user", user,
+        "--cap-drop", "ALL",
+        *[value for capability in cap_add for value in ("--cap-add", capability)],
+        "--security-opt", "no-new-privileges", "--read-only", "--no-healthcheck",
+        "--tmpfs", "/tmp:rw,nosuid,nodev,size=64m",
+        "--mount",
+        f"type=volume,source={plan['appDataVolume']},target=/data,volume-nocopy"
+        + (",readonly" if read_only else ""),
+        "--entrypoint", entrypoint, image, *arguments,
+    ]
+    cid: str | None = None
+    owned = False
+    unrecorded_initialization = False
+    try:
+        try:
+            created = _maintenance_run(docker, create_args).stdout.strip()
+            if not _MAINTENANCE_CONTAINER_ID.fullmatch(created):
+                raise DeploymentKitError("The maintenance container identity is unavailable.")
+            cid = created
+            info = _maintenance_inspect(docker, "container", cid)
+            if not _owned_maintenance_container(info, cid, name, nonce):
+                raise DeploymentKitError("The maintenance container identity is ambiguous.")
+            owned = True
+            operation["containerId"] = cid
+            operation["phase"] = "created"
+            _safe_state_write(spec, state)
+            _validate_maintenance_container(
+                info, cid=cid, name=name, nonce=nonce, image=image,
+                entrypoint=entrypoint, arguments=arguments, environment=environment,
+                volume_name=plan["appDataVolume"], read_only=read_only,
+                user=user, cap_add=cap_add,
+            )
+            volume = _inspect(docker, "volume", plan["appDataVolume"], maintenance=True)
+            persistence = state["persistence"]
+            if (
+                _docker_engine_identity(docker, maintenance=True) != plan["dockerEngineId"]
+                or not isinstance(volume, dict)
+                or _persistence_volume_identity(spec, volume, persistence.get("volumeGeneration"))
+                != persistence.get("volumeIdentity")
+            ):
+                raise DeploymentKitError("The app-data volume or Docker engine changed before maintenance.")
+            _assert_volume_attachments(docker, plan["appDataVolume"], {cid, *allowed_attachments})
+            operation["phase"] = "start-intent"
+            _safe_state_write(spec, state)
+            started = _maintenance_run(docker, ["start", "--attach", cid], timeout_seconds=60, check=False)
+            final = _maintenance_inspect(docker, "container", cid)
+            state_info = final.get("State", {}) if isinstance(final, dict) else {}
+            exit_code = state_info.get("ExitCode")
+            if (
+                not _owned_maintenance_container(final, cid, name, nonce)
+                or state_info.get("Status") != "exited"
+                or state_info.get("OOMKilled") is not False
+                or state_info.get("Error") != ""
+                or type(exit_code) is not int
+                or not 0 <= exit_code < 125
+                or started.returncode not in (0, exit_code)
+            ):
+                raise DeploymentKitError("Maintenance did not exit normally within the approved timeout.")
+            if exit_code != 0:
+                raise DeploymentKitError("The Project-owned maintenance command refused initialization.")
+            if purpose == "initialize":
+                unrecorded_initialization = True
+                _journal(state, "initialization-completed")
+                _safe_state_write(spec, state)
+                unrecorded_initialization = False
+        finally:
+            if unrecorded_initialization:
+                raise DeploymentKitError(
+                    "Initialization succeeded but its completion could not be recorded; "
+                    "preserve the maintenance container and reconcile."
+                ) from None
+            if cid is None or not owned:
+                listed = _maintenance_run(
+                    docker, ["ps", "--all", "--quiet", "--no-trunc", "--filter",
+                             f"label={_MAINTENANCE_LABEL}={nonce}"]
+                ).stdout.splitlines()
+                if (
+                    len(listed) != 1
+                    or not _MAINTENANCE_CONTAINER_ID.fullmatch(listed[0])
+                    or (cid is not None and cid != listed[0])
+                ):
+                    raise DeploymentKitError(
+                        f"Maintenance container cleanup unverified; inspect operation nonce {nonce}. "
+                        "Do not remove the app-data volume."
+                    ) from None
+                recovered = listed[0]
+                info = _maintenance_inspect(docker, "container", recovered)
+                _validate_maintenance_container(
+                    info, cid=recovered, name=name, nonce=nonce, image=image,
+                    entrypoint=entrypoint, arguments=arguments, environment=environment,
+                    volume_name=plan["appDataVolume"], read_only=read_only,
+                    user=user, cap_add=cap_add,
+                )
+                cid = recovered
+                owned = True
+                operation["containerId"] = cid
+                operation["phase"] = "recovered"
+                _safe_state_write(spec, state)
+            current = _maintenance_inspect(docker, "container", cid)
+            if not _owned_maintenance_container(current, cid, name, nonce):
+                raise DeploymentKitError("Maintenance container cleanup identity is ambiguous.")
+            current_state = current.get("State") if isinstance(current, dict) else None
+            if not isinstance(current_state, dict) or type(current_state.get("Running")) is not bool:
+                raise DeploymentKitError("Maintenance container stop status is unknown.")
+            if current_state["Running"]:
+                _maintenance_run(docker, ["stop", "--time", "2", cid], timeout_seconds=15)
+                current = _maintenance_inspect(docker, "container", cid)
+                if (
+                    not _owned_maintenance_container(current, cid, name, nonce)
+                    or current.get("State", {}).get("Running") is not False
+                ):
+                    raise DeploymentKitError("Maintenance container stop could not be verified.")
+            _maintenance_run(docker, ["rm", cid], timeout_seconds=30)
+            if _maintenance_inspect(docker, "container", cid) is not None:
+                raise DeploymentKitError("Maintenance container removal could not be verified.")
+            operation["phase"] = "removed"
+            _safe_state_write(spec, state)
+    except (DeploymentKitError, OSError, subprocess.SubprocessError):
+        state["persistence"]["lifecycle"] = "blocked"
+        if state.get("lifecycle") == "persistence-only":
+            state["lifecycle"] = "persistence-blocked"
+        _safe_state_write(spec, state)
+        raise
+    result = {"containerId": cid, "operationNonce": nonce}
+    if purpose == "key-inspection":
+        result["output"] = started.stdout
+    return result
+
+
+def _run_maintenance_container(
+    plan: dict[str, Any],
+    *,
+    read_only: bool,
+    arguments: list[str],
+    expected_persistence_state: str = "verified-current",
+    allowed_attachments: frozenset[str] = frozenset(),
+) -> dict[str, Any]:
+    spec = plan["spec"]
+    _require_supported_host()
+    docker = _docker(maintenance=True)
+    if _docker_engine_identity(docker, maintenance=True) != plan["dockerEngineId"]:
+        raise DeploymentKitError("The Docker engine changed after initialization planning; create a fresh plan.")
+    image = _inspect(docker, "image", spec["image"], maintenance=True)
+    if not isinstance(image, dict) or image.get("Id") != spec["image"]:
+        raise DeploymentKitError("The exact initialization image changed; create a fresh plan.")
+
+    volume = _inspect(docker, "volume", plan["appDataVolume"], maintenance=True)
+    if volume is None:
+        raise DeploymentKitError("The exact owned app-data volume is missing.")
+    state = _load_state(spec)
+    recorded_volume_id = state.get("resourceIds", {}).get("appDataVolume") if state else None
+    if recorded_volume_id and _volume_id(volume) != recorded_volume_id:
+        raise DeploymentKitError("The exact owned app-data volume identity changed.")
+    persistence = state.get("persistence") if state else None
+    if (
+        not isinstance(persistence, dict)
+        or state.get("workspaceIdentity") != spec["workspaceIdentity"]
+        or state.get("dockerEngineId") != plan["dockerEngineId"]
+        or _persistence_volume_identity(spec, volume, persistence.get("volumeGeneration"))
+        != persistence.get("volumeIdentity")
+    ):
+        raise DeploymentKitError("The initialized volume ownership or engine identity changed.")
+    if read_only and (
+        persistence.get("lifecycle") != expected_persistence_state
+        or persistence.get("volumeId") != _volume_id(volume)
+        or persistence.get("imageId") != spec["image"]
+    ):
+        raise DeploymentKitError("Read-only compatibility requires exact verified-current persistence evidence.")
+    _assert_volume_attachments(docker, plan["appDataVolume"], set(allowed_attachments))
+
+    contract = spec["maintenanceContract"]
+    return _execute_maintenance_container(
+        plan, image=spec["image"], entrypoint=contract["entrypoint"], arguments=arguments,
+        environment=contract.get("imageEnvironment", []), read_only=read_only,
+        user=_AUTH_UID_GID, cap_add=[], purpose="compatibility" if read_only else "initialize",
+        allowed_attachments=allowed_attachments,
+    )
+
+
+def _revalidate_initialization_plan(plan: dict[str, Any]) -> None:
+    if not isinstance(plan, dict) or plan.get("action") != "initialize-local-https-auth":
+        raise DeploymentKitError("A valid local HTTPS Auth initialization plan is required.")
+    supplied_digest = plan.get("planSha256")
+    projection = dict(plan)
+    projection.pop("planSha256", None)
+    if supplied_digest != hashlib.sha256(
+        json.dumps(projection, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest():
+        raise DeploymentKitError("The initialization plan digest changed; create a fresh plan.")
+
+
+def check_local_https_auth_initialization(plan: dict[str, Any]) -> dict[str, Any]:
+    _revalidate_initialization_plan(plan)
+    spec = plan["spec"]
+    with _lifecycle_lock(spec):
+        plan_digest = plan["planSha256"]
+        if plan["mode"] != "already-verified":
+            raise DeploymentKitError("No verified existing initialization is available for read-only compatibility.")
+        if plan_local_https_auth_initialization(spec)["planSha256"] != plan_digest:
+            raise DeploymentKitError("The compatibility plan changed under the lifecycle lock; create a fresh plan.")
+        result = _run_maintenance_container(
+            plan,
+            read_only=True,
+            arguments=spec["maintenanceContract"]["compatibilityArgs"],
+        )
+        return {
+            "state": "compatible",
+            "mutated": True,
+            "dataMutated": False,
+            "planSha256": plan_digest,
+            "containerId": result["containerId"],
+            "appImage": spec["image"],
+            "appDataVolume": plan["appDataVolume"],
+        }
+
+
+def _reconcile_initialization_operation(
+    docker: str, spec: dict[str, Any], state: dict[str, Any], volume_name: str
+) -> None:
+    persistence = state["persistence"]
+    operation = persistence.get("operation")
+    if operation is None:
+        return
+    if not isinstance(operation, dict):
+        raise DeploymentKitError("The recorded maintenance operation is invalid; preserve the volume.")
+    nonce = operation.get("nonce")
+    name = operation.get("name")
+    phase = operation.get("phase")
+    purpose = operation.get("purpose")
+    recorded_id = operation.get("containerId")
+    if (
+        not isinstance(nonce, str)
+        or not re.fullmatch(r"[0-9a-f]{32}", nonce)
+        or name != f"pf-local-auth-init-{nonce}"
+        or phase not in {"create-intent", "created", "start-intent", "recovered", "removed"}
+        or purpose not in {"prepare", "initialize", "compatibility"}
+        or (phase in {"created", "start-intent", "recovered"} and recorded_id is None)
+        or (recorded_id is not None and (
+            not isinstance(recorded_id, str) or not _MAINTENANCE_CONTAINER_ID.fullmatch(recorded_id)
+        ))
+    ):
+        raise DeploymentKitError("The recorded maintenance operation is invalid; preserve the volume.")
+    listed = _maintenance_run(
+        docker, ["ps", "--all", "--quiet", "--no-trunc", "--filter",
+                 f"label={_MAINTENANCE_LABEL}={nonce}"]
+    ).stdout.splitlines()
+    if not listed:
+        if recorded_id is not None and _maintenance_inspect(docker, "container", recorded_id) is not None:
+            raise DeploymentKitError("The recorded maintenance container identity is ambiguous.")
+        _assert_volume_unattached(docker, volume_name)
+        operation["phase"] = "removed"
+        _safe_state_write(spec, state)
+        return
+    if (
+        len(listed) != 1
+        or not _MAINTENANCE_CONTAINER_ID.fullmatch(listed[0])
+        or (recorded_id is not None and listed[0] != recorded_id)
+        or phase == "removed"
+    ):
+        raise DeploymentKitError("The recorded maintenance container identity is ambiguous.")
+    cid = listed[0]
+    contract = spec["maintenanceContract"]
+    if purpose == "prepare":
+        image_id = persistence.get("preparationImageId")
+        if image_id != _resolve_preparation_image(docker):
+            raise DeploymentKitError("The reviewed preparation image changed.")
+        image = _inspect(docker, "image", image_id, maintenance=True)
+        config = image.get("Config") if isinstance(image, dict) else None
+        environment = config.get("Env") if isinstance(config, dict) else None
+        if not isinstance(environment, list) or any(not isinstance(item, str) for item in environment):
+            raise DeploymentKitError("The preparation image environment is unavailable.")
+        entrypoint = "/bin/sh"
+        arguments = [
+            "-c", 'test -z "$(ls -A /data)" && mkdir /data/keys && '
+            "chown 1654:1654 /data /data/keys && chmod 700 /data /data/keys",
+        ]
+        user, caps, read_only = "0:0", ["CHOWN", "FOWNER", "DAC_OVERRIDE"], False
+    else:
+        image_id = spec["image"]
+        entrypoint = contract["entrypoint"]
+        arguments = contract["firstInstallArgs" if purpose == "initialize" else "compatibilityArgs"]
+        environment = contract.get("imageEnvironment", [])
+        user, caps, read_only = _AUTH_UID_GID, [], purpose == "compatibility"
+    info = _maintenance_inspect(docker, "container", cid)
+    _validate_maintenance_container(
+        info, cid=cid, name=name, nonce=nonce, image=image_id,
+        entrypoint=entrypoint, arguments=arguments, environment=environment,
+        volume_name=volume_name, read_only=read_only, user=user, cap_add=caps,
+    )
+    _assert_volume_attachments(docker, volume_name, {cid})
+    container_state = info.get("State") if isinstance(info, dict) else None
+    if not isinstance(container_state, dict) or type(container_state.get("Running")) is not bool:
+        raise DeploymentKitError("The maintenance container stop status is unknown.")
+    if (
+        purpose == "initialize"
+        and phase == "start-intent"
+        and container_state.get("Status") == "exited"
+        and container_state.get("ExitCode") == 0
+        and container_state.get("OOMKilled") is False
+        and container_state.get("Error") == ""
+    ):
+        _journal(state, "initialization-completed")
+        _safe_state_write(spec, state)
+    if container_state["Running"]:
+        _maintenance_run(docker, ["stop", "--time", "2", cid], timeout_seconds=15)
+        info = _maintenance_inspect(docker, "container", cid)
+        if not _owned_maintenance_container(info, cid, name, nonce) or info.get("State", {}).get("Running") is not False:
+            raise DeploymentKitError("The maintenance container stop could not be verified.")
+    _maintenance_run(docker, ["rm", cid], timeout_seconds=30)
+    if _maintenance_inspect(docker, "container", cid) is not None:
+        raise DeploymentKitError("The maintenance container removal could not be verified.")
+    operation["containerId"] = cid
+    operation["phase"] = "removed"
+    _safe_state_write(spec, state)
+    _assert_volume_unattached(docker, volume_name)
+
+
+def reconcile_local_https_auth_initialization(spec: dict[str, Any]) -> dict[str, Any]:
+    _require_supported_host()
+    _require_default_docker_connection()
+    with _lifecycle_lock(spec, timeout_seconds=30.0):
+        state = _load_state(spec)
+        persistence = state.get("persistence") if isinstance(state, dict) else None
+        if (
+            not isinstance(state, dict)
+            or state.get("lifecycle") not in {"persistence-only", "persistence-blocked"}
+            or not isinstance(persistence, dict)
+            or persistence.get("lifecycle") == "verified-current"
+        ):
+            raise DeploymentKitError("No interrupted initialization is available for reconciliation.")
+        if (
+            state.get("workspaceIdentity") != spec["workspaceIdentity"]
+            or state.get("dockerContext") != "default"
+            or persistence.get("imageId") != spec["image"]
+            or persistence.get("contractSha256") != spec["maintenanceContractSha256"]
+            or persistence.get("maintenanceContract") != spec["maintenanceContract"]
+        ):
+            raise DeploymentKitError("The reviewed initialization identity changed; preserve the data volume.")
+        docker = _docker(maintenance=True)
+        engine_id = _docker_engine_identity(docker, maintenance=True)
+        if state.get("dockerEngineId") != engine_id:
+            raise DeploymentKitError("The recorded Docker engine changed; preserve the data volume.")
+        image = _inspect(docker, "image", spec["image"], maintenance=True)
+        if not isinstance(image, dict) or image.get("Id") != spec["image"]:
+            raise DeploymentKitError("The exact reviewed application image is unavailable.")
+        name = _resource_names(spec)["appDataVolume"]
+        volume = _inspect(docker, "volume", name, maintenance=True)
+        if (
+            isinstance(volume, dict)
+            and state.get("operationIntent") == "initialize-local-https-auth"
+            and state.get("operationId") == persistence.get("volumeGeneration")
+            and persistence.get("operationId") is None
+            and persistence.get("operation") is None
+            and state.get("resourceIds") == {}
+            and persistence.get("volumeIdentity") is None
+        ):
+            identity = _persistence_volume_identity(spec, volume, persistence["volumeGeneration"])
+            _assert_volume_unattached(docker, name)
+            volume_id = _volume_id(volume)
+            state["resourceIds"]["appDataVolume"] = volume_id
+            persistence["volumeId"] = volume_id
+            persistence["volumeIdentity"] = identity
+            persistence["lifecycle"] = "fresh-owned"
+            state["lifecycle"] = "persistence-only"
+            _journal(state, "app-data-volume-reconciled")
+            _safe_state_write(spec, state)
+            return {"state": "fresh-owned", "mutated": True, "dataMutated": False, "appDataVolume": name}
+        if (
+            not isinstance(volume, dict)
+            or _volume_id(volume) != state.get("resourceIds", {}).get("appDataVolume")
+            or _persistence_volume_identity(spec, volume, persistence.get("volumeGeneration"))
+            != persistence.get("volumeIdentity")
+        ):
+            raise DeploymentKitError("The recorded initialization volume is missing or changed; preserve the data.")
+        _reconcile_initialization_operation(docker, spec, state, name)
+        journal = state.get("journal")
+        completed = isinstance(journal, list) and any(
+            isinstance(entry, dict)
+            and entry.get("operationId") == state.get("operationId")
+            and entry.get("stage") == "initialization-completed"
+            for entry in journal
+        )
+        if not completed or persistence.get("runtimeStartIntent"):
+            raise DeploymentKitError(
+                "Successful first initialization cannot be proved; preserve the volume for Project-owned repair."
+            )
+        _assert_volume_unattached(docker, name)
+        persistence["lifecycle"] = "checking"
+        state["lifecycle"] = "persistence-blocked"
+        _safe_state_write(spec, state)
+        spec["dockerEngineId"] = engine_id
+        _run_maintenance_container(
+            {"spec": spec, "dockerEngineId": engine_id, "appDataVolume": name},
+            read_only=True,
+            arguments=spec["maintenanceContract"]["compatibilityArgs"],
+            expected_persistence_state="checking",
+        )
+        current = _load_state(spec)
+        current_persistence = current.get("persistence") if isinstance(current, dict) else None
+        if (
+            not isinstance(current, dict)
+            or not isinstance(current_persistence, dict)
+            or current.get("operationId") != state["operationId"]
+        ):
+            raise DeploymentKitError("Initialization state changed during reconciliation; preserve the volume.")
+        current_persistence["lifecycle"] = "verified-current"
+        current_persistence["verifiedAt"] = datetime.now(timezone.utc).isoformat()
+        current_persistence.pop("blockError", None)
+        current["lifecycle"] = "persistence-only"
+        _journal(current, "initialization-reconciled")
+        _safe_state_write(spec, current)
+        return {"state": "verified-current", "mutated": True, "dataMutated": False, "appDataVolume": name}
+
+
+def apply_local_https_auth_initialization(plan: dict[str, Any]) -> dict[str, Any]:
+    _revalidate_initialization_plan(plan)
+    spec = plan["spec"]
+    if plan["mode"] not in {"fresh", "fresh-owned"}:
+        raise DeploymentKitError(
+            "Repeat initialization is refused; use init-check for an already-verified volume."
+        )
+    with _lifecycle_lock(spec, timeout_seconds=30.0):
+        current_plan = plan_local_https_auth_initialization(spec)
+        if current_plan["planSha256"] != plan["planSha256"]:
+            raise DeploymentKitError(
+                "The approved initialization plan changed under the lifecycle lock; create a fresh plan."
+            )
+        docker = _docker(maintenance=True)
+        if _docker_engine_identity(docker, maintenance=True) != plan["dockerEngineId"]:
+            raise DeploymentKitError("The Docker engine changed after initialization planning; create a fresh plan.")
+        current_snapshot = _resource_snapshot(docker, spec, maintenance=True)
+        if _snapshot_hash(current_snapshot) != plan["inventorySnapshot"]:
+            raise DeploymentKitError("Local HTTPS Auth initialization inventory changed after planning; create a fresh plan.")
+        names = _resource_names(spec)
+        existing = _inspect(docker, "volume", names["appDataVolume"], maintenance=True)
+        if plan["mode"] == "fresh" and existing is not None:
+            raise DeploymentKitError("The app-data volume appeared after planning; reconcile rather than replacing it.")
+        state = _load_state(spec) if plan["mode"] == "fresh-owned" else {
+            "schemaVersion": LOCAL_HTTPS_AUTH_PERSISTENCE_SCHEMA_VERSION,
+            "lifecycle": "persistence-only",
+            "operationIntent": "initialize-local-https-auth",
+            "operationId": uuid.uuid4().hex,
+            "journal": [],
+            "ownerRepo": spec["ownerRepo"],
+            "appSlug": spec["appSlug"],
+            "environment": spec["environment"],
+            "workspaceIdentity": spec["workspaceIdentity"],
+            "dockerContext": spec["dockerContext"],
+            "dockerEngineId": spec["dockerEngineId"],
+            "appDataVolumeName": names["appDataVolume"],
+            "resourceIds": {},
+            "persistence": {
+                "schemaVersion": 1,
+                "lifecycle": "initialization-intent",
+                "contractSha256": spec["maintenanceContractSha256"],
+                "maintenanceContract": spec["maintenanceContract"],
+                "imageId": spec["image"],
+                "preparationImageId": plan["preparationImageId"],
+                "operationId": None,
+                "volumeGeneration": None,
+            },
+            "createdAt": datetime.now(timezone.utc).isoformat(),
+        }
+        if not isinstance(state, dict) or not isinstance(state.get("persistence"), dict):
+            raise DeploymentKitError("The reconciled initialization state is unavailable.")
+        state["persistence"]["volumeGeneration"] = state["operationId"]
+        _safe_state_write(spec, state)
+        try:
+            if plan["mode"] == "fresh":
+                volume = _create_persistence_volume(docker, spec, names["appDataVolume"], state["operationId"])
+            else:
+                volume = existing
+                if (
+                    not isinstance(volume, dict)
+                    or state["persistence"].get("lifecycle") != "fresh-owned"
+                    or _persistence_volume_identity(spec, volume, state["operationId"])
+                    != state["persistence"].get("volumeIdentity")
+                ):
+                    raise DeploymentKitError("The reconciled app-data volume changed; preserve the data.")
+            volume_id = _volume_id(volume)
+            state["resourceIds"]["appDataVolume"] = volume_id
+            state["persistence"]["volumeId"] = volume_id
+            state["persistence"]["volumeIdentity"] = _persistence_volume_identity(
+                spec, volume, state["persistence"]["volumeGeneration"]
+            )
+            state["persistence"]["lifecycle"] = "initializing"
+            state["persistence"]["operationId"] = state["operationId"]
+            _journal(state, "app-data-volume-created")
+            _safe_state_write(spec, state)
+            _prepare_fresh_maintenance_volume(plan)
+            result = _run_maintenance_container(
+                plan,
+                read_only=False,
+                arguments=spec["maintenanceContract"]["firstInstallArgs"],
+            )
+            state["persistence"]["lifecycle"] = "checking"
+            state["persistence"]["containerId"] = result["containerId"]
+            _journal(state, "initialization-completed")
+            _safe_state_write(spec, state)
+            compatibility = _run_maintenance_container(
+                plan,
+                read_only=True,
+                arguments=spec["maintenanceContract"]["compatibilityArgs"],
+                expected_persistence_state="checking",
+            )
+            state["persistence"]["lifecycle"] = "verified-current"
+            state["persistence"]["verifiedAt"] = datetime.now(timezone.utc).isoformat()
+            _journal(state, "initialization-verified")
+            _safe_state_write(spec, state)
+            return {
+                "state": "initialized",
+                "mutated": True,
+                "planSha256": plan["planSha256"],
+                "appImage": spec["image"],
+                "appDataVolume": names["appDataVolume"],
+                "volumeId": volume_id,
+                "maintenanceContainerId": result["containerId"],
+                "compatibilityContainerId": compatibility["containerId"],
+            }
+        except (DeploymentKitError, OSError, subprocess.SubprocessError) as error:
+            current = _load_state(spec)
+            if (
+                not isinstance(current, dict)
+                or current.get("operationId") != state["operationId"]
+                or not isinstance(current.get("persistence"), dict)
+            ):
+                raise DeploymentKitError(
+                    "Initialization state is unavailable or changed; preserve the app-data volume."
+                ) from None
+            current["lifecycle"] = "persistence-blocked"
+            current["persistence"]["lifecycle"] = "blocked"
+            current["persistence"]["blockError"] = "Sanitized initialization failure."
+            _safe_state_write(spec, current)
+            raise error
 
 
 def _candidate_subnets(identity: str) -> dict[str, ipaddress.IPv4Network]:
@@ -502,6 +1633,7 @@ def _route_networks() -> list[ipaddress.IPv4Network]:
         raise DeploymentKitError("Cannot verify Docker subnet conflicts: the iproute2 'ip' command is unavailable.")
     completed = subprocess.run(
         [executable, "-j", "route", "show"],
+        stdin=subprocess.DEVNULL,
         text=True,
         encoding="utf-8",
         errors="replace",
@@ -565,19 +1697,25 @@ def _assert_subnets_available(
         )
 
 
-def _resource_snapshot(docker: str, spec: dict[str, Any]) -> dict[str, Any]:
+def _resource_snapshot(
+    docker: str, spec: dict[str, Any], *, maintenance: bool = False
+) -> dict[str, Any]:
     names = _resource_names(spec)
+    def inspect(kind: str, name: str) -> dict[str, Any] | None:
+        if maintenance:
+            return _inspect(docker, kind, name, maintenance=True)
+        return _inspect(docker, kind, name)
     return {
         "containers": {
-            key: _inspect(docker, "container", names[key])
+            key: inspect("container", names[key])
             for key in ("appContainer", "caddyContainer")
         },
         "networks": {
-            key: _inspect(docker, "network", names[key])
+            key: inspect("network", names[key])
             for key in ("appNetwork", "egressNetwork", "ingressNetwork")
         },
         "volumes": {
-            key: _inspect(docker, "volume", names[key])
+            key: inspect("volume", names[key])
             for key in ("appDataVolume", "caddyDataVolume", "caddyConfigVolume")
         },
     }
@@ -607,12 +1745,26 @@ def _snapshot_hash(snapshot: dict[str, Any]) -> str:
     ).hexdigest()
 
 
+def _state_snapshot_hash(state: dict[str, Any] | None) -> str:
+    return hashlib.sha256(
+        json.dumps(state, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+
+
+def _runtime_plan_digest(plan: dict[str, Any]) -> str:
+    projection = {key: value for key, value in plan.items() if key not in {"spec", "planSha256"}}
+    return hashlib.sha256(
+        json.dumps(projection, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+
+
 def _port_443_available() -> None:
     executable = shutil.which("ss")
     if not executable:
         raise DeploymentKitError("Local HTTPS Auth requires 'ss' to inspect loopback port availability.")
     listeners = subprocess.run(
         [executable, "-H", "-ltn", f"sport = :{LOCAL_HTTPS_AUTH_PORT}"],
+        stdin=subprocess.DEVNULL,
         text=True,
         encoding="utf-8",
         errors="replace",
@@ -693,6 +1845,8 @@ def _resource_conflicts(
 
 def plan_local_https_auth(spec: dict[str, Any]) -> dict[str, Any]:
     _require_supported_host()
+    if spec.get("requirePersistenceInitialization"):
+        _require_default_docker_connection()
     docker = _docker()
     if spec.get("dockerContext") != "default":
         raise DeploymentKitError("The local HTTPS Auth plan is bound to an unsupported Docker context.")
@@ -702,6 +1856,8 @@ def plan_local_https_auth(spec: dict[str, Any]) -> dict[str, Any]:
     spec["dockerContext"] = "default"
     spec["dockerEngineId"] = _docker_engine_identity(docker)
     state = _load_state(spec)
+    if spec.get("requirePersistenceInitialization") and isinstance(state, dict):
+        _bind_persistence_database_path(spec, state)
     allow_resume = False
     if state and state.get("lifecycle") in {"partial", "blocked"}:
         raise DeploymentKitError(
@@ -721,7 +1877,7 @@ def plan_local_https_auth(spec: dict[str, Any]) -> dict[str, Any]:
                 "review status and use the exact scoped recovery action."
             )
         allow_resume = True
-    if state and state.get("lifecycle") not in {"removed", "partial-clean"} and not allow_resume:
+    if state and state.get("lifecycle") not in {"removed", "partial-clean", "persistence-only"} and not allow_resume:
         raise DeploymentKitError(
             "A partial local HTTPS Auth setup exists; inspect status and reconcile it before creating a new plan."
         )
@@ -735,11 +1891,13 @@ def plan_local_https_auth(spec: dict[str, Any]) -> dict[str, Any]:
         _port_443_available()
         _assert_subnets_available(docker, spec, subnets)
     snapshot = _resource_snapshot(docker, spec)
+    _validate_verified_persistence_handoff(spec, state, snapshot)
     _resource_conflicts(
         snapshot,
         allow_data_volume=bool(
             state and (
                 state.get("lifecycle") == "removed"
+                or state.get("lifecycle") == "persistence-only"
                 or state.get("resourceIds", {}).get("appDataVolume")
             )
         ),
@@ -750,7 +1908,7 @@ def plan_local_https_auth(spec: dict[str, Any]) -> dict[str, Any]:
         ),
     )
     material_snapshot = snapshot_material(spec)
-    return {
+    plan = {
         "schemaVersion": LOCAL_HTTPS_AUTH_SCHEMA_VERSION,
         "action": "deploy-local-https-auth",
         "ownerRepo": spec["ownerRepo"],
@@ -773,6 +1931,10 @@ def plan_local_https_auth(spec: dict[str, Any]) -> dict[str, Any]:
         "materialSnapshot": material_snapshot,
         "spec": spec,
     }
+    if spec.get("requirePersistenceInitialization"):
+        plan["stateSnapshot"] = _state_snapshot_hash(state)
+        plan["planSha256"] = _runtime_plan_digest(plan)
+    return plan
 
 
 def _base_state(plan: dict[str, Any]) -> dict[str, Any]:
@@ -803,6 +1965,7 @@ def _base_state(plan: dict[str, Any]) -> dict[str, Any]:
         "workspaceIdentity": spec.get("workspaceIdentity"),
         "dockerContext": spec.get("dockerContext"),
         "dockerEngineId": spec.get("dockerEngineId"),
+        "requirePersistenceInitialization": spec.get("requirePersistenceInitialization", False),
         "materialSnapshot": plan.get("materialSnapshot"),
         "trustOwnership": "uninstalled",
         "publicOrigin": LOCAL_HTTPS_AUTH_ORIGIN,
@@ -938,6 +2101,85 @@ def _create_volume(docker: str, spec: dict[str, Any], name: str, component: str)
 
 def _volume_id(volume: dict[str, Any]) -> str:
     return str(volume.get("CreatedAt") or volume.get("Mountpoint") or volume.get("Name"))
+
+
+def _validate_verified_persistence_handoff(
+    spec: dict[str, Any],
+    state: dict[str, Any] | None,
+    snapshot: dict[str, Any],
+) -> None:
+    if not isinstance(state, dict):
+        if spec.get("requirePersistenceInitialization"):
+            raise DeploymentKitError(
+                "Explicit local HTTPS Auth persistence initialization is required before runtime startup."
+            )
+        return
+    lifecycle = state.get("lifecycle")
+    persistence = state.get("persistence")
+    if isinstance(persistence, dict) and not spec.get("requirePersistenceInitialization"):
+        raise DeploymentKitError(
+            "This volume requires explicit persistence initialization; retain the opt-in for runtime startup."
+        )
+    if not spec.get("requirePersistenceInitialization") and not isinstance(persistence, dict):
+        return
+    if (
+        lifecycle == "persistence-blocked"
+        or not isinstance(persistence, dict)
+        or persistence.get("lifecycle") != "verified-current"
+        or persistence.get("imageId") != spec["image"]
+    ):
+        raise DeploymentKitError(
+            "Local HTTPS Auth persistence is not verified-current; explicit initialization or reconciliation is required."
+        )
+    database_file = _persistence_database_file(persistence)
+    environment = spec.get("environmentVariables")
+    if isinstance(environment, dict) and environment.get(
+        "ProjectForge__Authentication__DbPath"
+    ) != f"/data/{database_file}":
+        raise DeploymentKitError("The initialized persistence database path differs from the runtime plan.")
+    volume = snapshot["volumes"]["appDataVolume"]
+    recorded_volume_id = state.get("resourceIds", {}).get("appDataVolume")
+    if (
+        volume is None
+        or not recorded_volume_id
+        or _volume_id(volume) != recorded_volume_id
+        or persistence.get("volumeId") != recorded_volume_id
+    ):
+        raise DeploymentKitError(
+            "The initialized app-data volume identity changed or is missing; runtime startup is blocked."
+        )
+    if (
+        state.get("workspaceIdentity") != spec["workspaceIdentity"]
+        or state.get("dockerEngineId") != spec.get("dockerEngineId")
+        or _persistence_volume_identity(spec, volume, persistence.get("volumeGeneration"))
+        != persistence.get("volumeIdentity")
+    ):
+        raise DeploymentKitError("The initialized volume ownership or engine identity changed.")
+
+
+def _persistence_database_file(persistence: dict[str, Any]) -> str:
+    contract = persistence.get("maintenanceContract")
+    if (
+        not isinstance(contract, dict)
+        or hashlib.sha256(
+            json.dumps(contract, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        ).hexdigest() != persistence.get("contractSha256")
+    ):
+        raise DeploymentKitError("The reviewed persistence maintenance contract is missing or changed.")
+    database_file = contract.get("databaseFile")
+    if not isinstance(database_file, str) or not re.fullmatch(
+        r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", database_file
+    ):
+        raise DeploymentKitError("The reviewed persistence database filename is invalid.")
+    return database_file
+
+
+def _bind_persistence_database_path(spec: dict[str, Any], state: dict[str, Any]) -> None:
+    persistence = state.get("persistence")
+    if not isinstance(persistence, dict):
+        raise DeploymentKitError("The reviewed persistence maintenance contract is missing.")
+    database_file = _persistence_database_file(persistence)
+    spec["environmentVariables"]["ProjectForge__Authentication__DbPath"] = f"/data/{database_file}"
 
 
 def _mount_signature(mount: dict[str, Any]) -> tuple[object, ...]:
@@ -1133,6 +2375,8 @@ def _resume_active_runtime(docker: str, spec: dict[str, Any], state: dict[str, A
     drift, _ = _inspect_status(spec, state)
     if drift:
         raise DeploymentKitError("Local HTTPS Auth identity changed during resume; inspect status before retrying.")
+    if spec.get("requirePersistenceInitialization"):
+        state["persistence"]["keyEntries"] = _read_key_entries(spec, state, frozenset({app_id}))
     state["lifecycle"] = "active"
     state["healthStatus"] = health_status
     state["readyAt"] = datetime.now(timezone.utc).isoformat()
@@ -1151,6 +2395,221 @@ def _resume_active_runtime(docker: str, spec: dict[str, Any], state: dict[str, A
     }
 
 
+def _check_runtime_persistence_compatibility(
+    spec: dict[str, Any], state: dict[str, Any], snapshot: dict[str, Any]
+) -> None:
+    persistence = state["persistence"]
+    contract = persistence.get("maintenanceContract")
+    if not isinstance(contract, dict) or hashlib.sha256(
+        json.dumps(contract, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest() != persistence.get("contractSha256"):
+        raise DeploymentKitError("The reviewed persistence maintenance contract is missing or changed.")
+    app = snapshot["containers"]["appContainer"]
+    allowed_attachments: frozenset[str] = frozenset()
+    if app is not None:
+        cid = state.get("resourceIds", {}).get("appContainer")
+        mounts = app.get("Mounts")
+        app_state = app.get("State")
+        config = app.get("Config")
+        host = app.get("HostConfig")
+        data_mounts = [
+            item for item in mounts
+            if isinstance(item, dict) and item.get("Destination") == "/data"
+        ] if isinstance(mounts, list) else []
+        if (
+            not isinstance(cid, str)
+            or not _MAINTENANCE_CONTAINER_ID.fullmatch(cid)
+            or app.get("Id") != cid
+            or app.get("Image") != spec["image"]
+            or not isinstance(config, dict)
+            or not _labels_match(config.get("Labels"), _owner_labels(spec, "auth-app"))
+            or not isinstance(host, dict)
+            or not isinstance(host.get("RestartPolicy"), dict)
+            or host["RestartPolicy"].get("Name") != "no"
+            or not isinstance(app_state, dict)
+            or app_state.get("Running") is not False
+            or len(data_mounts) != 1
+            or data_mounts[0].get("Type") != "volume"
+            or data_mounts[0].get("Name") != _resource_names(spec)["appDataVolume"]
+            or data_mounts[0].get("RW") is not True
+        ):
+            raise DeploymentKitError("The existing app container is not the exact stopped persistence writer.")
+        allowed_attachments = frozenset({cid})
+    maintenance_spec = {
+        "ownerRepo": spec["ownerRepo"],
+        "appSlug": spec["appSlug"],
+        "environment": spec["environment"],
+        "workspaceIdentity": spec["workspaceIdentity"],
+        "dockerContext": spec["dockerContext"],
+        "dockerEngineId": spec["dockerEngineId"],
+        "image": spec["image"],
+        "maintenanceContract": contract,
+        "maintenanceContractSha256": persistence["contractSha256"],
+    }
+    _run_maintenance_container(
+        {
+            "spec": maintenance_spec,
+            "dockerEngineId": spec["dockerEngineId"],
+            "appDataVolume": _resource_names(spec)["appDataVolume"],
+        },
+        read_only=True,
+        arguments=contract["compatibilityArgs"],
+        allowed_attachments=allowed_attachments,
+    )
+    if persistence.get("runtimeStartIntent"):
+        observed = _read_key_entries(spec, state, allowed_attachments)
+        try:
+            _assert_key_continuity(persistence, observed)
+        except DeploymentKitError:
+            current = _load_state(spec)
+            if not isinstance(current, dict) or not isinstance(current.get("persistence"), dict):
+                raise DeploymentKitError("Persistence state changed while verifying key continuity.") from None
+            current["persistence"]["lifecycle"] = "blocked"
+            _safe_state_write(spec, current)
+            raise
+
+
+_DATA_PROTECTION_KEY_NAME = re.compile(
+    r"key-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.xml",
+    re.IGNORECASE,
+)
+
+
+def _assert_key_continuity(persistence: dict[str, Any], observed: dict[str, str]) -> None:
+    previous = persistence.get("keyEntries")
+    if (
+        not isinstance(previous, dict)
+        or any(not isinstance(key, str) or not isinstance(value, str) for key, value in previous.items())
+        or not any(_DATA_PROTECTION_KEY_NAME.fullmatch(item) for item in previous)
+        or any(observed.get(key) != value for key, value in previous.items())
+    ):
+        raise DeploymentKitError(
+            "Data Protection key continuity is unproved; preserve the volume and reconcile before runtime startup."
+        )
+
+
+def _read_key_entries(
+    spec: dict[str, Any], state: dict[str, Any], allowed_attachments: frozenset[str]
+) -> dict[str, str]:
+    docker = _docker()
+    image_id = _resolve_preparation_image(docker)
+    if image_id != state["persistence"].get("preparationImageId"):
+        raise DeploymentKitError("The reviewed persistence inspection image changed.")
+    image = _inspect(docker, "image", image_id)
+    config = image.get("Config") if isinstance(image, dict) else None
+    environment = config.get("Env") if isinstance(config, dict) else None
+    if not isinstance(environment, list) or any(not isinstance(item, str) for item in environment):
+        raise DeploymentKitError("The persistence inspection image environment is unavailable.")
+    command = (
+        '[ -d /data/keys ] && [ ! -L /data/keys ] || exit 3; '
+        'for path in /data/keys/* /data/keys/.[!.]* /data/keys/..?*; do '
+        '[ -e "$path" ] || [ -L "$path" ] || continue; '
+        '[ -f "$path" ] && [ ! -L "$path" ] || exit 3; '
+        'printf "%s\\t" "${path##*/}"; stat -c "%i:%s:%Y:%Z" "$path" || exit 3; done'
+    )
+    maintenance_spec = {
+        "ownerRepo": spec["ownerRepo"], "appSlug": spec["appSlug"],
+        "environment": spec["environment"], "workspaceIdentity": spec["workspaceIdentity"],
+    }
+    plan = {
+        "spec": maintenance_spec, "dockerEngineId": spec["dockerEngineId"],
+        "appDataVolume": _resource_names(spec)["appDataVolume"],
+    }
+    observations: list[dict[str, str]] = []
+    for _ in range(2):
+        result = _execute_maintenance_container(
+            plan, image=image_id, entrypoint="/bin/sh", arguments=["-c", command],
+            environment=environment, read_only=True, user=_AUTH_UID_GID, cap_add=[],
+            purpose="key-inspection", allowed_attachments=allowed_attachments,
+        )
+        lines = result["output"].splitlines()
+        if len(lines) > 1024:
+            raise DeploymentKitError("Data Protection key directory metadata is unsupported.")
+        entries: dict[str, str] = {}
+        for line in lines:
+            parts = line.split("\t")
+            if (
+                len(parts) != 2
+                or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", parts[0])
+                or not re.fullmatch(r"[0-9]+:[0-9]+:[0-9]+:[0-9]+", parts[1])
+                or parts[0] in entries
+            ):
+                raise DeploymentKitError("Data Protection key directory metadata is unsupported.")
+            entries[parts[0]] = parts[1]
+        observations.append(entries)
+    if observations[0] != observations[1]:
+        raise DeploymentKitError("Data Protection key directory changed during inspection.")
+    return observations[0]
+
+
+def _validate_initialized_runtime_container(
+    spec: dict[str, Any], cid: str, app: dict[str, Any]
+) -> dict[str, str]:
+    names = _resource_names(spec)
+    config = app.get("Config")
+    host = app.get("HostConfig")
+    state = app.get("State")
+    mounts = app.get("Mounts")
+    if not all(isinstance(value, dict) for value in (config, host, state)) or not isinstance(mounts, list):
+        raise DeploymentKitError("The initialized runtime container inspection is malformed.")
+    if any(not isinstance(item, dict) for item in mounts):
+        raise DeploymentKitError("The initialized runtime container mount inspection is malformed.")
+    material_sources = _docker_read_only_mount_sources(app, spec)
+    expected_mounts = {
+        ("volume", names["appDataVolume"], None, "/data", True),
+        *(
+            ("bind", None, material_sources[mount["target"]], mount["target"], False)
+            for mount in spec.get("readOnlyMounts", [])
+        ),
+    }
+    configured_mounts = host.get("Mounts")
+    data_config = [
+        mount for mount in configured_mounts
+        if isinstance(mount, dict) and mount.get("Target") == "/data"
+    ] if isinstance(configured_mounts, list) else []
+    env = config.get("Env")
+    environment: dict[str, str] = {}
+    if not isinstance(env, list):
+        raise DeploymentKitError("The initialized runtime environment inspection is malformed.")
+    for item in env:
+        if not isinstance(item, str) or "=" not in item:
+            raise DeploymentKitError("The initialized runtime environment inspection is malformed.")
+        name, value = item.split("=", 1)
+        if name in environment or _is_inline_secret_environment_key(name):
+            raise DeploymentKitError("The initialized runtime environment is unsafe or ambiguous.")
+        environment[name] = value
+    labels = {
+        **_owner_labels(spec, "auth-app"),
+        f"{_AUTH_LABEL_PREFIX}.spec-sha256": spec["specSha256"],
+    }
+    if (
+        not _MAINTENANCE_CONTAINER_ID.fullmatch(cid)
+        or app.get("Id") != cid
+        or app.get("Name") != "/" + names["appContainer"]
+        or app.get("Image") != spec["image"]
+        or config.get("Image") != spec["image"]
+        or config.get("User") != _AUTH_UID_GID
+        or not _labels_match(config.get("Labels"), labels)
+        or any(environment.get(key) != value for key, value in spec["environmentVariables"].items())
+        or state.get("Status") != "created"
+        or state.get("Running") is not False
+        or host.get("NetworkMode") != names["egressNetwork"]
+        or not isinstance(host.get("RestartPolicy"), dict)
+        or host["RestartPolicy"].get("Name") != "no"
+        or host.get("PortBindings") not in (None, {})
+        or host.get("PublishAllPorts") is not False
+        or {_mount_signature(item) for item in mounts} != expected_mounts
+        or len(mounts) != len(expected_mounts)
+        or len(data_config) != 1
+        or data_config[0].get("Type") != "volume"
+        or data_config[0].get("Source") != names["appDataVolume"]
+        or not isinstance(data_config[0].get("VolumeOptions"), dict)
+        or data_config[0].get("VolumeOptions", {}).get("NoCopy") is not True
+    ):
+        raise DeploymentKitError("The initialized runtime container differs from the reviewed image or mounts.")
+    return material_sources
+
+
 def _apply_local_https_auth_unlocked(plan: dict[str, Any]) -> dict[str, Any]:
     required = {
         "schemaVersion", "action", "ownerRepo", "appSlug", "environment",
@@ -1159,9 +2618,20 @@ def _apply_local_https_auth_unlocked(plan: dict[str, Any]) -> dict[str, Any]:
         "appRuntimePort", "healthPath", "environmentVariableNames", "specSha256",
         "inventorySnapshot", "materialSnapshot", "spec",
     }
-    if not isinstance(plan, dict) or set(plan) != required or plan.get("action") != "deploy-local-https-auth":
+    if not isinstance(plan, dict) or not isinstance(plan.get("spec"), dict):
         raise DeploymentKitError("Malformed local HTTPS Auth deployment plan.")
     spec = plan["spec"]
+    if spec.get("requirePersistenceInitialization"):
+        required.update({"stateSnapshot", "planSha256"})
+    if set(plan) != required or plan.get("action") != "deploy-local-https-auth":
+        raise DeploymentKitError("Malformed local HTTPS Auth deployment plan.")
+    if spec.get("requirePersistenceInitialization"):
+        unsigned_spec = {key: value for key, value in spec.items() if key != "specSha256"}
+        spec_hash = hashlib.sha256(
+            json.dumps(unsigned_spec, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()
+        if spec_hash != spec.get("specSha256") or plan["planSha256"] != _runtime_plan_digest(plan):
+            raise DeploymentKitError("The reviewed HTTPS deployment plan changed; create a fresh plan.")
     if (
         plan["ownerRepo"] != spec.get("ownerRepo")
         or plan["appSlug"] != spec.get("appSlug")
@@ -1180,19 +2650,36 @@ def _apply_local_https_auth_unlocked(plan: dict[str, Any]) -> dict[str, Any]:
     ):
         raise DeploymentKitError("Local HTTPS Auth plan identity differs from its normalized specification.")
     _require_supported_host()
+    if spec.get("requirePersistenceInitialization"):
+        _require_default_docker_connection()
     docker = _docker()
     if spec.get("dockerContext") != "default":
         raise DeploymentKitError("The local HTTPS Auth plan is bound to an unsupported Docker context.")
     if spec.get("dockerEngineId") and _docker_engine_identity(docker) != spec["dockerEngineId"]:
         raise DeploymentKitError("The Docker engine changed after planning; create a fresh plan.")
     state = _load_state(spec)
+    if (
+        spec.get("requirePersistenceInitialization")
+        and _state_snapshot_hash(state) != plan["stateSnapshot"]
+    ):
+        raise DeploymentKitError("The persistence state changed after planning; create a fresh HTTPS plan.")
     if isinstance(state, dict) and state.get("lifecycle") in {"partial", "blocked"}:
         raise DeploymentKitError(
             "Explicit local HTTPS Auth recovery is required; apply must not clean partial resources implicitly."
         )
     snapshot = _resource_snapshot(docker, spec)
+    _validate_verified_persistence_handoff(spec, state, snapshot)
     if _snapshot_hash(snapshot) != plan["inventorySnapshot"]:
         raise DeploymentKitError("Local HTTPS Auth inventory changed after planning; create a fresh plan.")
+    if spec.get("requirePersistenceInitialization"):
+        if not isinstance(state, dict):
+            raise DeploymentKitError("Explicit persistence initialization evidence is missing.")
+        _check_runtime_persistence_compatibility(spec, state, snapshot)
+        state = _load_state(spec)
+        snapshot = _resource_snapshot(docker, spec)
+        _validate_verified_persistence_handoff(spec, state, snapshot)
+        if _snapshot_hash(snapshot) != plan["inventorySnapshot"]:
+            raise DeploymentKitError("Local HTTPS Auth inventory changed during compatibility verification.")
     state = _load_state(spec)
     if isinstance(state, dict) and state.get("lifecycle") == "active":
         if state.get("specSha256") != spec["specSha256"]:
@@ -1209,6 +2696,7 @@ def _apply_local_https_auth_unlocked(plan: dict[str, Any]) -> dict[str, Any]:
         allow_data_volume=bool(
             state and (
                 previous_lifecycle == "removed"
+                or previous_lifecycle == "persistence-only"
                 or (
                     previous_lifecycle == "partial-clean"
                     and state.get("resourceIds", {}).get("appDataVolume")
@@ -1243,6 +2731,9 @@ def _apply_local_https_auth_unlocked(plan: dict[str, Any]) -> dict[str, Any]:
                 )
             old_root.unlink()
     state = _base_state(plan)
+    if previous_state and isinstance(previous_state.get("persistence"), dict):
+        state["schemaVersion"] = LOCAL_HTTPS_AUTH_PERSISTENCE_SCHEMA_VERSION
+        state["persistence"] = previous_state["persistence"]
     _journal(state, "provisioning-start")
     _safe_state_write(spec, state)
     caddyfile_content = _write_caddyfile(spec)
@@ -1269,7 +2760,18 @@ def _apply_local_https_auth_unlocked(plan: dict[str, Any]) -> dict[str, Any]:
     state["resourceIds"]["egressNetwork"] = egress["Id"]
     _journal(state, "egress-network-created")
     _safe_state_write(spec, state)
-    app_data = _create_volume(docker, spec, names["appDataVolume"], "app-data")
+    app_data_snapshot = snapshot["volumes"]["appDataVolume"]
+    if app_data_snapshot is None:
+        app_data = _create_volume(docker, spec, names["appDataVolume"], "app-data")
+    else:
+        app_data = app_data_snapshot
+        if (
+            previous_state
+            and previous_state.get("resourceIds", {}).get("appDataVolume") != _volume_id(app_data)
+        ):
+            raise DeploymentKitError(
+                "The retained local HTTPS Auth data volume identity changed; refusing runtime reuse."
+            )
     state["resourceIds"]["appDataVolume"] = _volume_id(app_data)
     _journal(state, "app-data-volume-created")
     _safe_state_write(spec, state)
@@ -1308,31 +2810,68 @@ def _apply_local_https_auth_unlocked(plan: dict[str, Any]) -> dict[str, Any]:
     )
     _verify_caddy_peer(docker, spec, state)
 
-    _run(
-        docker,
-        [
-            "run", "-d", "--name", names["appContainer"], "--restart", "no",
-            "--user", spec["runAs"], "--network", names["egressNetwork"],
-            "--mount", f"type=volume,source={names['appDataVolume']},target=/data",
-            *[
-                value
-                for mount in spec.get("readOnlyMounts", [])
-                for value in (
-                    "--mount",
-                    f"type=bind,source={mount['source']},target={mount['target']},readonly",
-                )
-            ],
-            *_docker_labels({**_owner_labels(spec, "auth-app"), f"{_AUTH_LABEL_PREFIX}.spec-sha256": spec["specSha256"]}),
-            *_auth_environment(spec),
-            spec["image"],
+    app_args = [
+        "--name", names["appContainer"], "--restart", "no",
+        "--user", spec["runAs"], "--network", names["egressNetwork"],
+        "--mount", f"type=volume,source={names['appDataVolume']},target=/data"
+        + (",volume-nocopy" if spec.get("requirePersistenceInitialization") else ""),
+        *[
+            value
+            for mount in spec.get("readOnlyMounts", [])
+            for value in (
+                "--mount",
+                f"type=bind,source={mount['source']},target={mount['target']},readonly",
+            )
         ],
-    )
-    app = _container(docker, names["appContainer"])
-    state["resourceIds"]["appContainer"] = app["Id"]
-    state["dockerReadOnlyMountSources"] = _docker_read_only_mount_sources(app, spec)
+        *_docker_labels({
+            **_owner_labels(spec, "auth-app"),
+            f"{_AUTH_LABEL_PREFIX}.spec-sha256": spec["specSha256"],
+            **(
+                {f"{_AUTH_LABEL_PREFIX}.operation-id": state["operationId"]}
+                if spec.get("requirePersistenceInitialization") else {}
+            ),
+        }),
+        *_auth_environment(spec),
+        spec["image"],
+    ]
+    if spec.get("requirePersistenceInitialization"):
+        _journal(state, "app-container-create-intent")
+        _safe_state_write(spec, state)
+        cid = _maintenance_run(docker, ["create", "--pull", "never", *app_args]).stdout.strip()
+        if not _MAINTENANCE_CONTAINER_ID.fullmatch(cid):
+            raise DeploymentKitError("The created Auth runtime container identity is unavailable.")
+        app = _maintenance_inspect(docker, "container", cid)
+        if (
+            not isinstance(app, dict)
+            or app.get("Id") != cid
+            or app.get("Name") != "/" + names["appContainer"]
+            or not isinstance(app.get("Config"), dict)
+            or not _labels_match(
+                app.get("Config", {}).get("Labels"),
+                {**_owner_labels(spec, "auth-app"), f"{_AUTH_LABEL_PREFIX}.operation-id": state["operationId"]},
+            )
+        ):
+            raise DeploymentKitError("The created Auth runtime container identity is ambiguous.")
+        state["resourceIds"]["appContainer"] = cid
+        _journal(state, "app-container-created")
+        _safe_state_write(spec, state)
+        state["dockerReadOnlyMountSources"] = _validate_initialized_runtime_container(spec, cid, app)
+        _safe_state_write(spec, state)
+        _maintenance_run(docker, ["network", "connect", names["appNetwork"], cid])
+        _verify_caddy_peer(docker, spec, state)
+        state["persistence"]["runtimeStartIntent"] = True
+        _journal(state, "app-container-start-intent")
+        _safe_state_write(spec, state)
+        _maintenance_run(docker, ["start", cid])
+    else:
+        _run(docker, ["run", "-d", *app_args])
+        app = _container(docker, names["appContainer"])
+        state["resourceIds"]["appContainer"] = app["Id"]
+        state["dockerReadOnlyMountSources"] = _docker_read_only_mount_sources(app, spec)
     _journal(state, "app-container-started")
     _safe_state_write(spec, state)
-    _run(docker, ["network", "connect", names["appNetwork"], names["appContainer"]])
+    if not spec.get("requirePersistenceInitialization"):
+        _run(docker, ["network", "connect", names["appNetwork"], names["appContainer"]])
     _verify_caddy_peer(docker, spec, state)
 
     thumbprint, _ = _export_ca_root(docker, spec, state)
@@ -1348,6 +2887,10 @@ def _apply_local_https_auth_unlocked(plan: dict[str, Any]) -> dict[str, Any]:
         _safe_state_write(spec, state)
         raise DeploymentKitError(
             "Local HTTPS Auth failed full post-start identity verification; runtime remains recoverable."
+        )
+    if spec.get("requirePersistenceInitialization"):
+        state["persistence"]["keyEntries"] = _read_key_entries(
+            spec, state, frozenset({state["resourceIds"]["appContainer"]})
         )
     state["lifecycle"] = "active"
     state["healthStatus"] = health_status
@@ -1471,6 +3014,7 @@ def _powershell(script: str) -> str:
     encoded = base64.b64encode(script.encode("utf-16le")).decode("ascii")
     completed = subprocess.run(
         [executable, "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
+        stdin=subprocess.DEVNULL,
         text=True,
         encoding="utf-8",
         errors="replace",
@@ -1489,6 +3033,7 @@ def _windows_path(path: Path) -> str:
         raise DeploymentKitError("wslpath is required to address the public CA root from Windows PowerShell.")
     completed = subprocess.run(
         [executable, "-w", str(path)],
+        stdin=subprocess.DEVNULL,
         text=True,
         encoding="utf-8",
         errors="replace",
@@ -1631,6 +3176,11 @@ def _inspect_status(spec: dict[str, Any], state: dict[str, Any]) -> tuple[list[s
         drift.append("docker-engine-or-context-changed")
     names = _resource_names(spec)
     resources = _resource_snapshot(docker, spec)
+    if isinstance(state.get("persistence"), dict):
+        try:
+            _validate_verified_persistence_handoff(spec, state, resources)
+        except DeploymentKitError:
+            drift.append("persistence-identity-or-state-drift")
     # Preserve protected-material findings from the preflight above.
     observed: dict[str, Any] = {}
     if state.get("lifecycle") == "removed":
@@ -1690,9 +3240,13 @@ def _inspect_status(spec: dict[str, Any], state: dict[str, Any]) -> tuple[list[s
                 if isinstance(entry, str) and "=" in entry:
                     key, value = entry.split("=", 1)
                     environment_values[key] = value
+            persistence = state.get("persistence")
+            contract = persistence.get("maintenanceContract") if isinstance(persistence, dict) else None
+            database_file = contract.get("databaseFile") if isinstance(contract, dict) else None
+            database_path = f"/data/{database_file}" if isinstance(database_file, str) else _AUTH_DB_PATH
             expected_environment = {
                 "ASPNETCORE_URLS": f"http://0.0.0.0:{state['runtimePort']}",
-                "ProjectForge__Authentication__DbPath": _AUTH_DB_PATH,
+                "ProjectForge__Authentication__DbPath": database_path,
                 "ProjectForge__Authentication__DataProtectionKeysPath": _AUTH_KEYS_PATH,
                 "ProjectForge__Authentication__PublicOrigin": LOCAL_HTTPS_AUTH_ORIGIN,
                 "ProjectForge__Authentication__TrustedProxyIp": state["caddyPeerIp"],
@@ -1882,6 +3436,15 @@ def local_https_auth_status_for_identity(
     state = _load_state(identity)
     if not state:
         return {"state": "not-configured", "mutated": False, "publicOrigin": LOCAL_HTTPS_AUTH_ORIGIN}
+    if state.get("lifecycle") in {"persistence-only", "persistence-blocked"}:
+        persistence = state.get("persistence")
+        return {
+            "state": "incomplete",
+            "mutated": False,
+            "lifecycle": state["lifecycle"],
+            "persistenceState": persistence.get("lifecycle") if isinstance(persistence, dict) else "unknown",
+            "appDataVolume": state.get("appDataVolumeName"),
+        }
     spec = {
         **identity,
         "image": state["appImage"],
@@ -1891,6 +3454,9 @@ def local_https_auth_status_for_identity(
         "networkSubnets": state["appNetworkSubnets"],
         "caddyPeerIp": state["caddyPeerIp"],
         "readOnlyMounts": state.get("readOnlyMounts", []),
+        "workspaceIdentity": state.get("workspaceIdentity"),
+        "dockerEngineId": state.get("dockerEngineId"),
+        "requirePersistenceInitialization": state.get("requirePersistenceInitialization", False),
     }
     return local_https_auth_status(spec)
 
@@ -1980,6 +3546,9 @@ def recover_local_https_auth(spec: dict[str, Any]) -> dict[str, Any]:
             "networkSubnets": state.get("appNetworkSubnets"),
             "caddyPeerIp": state.get("caddyPeerIp"),
             "readOnlyMounts": state.get("readOnlyMounts", []),
+            "workspaceIdentity": state.get("workspaceIdentity"),
+            "dockerEngineId": state.get("dockerEngineId"),
+            "requirePersistenceInitialization": state.get("requirePersistenceInitialization", False),
         }
         docker = _docker()
         if (
@@ -2033,6 +3602,9 @@ def remove_local_https_auth(spec: dict[str, Any]) -> dict[str, Any]:
                 "networkSubnets": state.get("appNetworkSubnets"),
                 "caddyPeerIp": state.get("caddyPeerIp"),
                 "readOnlyMounts": state.get("readOnlyMounts", []),
+                "workspaceIdentity": state.get("workspaceIdentity"),
+                "dockerEngineId": state.get("dockerEngineId"),
+                "requirePersistenceInitialization": state.get("requirePersistenceInitialization", False),
             }
         )
     with _lifecycle_lock(reconstructed):

@@ -1,10 +1,10 @@
 {
   "schemaVersion": 2,
   "package": "@mriekki/project-forge",
-  "version": "4.36.5",
+  "version": "4.36.6",
   "components": {
     "core": {
-      "revision": "91427346012dbb86c596ba831abcf6eb5a9f365a",
+      "revision": "10f72904d3011cbbac8288450e4f813590361e4c",
       "distribution": "greenfield-workspace",
       "files": [
         {
@@ -55,7 +55,7 @@
         {
           "source": "core/skills/setup/SKILL.md",
           "destination": ".github/skills/setup/SKILL.md",
-          "sha256": "0da233de8c8314370583abafa666cf96e2423a47c4d85603cd2e85cbe983064a"
+          "sha256": "8b1e7c6c04e99372246f815056f54150f14a7cd2fbfdd85b7c0af0e3fef53bd9"
         },
         {
           "source": "core/skills/build/SKILL.md",
@@ -95,7 +95,7 @@
         {
           "source": "core/skills/work-item-status/SKILL.md",
           "destination": ".github/skills/work-item-status/SKILL.md",
-          "sha256": "b09fc1b9666a81f5c5a85dc691a6db9869097fe560d45fc14dec71256eabdc52"
+          "sha256": "a243438e8483bfd7fb029a968107f33afd2cf0c80646641af17c47c7367d2b34"
         },
         {
           "source": "core/skills/cleanup-branches/SKILL.md",
@@ -225,7 +225,7 @@
         {
           "source": "core/process/SETUP_ACCEPTANCE_CHECKLIST.md",
           "destination": "docs/process/SETUP_ACCEPTANCE_CHECKLIST.md",
-          "sha256": "7fbac52f0810230763af48c01679bf81586ca9f8619ac1dd5cf990bd4b943f79"
+          "sha256": "54a03daeac7036bdfa2f3fdb0abe160119b63e90c861ddabc471412b643e5309"
         },
         {
           "source": "core/process/OPERATION_JOURNAL.md",
@@ -335,17 +335,17 @@
         {
           "source": "tools/vscode_work_item_status/extension/package.json",
           "destination": "tools/project-forge-vscode/work-item-status/extension/package.json",
-          "sha256": "1dd1f7bba7f6e519ad73f1ee8ad67900cabec2ef475b1b6bc5db931ab9cd615b"
+          "sha256": "10625131e2719ac26f6d6d8fe42dddae26dd1e3f275d6f51798b61f6a4de7ea4"
         },
         {
           "source": "tools/vscode_work_item_status/extension/extension.js",
           "destination": "tools/project-forge-vscode/work-item-status/extension/extension.js",
-          "sha256": "2688291de42fab15edd3487cc17410bf57d8358e9f606e292dc44c9cb0439009"
+          "sha256": "95321d737ac8b743f4ae35dca5634dd5fdd7789f5d755b1a8b0f601062484b19"
         },
         {
           "source": "tools/vscode_work_item_status/extension/README.md",
           "destination": "tools/project-forge-vscode/work-item-status/extension/README.md",
-          "sha256": "b5f1e2d6051fa7b62f724fcfbf9413ff5bbef61437c780bee566be66475f0855"
+          "sha256": "ff8a82e62c1869fd631b452db9c4321f152af3f122bed13cf980c82549eae4d1"
         },
         {
           "source": "tools/package/check_baseline.py",
@@ -445,7 +445,7 @@
         {
           "source": "core/skills/setup/SKILL.md",
           "destination": ".agents/skills/setup/SKILL.md",
-          "sha256": "0da233de8c8314370583abafa666cf96e2423a47c4d85603cd2e85cbe983064a"
+          "sha256": "8b1e7c6c04e99372246f815056f54150f14a7cd2fbfdd85b7c0af0e3fef53bd9"
         },
         {
           "source": "core/codex/explicit-only.openai.yaml",
@@ -525,7 +525,7 @@
         {
           "source": "core/skills/work-item-status/SKILL.md",
           "destination": ".agents/skills/work-item-status/SKILL.md",
-          "sha256": "b09fc1b9666a81f5c5a85dc691a6db9869097fe560d45fc14dec71256eabdc52"
+          "sha256": "a243438e8483bfd7fb029a968107f33afd2cf0c80646641af17c47c7367d2b34"
         },
         {
           "source": "core/codex/explicit-only.openai.yaml",
@@ -748,7 +748,7 @@
       }
     },
     "deployment": {
-      "revision": "91427346012dbb86c596ba831abcf6eb5a9f365a",
+      "revision": "10f72904d3011cbbac8288450e4f813590361e4c",
       "distribution": "greenfield-project",
       "files": [
         {
@@ -944,7 +944,7 @@
         {
           "source": "src/project_forge_deployment/local_cli.py",
           "destination": "tools/project-forge-deployment/project_forge_deployment/local_cli.py",
-          "sha256": "1717a1ab6581b3830090fb3f5b6dbe3a94e517dc52b71a1a1e99b76f7fca3830"
+          "sha256": "0e25f5e6c00d05c29038a74dfbc4f9bd210c2ed0d63d26bd51c87375d2a6067b"
         },
         {
           "source": "src/project_forge_deployment/local_extensions.py",
@@ -954,7 +954,7 @@
         {
           "source": "src/project_forge_deployment/local_https_auth.py",
           "destination": "tools/project-forge-deployment/project_forge_deployment/local_https_auth.py",
-          "sha256": "589c3a28f4c10131e7c23b91d08ce79c83220069f6c0fb174d0e905e34ba9b37"
+          "sha256": "77e492b77a77d0211d925fb33822467d43f75e0bfb8ea342309fcf430dfd7015"
         },
         {
           "source": "src/project_forge_deployment/local_runtime.py",
@@ -1144,7 +1144,7 @@
         {
           "source": "docs/LOCAL_WORKSTATION_EXTENSIONS.md",
           "destination": "docs/project-forge/LOCAL_WORKSTATION_EXTENSIONS.md",
-          "sha256": "7c52e53d06f8c4727a3c0097dfdb46d05687a2f727e8f5b871957d5de355303b"
+          "sha256": "1c50a7d15364b5a96ef59588f6e2c71acb7cc38619c8b9046a9cb01dc120a23d"
         },
         {
           "source": "docs/WORKSPACE_INSTANCES.md",

@@ -8,9 +8,9 @@ disable-model-invocation: true
 
 # Work Item Status
 
-Purpose: make local `docs/work-items/<ID>-...` folders easier to scan in VS Code without changing work-item paths, ticket content, or Project Forge workflow authority.
+Purpose: show a read-only Project Forge Work Items tree and decorate uniquely linked local `docs/work-items/<ID>-...` folders without changing work-item paths, ticket content, or Project Forge workflow authority. Select the configured `workItemSource` from `.github/project-forge-workspace.json`; support `local-docs` and `github-issues`, including Issue-only Projects.
 
-Normal `/setup` owns automatic installation/update of this Project Forge extension when local `docs/work-items` folders are present. This command remains the focused read-only inspection and manual enable/disable surface.
+Normal `/setup` owns automatic installation/update of this Project Forge extension for applicable `github-issues` or `local-docs` workspaces. This command remains the focused read-only inspection and manual enable/disable surface.
 
 Normal use is read-only:
 
@@ -26,7 +26,7 @@ The optional editor decoration uses the existing Project Forge progress vocabula
 ✓ COMPLETE
 ```
 
-No badge means Project Forge is not asserting an execution state for that folder.
+No badge means Project Forge is not asserting an execution state for that folder. In Issue mode a check represents an Issue closed as completed, not independently verified acceptance; in local-docs mode it represents a merged default-branch PR. The tree makes this distinction explicit.
 
 ## 1. Authority boundary
 
@@ -48,7 +48,7 @@ The local VS Code extension is deliberately conservative.
 - this checkout's current work branch; or
 - an open pull request whose hidden Project Forge marker or work-item branch identifies the folder ID.
 
-`✓ COMPLETE` may be shown when a merged pull request to the repository default branch identifies the work-item ID. New Project Forge delivery PRs should carry the hidden marker:
+In `local-docs`, `✓` may be shown when a merged pull request to the repository default branch identifies the work-item ID; its tooltip reports merged-PR evidence, not acceptance. New Project Forge delivery PRs should carry the hidden marker:
 
 ```html
 <!-- project-forge-work-item: <ID> -->
@@ -56,7 +56,9 @@ The local VS Code extension is deliberately conservative.
 
 At runtime, `<ID>` is replaced by the exact stable work-item ID already resolved for delivery. The marker is navigation metadata only. It does not prove acceptance, CI, deployment, or any other lifecycle gate. For older Project Forge PRs, the extension may use the repository's normal ID-backed branch naming as compatibility evidence.
 
-When GitHub CLI evidence is unavailable, the extension may still show current-branch `IN PROGRESS` state but must not invent merged/completed state.
+In `github-issues`, resolve exact same-repository Issues through verified unique stable markers or specification links. Use explicit Issue references and unambiguous branch/PR evidence for progress. An open Issue is not READY by default; a merged PR alone never completes it. An Issue closed as completed is displayed as tracker closure, not independent proof of acceptance or deployment. Reopened Issues clear completion; not-planned or unknown closures stay distinct. Waiting/blocked/planned require explicit evidence. Conflicting mappings do not decorate folders. Issue-only workspaces retain the tree without local artifacts.
+
+When GitHub CLI evidence is unavailable, local-docs may still show current-branch `IN PROGRESS` state but must not invent merged/completed state; Issue mode reports unavailable evidence without inventing Issue state.
 
 ## 3. Inspect status
 
@@ -72,9 +74,9 @@ For `status`, run it read-only:
 python tools/project-forge-vscode/work-item-status/install.py status --json
 ```
 
-Also check whether `docs/work-items` exists. If the Project uses an external-only work-item source with no local work-item folders, report the Explorer decoration as not applicable rather than creating a competing local hierarchy.
+Check the configured work-item authority as well as `docs/work-items`. For Issue-only Projects, the tree is applicable, while folder decoration is not; do not create a competing local hierarchy. Invalid configuration, unavailable GitHub evidence and ambiguous mappings are diagnostic states, not empty or completed backlogs.
 
-If local work-item folders are present but the package-managed installer is absent, route to `/project-forge-update`; do not clone Project Forge source repositories or download loose extension files as a workaround.
+If either tracking model is applicable but the package-managed installer is absent, route to `/project-forge-update`; do not clone Project Forge source repositories or download loose extension files as a workaround.
 
 A useful result is:
 
@@ -101,7 +103,7 @@ If both stable and Insiders roots exist and no active/explicit root identifies t
 
 ## 4. Enable
 
-Outside `/setup`, `/work-item-status enable` is explicit authorization for one bounded local editor change: install/update the Project Forge-owned extension in this developer's VS Code extensions directory. Normal `/setup` and `/setup local` already authorize the same bounded install when local `docs/work-items` folders are present, so do not ask for a second confirmation in that flow.
+Outside `/setup`, `/work-item-status enable` is explicit authorization for one bounded local editor change: install/update the Project Forge-owned extension in this developer's VS Code extensions directory. Normal `/setup` and `/setup local` already authorize the same bounded install when the configured tracking model is applicable, so do not ask for a second confirmation in that flow.
 
 Run:
 
@@ -117,7 +119,10 @@ The decorator then refreshes automatically and also exposes:
 
 ```text
 Project Forge: Refresh Work Item Status
+Project Forge: Work Item Diagnostics
 ```
+
+The **Project Forge Work Items** Explorer view shows per-workspace groups and diagnostics. Open the exact Issue, linked specification (when present and workspace-contained), or linked PR from the view. Diagnostics confirm that the actual extension host is active and report read failures without exposing raw CLI output or credentials.
 
 through the VS Code Command Palette.
 

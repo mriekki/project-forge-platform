@@ -90,6 +90,11 @@ def _add_https_spec(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--run-as", default="1654:1654")
     parser.add_argument("--env", action="append", default=[])
     parser.add_argument("--read-only-mount", action="append", default=[], metavar="SOURCE::TARGET")
+    parser.add_argument(
+        "--require-persistence-initialization",
+        action="store_true",
+        help="Require verified explicit SQLite initialization before HTTPS runtime startup",
+    )
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -154,7 +159,41 @@ def build_parser() -> argparse.ArgumentParser:
     https_plan.add_argument("--json", action="store_true")
     https_apply = https_actions.add_parser("apply", help="Apply a reviewed local Auth HTTPS plan")
     _add_https_spec(https_apply)
+    https_apply.add_argument("--plan-sha256", help="Reviewed deployment plan digest for explicit persistence")
     https_apply.add_argument("--json", action="store_true")
+    https_init_plan = https_actions.add_parser(
+        "init-plan",
+        help="Create a read-only plan for explicit local Auth SQLite initialization",
+    )
+    _add_https_identity(https_init_plan)
+    https_init_plan.add_argument("--image", required=True)
+    https_init_plan.add_argument("--maintenance-contract", required=True)
+    https_init_plan.add_argument("--json", action="store_true")
+    https_init_apply = https_actions.add_parser(
+        "init-apply",
+        help="Initialize only the exact owned local Auth SQLite volume",
+    )
+    _add_https_identity(https_init_apply)
+    https_init_apply.add_argument("--image", required=True)
+    https_init_apply.add_argument("--maintenance-contract", required=True)
+    https_init_apply.add_argument("--plan-sha256", required=True)
+    https_init_apply.add_argument("--json", action="store_true")
+    https_init_check = https_actions.add_parser(
+        "init-check",
+        help="Run a read-only compatibility check for initialized local Auth SQLite",
+    )
+    _add_https_identity(https_init_check)
+    https_init_check.add_argument("--image", required=True)
+    https_init_check.add_argument("--maintenance-contract", required=True)
+    https_init_check.add_argument("--json", action="store_true")
+    https_init_reconcile = https_actions.add_parser(
+        "init-reconcile",
+        help="Reconcile a provably completed local Auth SQLite initialization without retrying it",
+    )
+    _add_https_identity(https_init_reconcile)
+    https_init_reconcile.add_argument("--image", required=True)
+    https_init_reconcile.add_argument("--maintenance-contract", required=True)
+    https_init_reconcile.add_argument("--json", action="store_true")
     trust_status = https_actions.add_parser("trust-status", help="Inspect the exact Windows CurrentUser CA root")
     _add_https_identity(trust_status)
     trust_status.add_argument("--json", action="store_true")
@@ -184,6 +223,46 @@ def _local_https_main(args: argparse.Namespace) -> int:
     }
     if args.https_command == "status":
         _print(local_https_auth.local_https_auth_status_for_identity(**identity), as_json=args.json)
+        return 0
+    if args.https_command in {"init-plan", "init-apply", "init-check", "init-reconcile"}:
+        maintenance = local_https_auth.normalize_local_https_auth_maintenance_spec(
+            owner_repo=args.owner_repo,
+            environment=args.environment,
+            app_slug=args.app_slug,
+            image=args.image,
+            maintenance_contract=args.maintenance_contract,
+        )
+        if args.https_command == "init-reconcile":
+            _confirm(
+                args,
+                local_https_auth.LOCAL_HTTPS_AUTH_RECOVER_PHRASE,
+                f"reconcile local HTTPS Auth persistence for {args.app_slug} ({args.environment})",
+            )
+            _print(local_https_auth.reconcile_local_https_auth_initialization(maintenance), as_json=args.json)
+            return 0
+        plan = local_https_auth.plan_local_https_auth_initialization(maintenance)
+        _print(plan, as_json=args.json)
+        if args.https_command == "init-plan":
+            return 0
+        if args.https_command == "init-check":
+            _print(
+                local_https_auth.check_local_https_auth_initialization(plan),
+                as_json=args.json,
+            )
+            return 0
+        if args.plan_sha256 != plan["planSha256"]:
+            raise DeploymentKitError(
+                "The approved initialization plan changed; review a fresh init-plan before applying."
+            )
+        _confirm(
+            args,
+            local_https_auth.LOCAL_HTTPS_AUTH_INITIALIZE_WRITE_PHRASE,
+            f"initialize local HTTPS Auth persistence for {args.app_slug} ({args.environment})",
+        )
+        _print(
+            local_https_auth.apply_local_https_auth_initialization(plan),
+            as_json=args.json,
+        )
         return 0
     if args.https_command == "trust-status":
         _print(local_https_auth.local_https_auth_trust_status({
@@ -290,12 +369,17 @@ def _local_https_main(args: argparse.Namespace) -> int:
         run_as=args.run_as,
         environment_variables=_parse_env(args.env),
         read_only_mounts=[_parse_mount(value) for value in args.read_only_mount],
+        require_persistence_initialization=args.require_persistence_initialization,
     )
     plan = local_https_auth.plan_local_https_auth(spec)
     plan_view = {key: value for key, value in plan.items() if key not in {"spec", "inventorySnapshot", "materialSnapshot"}}
     _print(plan_view, as_json=args.json)
     if args.https_command == "plan":
         return 0
+    if spec.get("requirePersistenceInitialization") and args.plan_sha256 != plan.get("planSha256"):
+        raise DeploymentKitError(
+            "The reviewed deployment plan digest is missing or changed; review a fresh HTTPS plan."
+        )
     _confirm(
         args,
         local_https_auth.LOCAL_HTTPS_AUTH_DEPLOY_WRITE_PHRASE,
