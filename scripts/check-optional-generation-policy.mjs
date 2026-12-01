@@ -22,7 +22,7 @@ function keys(value, expected) {
     expected.every(key => Object.hasOwn(value, key));
 }
 function exact(value, re) {
-  return typeof value === 'string' && re.test(value);
+  return typeof value === 'string' && value === value.trim() && re.test(value);
 }
 
 // JSON.parse validates grammar, but does not reject duplicate keys or retain
@@ -162,7 +162,7 @@ async function fetchJson(url, fetchImpl, signal) {
 
 async function resolveMain(fetchImpl, signal) {
   const ref = await fetchJson(REF_URL, fetchImpl, signal);
-  need(record(ref) && ref.ref === 'refs/heads/main' && ref.url === REF_URL &&
+  need(record(ref) && ref.ref === 'refs/heads/main' && ref.url === 'https://api.github.com/repos/' + CP + '/git/refs/heads/main' &&
     record(ref.object) && ref.object.type === 'commit' && exact(ref.object.sha, SHA) &&
     ref.object.url === 'https://api.github.com/repos/' + CP + '/git/commits/' + ref.object.sha,
     'Invalid canonical Control Plane main identity');
