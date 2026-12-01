@@ -7,18 +7,18 @@ import {isDeepStrictEqual as equal} from 'node:util';
 import {pathToFileURL} from 'node:url';
 import {verifySuccessorRunEvidence,extractSuccessorProof,verifyReviewedHarness,REQUIRED_CODE_PATHS} from './native-successor-run-evidence.mjs';
 import {verifyPriorRegistryArchive,readReleaseArchiveProjection} from './prior-registry-archive.mjs';
-import {compareSuccessorEvidence} from './verify-native-successor-evidence.mjs';
+import {compareSuccessorEvidence,volumeProofProjection} from './verify-native-successor-evidence.mjs';
 import {validateNativeReceipt} from './native-source-receipt.mjs';
 import {verifyAssets} from './verify-assets.mjs';
 import {loadPackageData} from '../src/package-data.mjs';
 import {strictJson} from './strict-json.mjs';
 
 const pins=Object.freeze({
-  ".github/workflows/native-successor-main-qualification.yml": "830e7f1a16bd36d4d4f9027ffbe781f3b119c439",
+  ".github/workflows/native-successor-main-qualification.yml": "feee1cdf8bd289e07b1cb0878588dedfcf10c154",
   "tools/release/resolve_successor_request.py": "de3ed44e85b848ffd463102843fd5847e34791ce",
   "tools/release/verify_main_identity.py": "a7919cce83e31c11b506594481837dad5c86c10e",
   "tools/shared/verify_current_main_snapshot.py": "48158c418c4dacdd39206a5d8a068995d76f954b",
-  "tools/npm/qualify_native_successor.py": "68a3a84dd57982b95fc6af4fb54064698491ec87",
+  "tools/npm/qualify_native_successor.py": "548e2eb18de91cfc1974edef2925ec4062f997c1",
   "tools/npm/select_native_stable.py": "0bf0aeac8b2ca6e828cfd77a75df4b0aabca3b78",
   "tools/npm/assemble_selected_stable.py": "f60247c196271d01f1e33d9437e58a1fa7da4380",
   "tools/npm/build_manifest_preview.py": "d9fccb28a4a6e15a4322579927f26e2021464317",
@@ -27,7 +27,25 @@ const pins=Object.freeze({
   "tools/npm/build_versioned_preview.py": "be0e792bf9aa6bce49e6031cf7cd5740e876c997",
   "tools/release/native_revision_plan.py": "afa230b1a4961768be0d5e22a2ee14c953c290b7",
   "tools/release/plan_component_revisions.py": "3e93f443d4165b201a30c6aa717a9fa6f266ffae",
-  "tests/release/generated_consumer_selected_proof.py": "d9e9bfea4d14ba92b6c63fdf17badfc73b622154"
+  "tests/release/generated_consumer_selected_proof.py": "49eb45383f822eb2a742c8cd14f73dd6d75a4bf5",
+  "packages/deployment/tests/test_local_https_named_volume.py": "cb75071c9afd3db2f048642e032e82db4e67769c",
+  "packages/deployment/tests/fixtures/sqlite-image-conformance/Dockerfile": "76c9b7dbeaa8b1f3156f0e8323cb4c7eaa44a711",
+  "packages/deployment/tests/fixtures/sqlite-image-conformance/maintenance.py": "3bdf6393484e2a78c3fa2a91f89f66ba988266ac",
+  "packages/deployment/src/project_forge_deployment/box_platform_assets.py": "badb6aa2067eeafe13d21a0f3d94b60ec0044711",
+  "packages/deployment/src/project_forge_deployment/__init__.py": "d8f6a541094c084f6dd1fc12c9fdd3772032db46",
+  "packages/deployment/src/project_forge_deployment/local_https_auth.py": "a6d72ed02535eef8cf26341d844b9304ed804cf4",
+  "packages/deployment/src/project_forge_deployment/errors.py": "c8bdf7174b4c1ed4bcd6d1051cd9bf6e1b06398b",
+  "packages/deployment/src/project_forge_deployment/local_extensions.py": "d3ace5e8c9ac5ab4f908ad89a0e9e01f84cb0542",
+  "packages/deployment/src/project_forge_deployment/local_runtime.py": "78287e25c12dce1e9157dcafa247e36906d7c6a1",
+  "packages/deployment/src/project_forge_deployment/local_spec.py": "9b7ac49f5d831de9ff308debde7b9eed1ddb60fa",
+  "packages/deployment/src/project_forge_deployment/profiles.py": "862667685d02b93b130e140d6769e543b4615177",
+  "packages/deployment/src/project_forge_deployment/app_runtime.py": "bdc8a763079476475251f750c9229f1fecca5be0",
+  "packages/deployment/src/project_forge_deployment/app_runtime_remote.py": "15484f776042ebea4e3637f47b72ed392a9d0cbc",
+  "packages/deployment/src/project_forge_deployment/box_platform.py": "d4b57e21fba0de4d9ee149c2c044fc284e19dfcc",
+  "packages/deployment/src/project_forge_deployment/box_platform_remote.py": "11cc01413f67d45f82a84b738aaec187125a8fd9",
+  "packages/deployment/src/project_forge_deployment/ssh.py": "b329d10f8b4b3784bdfe69d219b64a8772a7d3b0",
+  "packages/deployment/src/project_forge_deployment/keys.py": "ec6bdac4f01bafae794c5d69a6ffc2bf7527c1a8",
+  "packages/deployment/src/project_forge_deployment/security.py": "88032808024fa87d948a129ee8bcf2aa811ee6ac"
 });
 const title='[project-forge-native-successor-preview]';
 const sha=/^[0-9a-f]{40}$/;
@@ -183,7 +201,8 @@ export function verifyPreview({selection,prior,observed,manifestBytes,evidence,s
     manifestSha256:selection.manifestSha256,candidateSha256:selection.candidateSha256,
     changedComponents:match.changedComponents,components:evidence.components,reproducibleArchive:true,
     disposableAllComponents:true,disposableGeneratedConsumers:true,previousAcceptanceAuthenticatedHere:false,
-    releaseAuthorized:false,published:false,productionAuthorized:false,sourceOwnershipTransferred:false}),
+    releaseAuthorized:false,published:false,productionAuthorized:false,sourceOwnershipTransferred:false,
+    ...volumeProofProjection(selection.version,match.changedComponents,sourceProof)}),
     'Exact private qualification proof differs from independent rebuild');
   return {result:'NATIVE_SUCCESSOR_PREVIEW_MATCH',version:selection.version,
     sourceCommit:selection.sourceCommit,manifestSha256:selection.manifestSha256,

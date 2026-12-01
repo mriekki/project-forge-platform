@@ -240,16 +240,16 @@ test('stable candidate verifier refuses rehearsal/private and inconsistent archi
 import {composeSuccessorIntent} from '../scripts/native-successor-intent.mjs';
 import {classifyNativeIntentRecovery} from '../scripts/native-source-receipt.mjs';
 
-function successorFixture(changed=true) {
+function successorFixture(changed=true, changedComponent='feedback', version='4.36.1') {
   const predecessor=fixture(()=>{},true);
   const receipt=JSON.parse(predecessor.receiptBytes);
-  const version='4.36.1', sourceCommit='d'.repeat(40);
+  const sourceCommit='d'.repeat(40);
   const ids=Object.keys(receipt.components).sort();
   const old=Object.fromEntries(ids.map(id=>{
     const {version:ignored,...rest}=receipt.components[id];return [id,rest];
   }));
   const next=structuredClone(old);
-  if(changed) next.feedback={revision:sourceCommit,revisionKind:'private-monorepo-git-commit',
+  if(changed) next[changedComponent]={revision:sourceCommit,revisionKind:'private-monorepo-git-commit',
     mappedInputSha256:'8'.repeat(64)};
   const componentDigests=Object.fromEntries(ids.map(id=>[id,next[id].mappedInputSha256]));
   const historicalSourceCommit='e'.repeat(40),shellTree='f'.repeat(40);
@@ -271,7 +271,7 @@ function successorFixture(changed=true) {
     candidateSha256:hash('sha256',candidate.archiveBytes),platformSource:'c'.repeat(40),
     qualificationEvent:'issues',nativeSourceMain:{result:'success',workflowRunId:40,runAttempt:1},
     platformMain:{result:'success',workflowRunId:41,runAttempt:1}};
-  const changedComponents=changed?['feedback']:[];
+  const changedComponents=changed?[changedComponent]:[];
   const evidence={schemaVersion:2,kind:'project-forge-native-stable-candidate-evidence',
     sourceCommit,manifestSha256:selection.manifestSha256,packageVersion:version,components:next,
     changedComponents,previousVersion:selection.previousVersion,previousReceiptSha256:selection.previousReceiptSha256,
@@ -336,11 +336,26 @@ test('successor intent refuses stale, altered, incomplete and independently mism
     x=>x.selection.releaseAuthorized=true
   ]) {const input=successorFixture();mutate(input);assert.throws(()=>composeSuccessorIntent(input));}
 });
+test('successor intent requires installed-volume proof for new releases without changing historical proofs',()=>{
+  const changed=successorFixture(true,'deployment','4.36.6');
+  changed.sourceProof.installedLocalHttpsVolumeProof='passed';
+  assert.deepEqual(composeSuccessorIntent(changed).changedComponents,['deployment']);
+  const unchanged=successorFixture(false,'feedback','4.36.6');
+  unchanged.sourceProof.installedLocalHttpsVolumeProof='not-required';
+  assert.deepEqual(composeSuccessorIntent(unchanged).changedComponents,[]);
+  for(const [fixture,value] of [
+    [successorFixture(true,'deployment','4.36.6'),undefined],
+    [successorFixture(true,'deployment','4.36.6'),'not-required'],
+    [successorFixture(false,'feedback','4.36.6'),'passed']
+  ]) {
+    if(value!==undefined) fixture.sourceProof.installedLocalHttpsVolumeProof=value;
+    assert.throws(()=>composeSuccessorIntent(fixture));
+  }
+});
 
 import {verifyPreview} from '../scripts/native-successor-admission-preview.mjs';
 
-function previewFixture(changed=true) {
-  const x=successorFixture(changed);
+function previewFromSuccessor(x) {
   const {manifestBytes,sourceCommit,previousSourceCommit,historicalSourceCommit,shellTree,componentDigests,coreVersion}=x.observed;
   const {version,previousVersion,previousReceiptSha256,manifestSha256,candidateSha256}=x.selection;
   return {selection:{version,previousVersion,previousReceiptSha256,manifestSha256,candidateSha256,sourceCommit,
@@ -348,6 +363,29 @@ function previewFixture(changed=true) {
     prior:x.prior,manifestBytes,evidence:x.evidence,sourceProof:x.sourceProof,archiveBytes:x.rebuiltArchive,
     observed:{sourceCommit,previousSourceCommit,historicalSourceCommit,shellTree,componentDigests,coreVersion}};
 }
+function previewFixture(changed=true, changedComponent='feedback', version='4.36.1') {
+  const x=successorFixture(changed,changedComponent,version);
+  x.sourceProof.installedLocalHttpsVolumeProof=
+    changed && changedComponent==='deployment'?'passed':'not-required';
+  return previewFromSuccessor(x);
+}
+test('preview and intent apply the same historical and current proof schema',()=>{
+  for(const [version,changed,component,value,valid] of [
+    ['4.36.1',true,'feedback',undefined,true],
+    ['4.36.1',true,'feedback','not-required',true],
+    ['4.36.1',true,'feedback','passed',false],
+    ['4.36.6',true,'deployment','passed',true],
+    ['4.36.6',true,'deployment',undefined,false],
+    ['4.36.6',false,'feedback','not-required',true]
+  ]) {
+    const x=successorFixture(changed,component,version);
+    if(value!==undefined) x.sourceProof.installedLocalHttpsVolumeProof=value;
+    for(const verify of [()=>composeSuccessorIntent(x),()=>verifyPreview(previewFromSuccessor(x))]) {
+      if(valid) assert.doesNotThrow(verify);
+      else assert.throws(verify);
+    }
+  }
+});
 test('independent preview compares exact native predecessor, selection, assembly and source proof before a mirror exists',()=>{
   for(const changed of [true,false]){
     const x=previewFixture(changed);
@@ -357,6 +395,21 @@ test('independent preview compares exact native predecessor, selection, assembly
     assert.equal(result.candidateSha256,x.selection.candidateSha256);
     for(const k of ['publicMirrorVerified','releaseAuthorized','publicationAuthorized','productionAuthorized'])
       assert.equal(result[k],false);
+  }
+});
+test('independent preview requires the correct installed-volume proof for deployment changes',()=>{
+  const changed=previewFixture(true,'deployment','4.36.6');
+  assert.deepEqual(verifyPreview(changed).changedComponents,['deployment']);
+  const unchanged=previewFixture(false,'feedback','4.36.6');
+  assert.deepEqual(verifyPreview(unchanged).changedComponents,[]);
+  for(const [fixture,value] of [
+    [previewFixture(true,'deployment','4.36.6'),'not-required'],
+    [previewFixture(true,'deployment','4.36.6'),undefined],
+    [previewFixture(false,'feedback','4.36.6'),'passed']
+  ]) {
+    if(value===undefined) delete fixture.sourceProof.installedLocalHttpsVolumeProof;
+    else fixture.sourceProof.installedLocalHttpsVolumeProof=value;
+    assert.throws(()=>verifyPreview(fixture));
   }
 });
 test('independent preview rejects mismatched predecessor, manifest, source proof or candidate archive',()=>{
@@ -369,6 +422,7 @@ test('independent preview rejects mismatched predecessor, manifest, source proof
     x=>x.evidence.releaseAuthorized=true,
     x=>x.sourceProof.disposableGeneratedConsumers=false,
     x=>x.sourceProof.candidateSha256='0'.repeat(64),
+    x=>x.sourceProof.unreviewedField=true,
     x=>x.archiveBytes[0]^=1
   ]){const x=previewFixture();mutate(x);assert.throws(()=>verifyPreview(x));}
 });

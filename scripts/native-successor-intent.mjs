@@ -7,7 +7,7 @@
 import {createHash} from 'node:crypto';
 import {isDeepStrictEqual as equal} from 'node:util';
 import {verifyPriorRegistryArchive,readReleaseArchiveProjection} from './prior-registry-archive.mjs';
-import {compareSuccessorEvidence} from './verify-native-successor-evidence.mjs';
+import {compareSuccessorEvidence,volumeProofProjection} from './verify-native-successor-evidence.mjs';
 import {validateNativeReceipt,constructNativeIntent} from './native-source-receipt.mjs';
 import {verifyNativeStableCandidate} from './native-stable-candidate-verifier.mjs';
 
@@ -72,7 +72,8 @@ export function composeSuccessorIntent({selection,prior,observed,evidence,source
     changedComponents:comparison.changedComponents,components:evidence.components,
     reproducibleArchive:true,disposableAllComponents:true,disposableGeneratedConsumers:true,
     previousAcceptanceAuthenticatedHere:false,releaseAuthorized:false,published:false,
-    productionAuthorized:false,sourceOwnershipTransferred:false
+    productionAuthorized:false,sourceOwnershipTransferred:false,
+    ...volumeProofProjection(selection.version,comparison.changedComponents,sourceProof)
   }),'Exact source qualification proof differs');
   const intent=constructNativeIntent({
     package:{name:'@mriekki/project-forge',version:selection.version},

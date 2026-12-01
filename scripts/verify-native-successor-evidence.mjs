@@ -27,6 +27,13 @@ function advancing(next,previous) {
   for(let i=0;i<3;i++) if(a[i]!==b[i]) return a[i]>b[i];
   return false;
 }
+export function volumeProofProjection(version,changedComponents,sourceProof) {
+  need(exact(version,STABLE),'Exact stable version required');
+  // Preserve historical proof shapes; 4.36.6 and later require this evidence.
+  const required=version==='4.36.6'||advancing(version,'4.36.6');
+  if(!required&&!Object.hasOwn(sourceProof,'installedLocalHttpsVolumeProof')) return {};
+  return {installedLocalHttpsVolumeProof:changedComponents.includes('deployment')?'passed':'not-required'};
+}
 function record(id,item) {
   fields(item,['revision','revisionKind','mappedInputSha256',...(id==='core'?['version']:[])],
     'prior component');
