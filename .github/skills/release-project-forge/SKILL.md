@@ -13,6 +13,8 @@ disable-model-invocation: true
 
 The first stable native-source release, 4.36.0, is published, verified and stable-aligned. The former multi-repository cloud preparation workflow now refuses execution before credentials or release-branch writes; legacy new publication is disabled. Do not invoke the legacy local preparation script for a new release either. The legacy cloud/local instructions below are retained only as historical reference until the repeatable native release workflow is qualified. The exact 4.36.0 native publisher is version-specific, not authority for subsequent versions. For a new release, report `NATIVE RELEASE QUALIFICATION REQUIRED` and use the reviewed native-source selection, qualification and independent public rebuild process; do not stage a new version with the historical path. Existing publication identity and receipt history remain intact. No consumer update or Production deployment is implied.
 
+**Current native successor authority:** the live [one-use publication contract](../../../docs/NATIVE_SUCCESSOR_ONE_USE_PUBLICATION.md) and native admission/authorization/publication validators supersede the historical mechanics below. Bare invocation or a generic full-lifecycle request does not authorize a native publish. Obtain explicit exact-candidate owner publication authorization and the dedicated one-use native authorization record before immutable selection; preserve the separate reviewed merge/finalize and protected trust gates. Never use a historical trigger or retry an ambiguous publication.
+
 ### Historical preparation modes
 
 Release preparation had two first-class execution modes:
@@ -32,7 +34,7 @@ Do not ask for repeated ceremonial confirmations inside an active end-to-end aut
 
 **Granular authorization** remains available when the Developer explicitly narrows the request to preparation, merge, publication, or another bounded stage. Do not infer broader permission in that case.
 
-A bare `/release-project-forge` invocation authorizes safe release-preparation mechanics but not npm publication unless the surrounding user instruction or the normal Project Forge full-lifecycle default already supplies publication authorization.
+For native successors, a bare `/release-project-forge` invocation is read-only unless a bounded action is authorized. The historical authorization modes above cannot supply native exact-candidate publication authorization or override separate native merge/protected trust gates.
 
 ## 1. Resume from observed state
 
@@ -256,7 +258,7 @@ If the receipt is missing, create it in the smallest alignment PR that advances 
 
 If only mutable package/revision pointers are stale and the immutable operating contract remains valid, update the pointers/assertions and missing receipt only. If operating behavior changed materially, create a new immutable contract snapshot. Never edit a published immutable snapshot in place.
 
-The stable alignment guard requires a valid receipt for the package selected by `chatgpt/current.json`.
+The stable alignment guard requires a valid receipt for the package selected by `chatgpt/current.json`. Before advancing stable, independently qualify every proposed advertised optional profile for the exact accepted Bootstrap revision and actual verified published package version/archive, using the established disposable generated/copied/staged/refusal mechanism. A validated prepared receipt may support that proof before the alignment PR merges; do not require the candidate to be advertised already. The public Control Plane owns the exact schema-2 qualified tuple inventory. Obtain independent review and separate approval/merge of the exact tuples with successful Control Plane main CI, and retain currently advertised tuples until explicitly reconciled. Record the exact Control Plane commit and qualification evidence on the owning record; public policy lookup alone proves neither CI nor owner authorization. Required Platform CI validates the proposed stable descriptor, not the mirror package.json; alignment and stable health recheck the current public policy. Reobserve both sides before alignment merge and after main CI. HOLD on absent, changed, or unqualified evidence; never silently remove advertised profiles or downgrade stable. If publication is verified but qualification/alignment is pending, record published-not-aligned, preserve receipt/one-use evidence and resume without republishing or rotating authorization. Native explicit alignment merge approval remains required; the historical end-to-end mechanics below do not override that boundary.
 
 - with active end-to-end authorization, create the smallest alignment PR, verify its exact diff/required CI, then merge the unchanged reviewed head automatically and verify post-merge CI plus `Public ChatGPT Contract Alignment`;
 - with granular authorization, the follow-up PR has its normal human merge/finalize gate and publication alone does not authorize merging it.
