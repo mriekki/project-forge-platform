@@ -36,7 +36,7 @@ const pins=Object.freeze({
   "packages/deployment/tests/fixtures/sqlite-image-conformance/maintenance.py": "3bdf6393484e2a78c3fa2a91f89f66ba988266ac",
   "packages/deployment/src/project_forge_deployment/box_platform_assets.py": "badb6aa2067eeafe13d21a0f3d94b60ec0044711",
   "packages/deployment/src/project_forge_deployment/__init__.py": "d8f6a541094c084f6dd1fc12c9fdd3772032db46",
-  "packages/deployment/src/project_forge_deployment/local_https_auth.py": "a6d72ed02535eef8cf26341d844b9304ed804cf4",
+  "packages/deployment/src/project_forge_deployment/local_https_auth.py": "91ee22c889f693b937cb967ebaef8f114b8b371f",
   "packages/deployment/src/project_forge_deployment/errors.py": "c8bdf7174b4c1ed4bcd6d1051cd9bf6e1b06398b",
   "packages/deployment/src/project_forge_deployment/local_extensions.py": "d3ace5e8c9ac5ab4f908ad89a0e9e01f84cb0542",
   "packages/deployment/src/project_forge_deployment/local_runtime.py": "78287e25c12dce1e9157dcafa247e36906d7c6a1",
