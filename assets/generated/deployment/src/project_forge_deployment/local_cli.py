@@ -60,12 +60,24 @@ def _parse_mount(value: str) -> dict[str, str]:
         raise DeploymentKitError("--read-only-mount requires SOURCE::TARGET.") from error
 
 
-def _confirm(args: argparse.Namespace, phrase: str, action: str) -> None:
+def _confirm(args: argparse.Namespace, phrase: str, action: str, *, json_output: bool = False) -> None:
     if getattr(args, "yes", False):
         return
-    entered = input(f"Type {phrase} to {action}: ").strip()
+    prompt = f"Type {phrase} to {action}: "
+    if json_output:
+        print(prompt, end="", file=sys.stderr, flush=True)
+        entered = input().strip()
+    else:
+        entered = input(prompt).strip()
     if entered != phrase:
         raise DeploymentKitError(f"{action.capitalize()} was not authorized.")
+
+
+def _print_trust_preview(value: Any, *, as_json: bool) -> None:
+    if as_json:
+        print(json.dumps(value, indent=2, sort_keys=True), file=sys.stderr)
+    else:
+        _print(value, as_json=False)
 
 
 def _add_sqlite_identity(parser: argparse.ArgumentParser) -> None:
@@ -204,6 +216,17 @@ def build_parser() -> argparse.ArgumentParser:
     _add_https_identity(trust_remove)
     trust_remove.add_argument("--thumbprint", required=True)
     trust_remove.add_argument("--json", action="store_true")
+    trust_reconcile = https_actions.add_parser(
+        "trust-reconcile", help="Reconcile an interrupted or legacy Windows trust operation"
+    )
+    _add_https_identity(trust_reconcile)
+    trust_reconcile.add_argument(
+        "--action", required=True,
+        choices=("checkpoint", "absent", "keep-unowned", "remove-uncertain", "bind-project", "restore-project"),
+    )
+    trust_reconcile.add_argument("--thumbprint", required=True)
+    trust_reconcile.add_argument("--windows-sid", required=True)
+    trust_reconcile.add_argument("--json", action="store_true")
     https_remove = https_actions.add_parser("remove", help="Stop the app and remove its exact HTTPS resources")
     _add_https_identity(https_remove)
     https_remove.add_argument("--json", action="store_true")
@@ -277,7 +300,7 @@ def _local_https_main(args: argparse.Namespace) -> int:
             "appSlug": args.app_slug,
             "environment": args.environment,
         })
-        _print(trust, as_json=args.json)
+        _print_trust_preview(trust, as_json=args.json)
         if trust["state"] != "not-installed" or trust.get("certificateState") != "valid":
             raise DeploymentKitError(
                 "The local HTTPS Auth trust root is not in an installable state; inspect the exact thumbprint first."
@@ -286,6 +309,7 @@ def _local_https_main(args: argparse.Namespace) -> int:
             args,
             local_https_auth.LOCAL_HTTPS_AUTH_TRUST_WRITE_PHRASE,
             f"install the local HTTPS Auth CA root for {args.app_slug} ({args.environment})",
+            json_output=args.json,
         )
         _print(
             local_https_auth.install_local_https_auth_trust({
@@ -302,11 +326,12 @@ def _local_https_main(args: argparse.Namespace) -> int:
             "appSlug": args.app_slug,
             "environment": args.environment,
         })
-        _print(trust, as_json=args.json)
+        _print_trust_preview(trust, as_json=args.json)
         _confirm(
             args,
             local_https_auth.LOCAL_HTTPS_AUTH_TRUST_REMOVE_PHRASE,
             f"remove the exact local HTTPS Auth CA thumbprint for {args.app_slug} ({args.environment})",
+            json_output=args.json,
         )
         _print(
             local_https_auth.remove_local_https_auth_trust(
@@ -319,6 +344,23 @@ def _local_https_main(args: argparse.Namespace) -> int:
             ),
             as_json=args.json,
         )
+        return 0
+    if args.https_command == "trust-reconcile":
+        identity = {
+            "ownerRepo": args.owner_repo,
+            "appSlug": args.app_slug,
+            "environment": args.environment,
+        }
+        _print_trust_preview(local_https_auth.local_https_auth_trust_status(identity), as_json=args.json)
+        phrase = (
+            local_https_auth.LOCAL_HTTPS_AUTH_TRUST_UNCERTAIN_REMOVE_PHRASE
+            if args.action == "remove-uncertain"
+            else local_https_auth.LOCAL_HTTPS_AUTH_TRUST_RECONCILE_PHRASE
+        )
+        _confirm(args, phrase, f"reconcile local HTTPS Auth trust using {args.action}", json_output=args.json)
+        _print(local_https_auth.reconcile_local_https_auth_trust(
+            identity, action=args.action, thumbprint=args.thumbprint, windows_sid=args.windows_sid,
+        ), as_json=args.json)
         return 0
     if args.https_command == "remove":
         status = local_https_auth.local_https_auth_status_for_identity(**identity)

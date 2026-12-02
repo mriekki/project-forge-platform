@@ -93,6 +93,12 @@ def build_parser() -> argparse.ArgumentParser:
     setup_sub = setup.add_subparsers(dest="command", required=True)
     setup_status = setup_sub.add_parser("status", help="Show one terminal readiness model for a remote target")
     setup_status.add_argument("name")
+    setup_status.add_argument("--owner-repo", help="Exact Project repository for proof receipt scope")
+    setup_status.add_argument("--environment", help="Logical Project environment for proof receipt scope")
+    setup_status.add_argument(
+        "--production", action="store_true",
+        help="Check a Production-class proof context; requires --owner-repo and --environment",
+    )
     setup_status.add_argument("--json", action="store_true")
     setup_check = setup_sub.add_parser(
         "check",
@@ -238,7 +244,31 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
         if args.group == "setup" and args.command == "status":
-            _print(remote_setup_status(args.name), as_json=args.json)
+            if (args.owner_repo is None) != (args.environment is None):
+                raise DeploymentKitError(
+                    "--owner-repo and --environment must be supplied together for setup status."
+                )
+            if args.production and (args.owner_repo is None or args.environment is None):
+                raise DeploymentKitError(
+                    "--production requires --owner-repo and --environment for setup status."
+                )
+            if args.owner_repo is None and args.environment is None:
+                status = remote_setup_status(args.name)
+            else:
+                # Reuse the exact read-only proof, receipt freshness, and
+                # isolation reconciliation from plan; status adds no new
+                # authority or remote mutation.
+                planned = remote_setup_plan(
+                    args.name,
+                    owner_repo=args.owner_repo,
+                    environment=args.environment,
+                    production=args.production,
+                )
+                status = {
+                    key: value for key, value in planned.items()
+                    if key not in {"next", "diagnosticSummary"}
+                }
+            _print(status, as_json=args.json)
             return 0
         if args.group == "setup" and args.command == "check":
             if args.production and (args.owner_repo is None or args.environment is None):

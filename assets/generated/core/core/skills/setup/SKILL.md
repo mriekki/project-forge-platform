@@ -126,6 +126,20 @@ For a read-only generated setup check, use the script's check mode when supporte
 setup --check
 ```
 
+### WSL2 editor-host evidence and handoff
+
+Distinguish a failed declared tool check from an unobservable VS Code Remote - WSL extension host. A generated check reporting `UNVERIFIED VS Code WSL extension host` in an external/assistant WSL shell is not evidence that the tools or extensions are missing. Do not reinstall tools, infer extension activation, or report the entire workspace failed solely because that shell cannot observe the editor host. Actual missing bridge, failed tool checks, or missing required extensions remain actionable failures; do not waive any required check.
+
+Reconcile existing successful generated check evidence supplied by the Builder from the same checkout, workstation, WSL distribution and Remote - WSL editor context, when current and not contradicted by later changes or failures. In particular, `PASS VS Code WSL extension host` and the successful required checks establish the reported host/check result; identify it as Builder-supplied evidence, not an assistant-side observation. Preserve confirmed human workspace acceptance separately. Do not request the same check or acceptance again solely because an assistant-side shell lacks editor-host context. Evidence from another checkout/host, stale configuration, changed prerequisites or conflicting results requires reconciliation; unverified or absent evidence is not PASS.
+
+If the required editor-host evidence alone is missing or stale, ask the Builder to open this repository in VS Code Remote - WSL, then run this read-only check from that window's integrated terminal at the repository root:
+
+```bash
+./scripts/setup.sh --check
+```
+
+Request the relevant check result only, not private paths or secrets. Do not ask for SSH key passphrases in chat or repeat normal setup/install solely to obtain editor-host evidence. Keep fresh-shell tool discovery, Work-item Explorer activation and human acceptance as separate readiness dimensions; this handoff grants no setup override, deployment or write authorization.
+
 A manually invoked `/setup` authorizes routine, bounded, non-destructive local setup that the generated script already owns: supported tool installation, VS Code extension installation, dependency restore, personal Project Forge profile initialization, and other declared workstation preparation.
 
 Before a large workstation install run, surface all currently knowable prerequisites together when the generated tooling exposes them: missing tools, runtime/version pins, editor extensions, Docker operational state, interactive elevation/terminal requirements, and durable fresh-shell discovery. Group unavoidable sudo/administrator or secret-bearing prompts into clear terminal handoffs instead of discovering them one installer at a time.

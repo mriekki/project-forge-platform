@@ -110,4 +110,6 @@ def main(argv: list[str] | None = None) -> int:
         print("Command group: tear-down  Scoped destructive Project environment/local cleanup")
         print("Command group: topology  Project-owned logical environment binding")
         print("Target command: inventory  Read app-owned tear-down candidates without writes")
+        print("Example: project-forge-deploy target agent-session <target> -- environment setup status <target> --json")
+        print("After agent-session --, pass the group/subcommand directly; use target agent-run for a local program.")
     return core_main(args)
