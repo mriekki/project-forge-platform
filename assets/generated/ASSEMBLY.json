@@ -1,10 +1,10 @@
 {
   "schemaVersion": 2,
   "package": "@mriekki/project-forge",
-  "version": "4.36.6",
+  "version": "4.36.7",
   "components": {
     "core": {
-      "revision": "10f72904d3011cbbac8288450e4f813590361e4c",
+      "revision": "4cd6adf5fe320c1fd44d25cf09f551d3fd4f6694",
       "distribution": "greenfield-workspace",
       "files": [
         {
@@ -55,7 +55,7 @@
         {
           "source": "core/skills/setup/SKILL.md",
           "destination": ".github/skills/setup/SKILL.md",
-          "sha256": "8b1e7c6c04e99372246f815056f54150f14a7cd2fbfdd85b7c0af0e3fef53bd9"
+          "sha256": "7a54108b2110c5f8faa0aad55fd93cc4e857ccee8efa9708ca258c286333ee8e"
         },
         {
           "source": "core/skills/build/SKILL.md",
@@ -445,7 +445,7 @@
         {
           "source": "core/skills/setup/SKILL.md",
           "destination": ".agents/skills/setup/SKILL.md",
-          "sha256": "8b1e7c6c04e99372246f815056f54150f14a7cd2fbfdd85b7c0af0e3fef53bd9"
+          "sha256": "7a54108b2110c5f8faa0aad55fd93cc4e857ccee8efa9708ca258c286333ee8e"
         },
         {
           "source": "core/codex/explicit-only.openai.yaml",
@@ -748,7 +748,7 @@
       }
     },
     "deployment": {
-      "revision": "10f72904d3011cbbac8288450e4f813590361e4c",
+      "revision": "4cd6adf5fe320c1fd44d25cf09f551d3fd4f6694",
       "distribution": "greenfield-project",
       "files": [
         {
@@ -844,7 +844,7 @@
         {
           "source": "src/project_forge_deployment/cli.py",
           "destination": "tools/project-forge-deployment/project_forge_deployment/cli.py",
-          "sha256": "5f22a0fed79fe7dcb12b94f670bda04ea503f5254ccacfd841f03dfedd2ceeb5"
+          "sha256": "e378c7f995a6de0c003f678d9c8be351d842f6bb82e9c0e6b3800db45a16de47"
         },
         {
           "source": "src/project_forge_deployment/doctor.py",
@@ -854,12 +854,12 @@
         {
           "source": "src/project_forge_deployment/entrypoint.py",
           "destination": "tools/project-forge-deployment/project_forge_deployment/entrypoint.py",
-          "sha256": "c9dd332a68e923ef15a9f228e0666306c9692dd3ffe724b73160ce313f627ab6"
+          "sha256": "7a0b2667c45a151ff40ae604ef3c3d67fe2fe022a4823c05307ac6a544315f93"
         },
         {
           "source": "src/project_forge_deployment/environment_cli.py",
           "destination": "tools/project-forge-deployment/project_forge_deployment/environment_cli.py",
-          "sha256": "ff4883a491dc4b4fab4e4c2afbb2eb3f65ddce6ae7ff22df7ab355ded5cc4f6b"
+          "sha256": "b53cea9eaf09d83f66eab276a2ee62f402ad0e19d147172fa7961e23e9ff92fd"
         },
         {
           "source": "src/project_forge_deployment/environment_isolation.py",
@@ -874,7 +874,7 @@
         {
           "source": "src/project_forge_deployment/environment_setup.py",
           "destination": "tools/project-forge-deployment/project_forge_deployment/environment_setup.py",
-          "sha256": "934b6d8f2309128da07ced858ea4b9c56b04c5ff67b6efc5c52d81a10a1a696b"
+          "sha256": "bf0ce8f1b887436b6d10e6f827eea146ddddb75b9a149976600a3f2c213a737d"
         },
         {
           "source": "src/project_forge_deployment/errors.py",
@@ -944,7 +944,7 @@
         {
           "source": "src/project_forge_deployment/local_cli.py",
           "destination": "tools/project-forge-deployment/project_forge_deployment/local_cli.py",
-          "sha256": "0e25f5e6c00d05c29038a74dfbc4f9bd210c2ed0d63d26bd51c87375d2a6067b"
+          "sha256": "1a14ec2b467fe3ec6b52021fffaad8bafa977f7d73bb2650c68f231f28c27384"
         },
         {
           "source": "src/project_forge_deployment/local_extensions.py",
@@ -954,7 +954,7 @@
         {
           "source": "src/project_forge_deployment/local_https_auth.py",
           "destination": "tools/project-forge-deployment/project_forge_deployment/local_https_auth.py",
-          "sha256": "77e492b77a77d0211d925fb33822467d43f75e0bfb8ea342309fcf430dfd7015"
+          "sha256": "1e68ae698fadefa7402221ea4ba43acfc2577600b7b207811b034e5c03276628"
         },
         {
           "source": "src/project_forge_deployment/local_runtime.py",
@@ -1144,7 +1144,7 @@
         {
           "source": "docs/LOCAL_WORKSTATION_EXTENSIONS.md",
           "destination": "docs/project-forge/LOCAL_WORKSTATION_EXTENSIONS.md",
-          "sha256": "1c50a7d15364b5a96ef59588f6e2c71acb7cc38619c8b9046a9cb01dc120a23d"
+          "sha256": "a9d9a2be7e3474641749c8a3005d99858e0e667c666525531feade7c7831118f"
         },
         {
           "source": "docs/WORKSPACE_INSTANCES.md",

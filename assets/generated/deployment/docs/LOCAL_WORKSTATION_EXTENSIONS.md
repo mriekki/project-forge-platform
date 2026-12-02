@@ -207,6 +207,53 @@ confirmation-gated action. It removes only the owned Caddy containers,
 networks, and Caddy CA/config volumes, preserving the app data volume. Remove
 the Windows trust root separately before runtime removal.
 
+Trust status takes the lifecycle locks before inspecting Windows; it may create
+lock files but does not change certificates or lifecycle state. If another
+operation holds a lock, it reports `in-progress` rather than a stale result.
+For trust write commands with `--json`, the preview and confirmation prompt go
+to stderr and the result is one JSON document on stdout.
+
+If trust status reports `installing`, `removing`, or `ownership-unknown`, do not retry an
+import or use runtime `recover`: the earlier Windows import may still be
+running, and a present root does not prove Project ownership. Status reports
+the exact thumbprint, SHA-256, Windows user SID, store presence and ownership
+separately. Confirm independently that the displayed Windows account is the
+one that initiated the earlier trust operation; do not bind another account.
+
+For an interrupted operation, use the displayed exact values:
+
+```sh
+python tools/project-forge-deployment/project-forge-deploy.py local https trust-reconcile \
+  --owner-repo <owner/repository> --environment <environment> --app-slug <slug> \
+  --action absent --thumbprint <reported-thumbprint> --windows-sid <confirmed-windows-sid>
+```
+
+Reconciliation requires `[LOCAL HTTPS AUTH TRUST RECONCILE]`. It clears an
+absent entry only when a completed import result was durably recorded and the
+exact Windows process has ended. If the operation predates process tracking,
+its completion was not recorded, or its liveness is uncertain, use the same
+command with `--action checkpoint`, then **restart
+Windows** (not only WSL). After restarting, verify the same Windows account
+and exact trust status, then run `--action absent` if the entry is still
+absent. A new `trust-install` remains a separate
+`[LOCAL HTTPS AUTH TRUST WRITE]` decision. Neither action initializes or
+removes the application database, runtime or keys.
+
+If the exact entry is present after an interrupted import, its ownership is
+unknown. `--action keep-unowned` preserves it without claiming ownership;
+`--action remove-uncertain` requires the distinct
+`[LOCAL HTTPS AUTH UNCERTAIN TRUST REMOVE]` confirmation and removes only the
+verified exact entry. Legacy `project` ownership without a recorded Windows
+user is not enough to remove a root: independently establish the original
+account and use `--action bind-project` before a separate `trust-remove`.
+An interrupted removal follows the same checkpoint and restart rules. Once the
+prior process is proven finished, use `--action absent` if the root is absent.
+If it remains present and was previously project-owned, `--action
+restore-project` preserves that ownership without changing Windows trust; a
+later removal still needs its separate confirmation.
+If user, CA identity or prior operation liveness cannot be established,
+preserve the state and root and stop for manual investigation.
+
 Port conflicts, unsupported hosts, missing/changed material, stale CA
 identity, or Docker drift are blockers. Do not select HTTP, a different port,
 another Docker context, or another trust store as a fallback. Resolve the

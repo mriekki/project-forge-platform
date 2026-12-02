@@ -19,6 +19,7 @@ import subprocess
 import tempfile
 import time
 import uuid
+import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable
@@ -34,6 +35,8 @@ LOCAL_HTTPS_AUTH_PERSISTENCE_SCHEMA_VERSION = 2
 LOCAL_HTTPS_AUTH_DEPLOY_WRITE_PHRASE = "[LOCAL HTTPS AUTH DEPLOY]"
 LOCAL_HTTPS_AUTH_TRUST_WRITE_PHRASE = "[LOCAL HTTPS AUTH TRUST WRITE]"
 LOCAL_HTTPS_AUTH_TRUST_REMOVE_PHRASE = "[LOCAL HTTPS AUTH TRUST REMOVE]"
+LOCAL_HTTPS_AUTH_TRUST_RECONCILE_PHRASE = "[LOCAL HTTPS AUTH TRUST RECONCILE]"
+LOCAL_HTTPS_AUTH_TRUST_UNCERTAIN_REMOVE_PHRASE = "[LOCAL HTTPS AUTH UNCERTAIN TRUST REMOVE]"
 LOCAL_HTTPS_AUTH_REMOVE_PHRASE = "[LOCAL HTTPS AUTH REMOVE]"
 LOCAL_HTTPS_AUTH_RECOVER_PHRASE = "[LOCAL HTTPS AUTH RECOVER]"
 LOCAL_HTTPS_AUTH_INITIALIZE_WRITE_PHRASE = "[LOCAL HTTPS AUTH INITIALIZE]"
@@ -342,6 +345,38 @@ def _lifecycle_lock(spec: dict[str, Any], timeout_seconds: float = 10.0):
                 finally:
                     os.close(host_descriptor)
             os.close(root)
+
+
+@contextmanager
+def _lifecycle_observation_lock(spec: dict[str, Any]):
+    root = _open_state_root(spec, create=False)
+    if root is None:
+        yield False
+        return
+    descriptors: list[int] = []
+    try:
+        try:
+            for path, directory in (
+                ("/run/lock/project-forge-local-https-auth.lock", None),
+                ("lifecycle.lock", root),
+            ):
+                descriptor = os.open(
+                    path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600, dir_fd=directory,
+                )
+                descriptors.append(descriptor)
+                if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+                    raise DeploymentKitError("Local HTTPS Auth lifecycle lock is not a regular file.")
+                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except (FileNotFoundError, BlockingIOError):
+            yield False
+            return
+        except OSError as error:
+            raise DeploymentKitError("Cannot inspect the local HTTPS Auth lifecycle lock.") from error
+        yield True
+    finally:
+        for descriptor in reversed(descriptors):
+            os.close(descriptor)
+        os.close(root)
 
 
 def _owner_labels(spec: dict[str, Any], component: str) -> dict[str, str]:
@@ -2714,7 +2749,7 @@ def _apply_local_https_auth_unlocked(plan: dict[str, Any]) -> dict[str, Any]:
 
     previous_state = _load_state(spec)
     if previous_state and previous_state.get("lifecycle") == "removed":
-        trust = local_https_auth_trust_status(spec)
+        trust = _local_https_auth_trust_status_unlocked(spec)
         if trust["state"] != "not-installed":
             raise DeploymentKitError(
                 "The previous exact CurrentUser CA thumbprint must be removed before recreating local HTTPS Auth."
@@ -3006,22 +3041,46 @@ def _certificate_thumbprint(path: Path) -> tuple[str | None, str | None]:
     return hashlib.sha1(der).hexdigest().upper(), hashlib.sha256(der).hexdigest()
 
 
+def _powershell_stderr_has_error(stderr: str) -> bool:
+    text = stderr.strip()
+    if not text:
+        return False
+    if not text.startswith("#< CLIXML"):
+        return True
+    try:
+        root = ET.fromstring(text.removeprefix("#< CLIXML").strip())
+    except ET.ParseError:
+        return True
+    namespace = "{http://schemas.microsoft.com/powershell/2004/04}"
+    return root.tag != namespace + "Objs" or not len(root) or any(
+        item.tag != namespace + "Obj" or item.get("S") != "progress" for item in root
+    )
+
+
 def _powershell(script: str) -> str:
     _require_supported_host()
     executable = shutil.which("powershell.exe")
     if not executable:
         raise DeploymentKitError("Windows PowerShell is unavailable from this WSL2 Ubuntu session.")
-    encoded = base64.b64encode(script.encode("utf-16le")).decode("ascii")
-    completed = subprocess.run(
-        [executable, "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
-        stdin=subprocess.DEVNULL,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        capture_output=True,
-        check=False,
+    guarded = (
+        "$ErrorActionPreference = 'Stop'; $ProgressPreference = 'SilentlyContinue'; "
+        "try { & { " + script + " } } "
+        "catch { [Console]::Error.WriteLine($_.Exception.Message); exit 1 }"
     )
-    if completed.returncode != 0:
+    encoded = base64.b64encode(guarded.encode("utf-16le")).decode("ascii")
+    try:
+        completed = subprocess.run(
+            [executable, "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
+            stdin=subprocess.DEVNULL,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            capture_output=True,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as error:
+        raise DeploymentKitError("Windows CurrentUser certificate operation could not run.") from error
+    if completed.returncode != 0 or _powershell_stderr_has_error(completed.stderr):
         detail = (completed.stderr or completed.stdout).strip()
         raise DeploymentKitError("Windows CurrentUser certificate operation failed" + (f": {detail}" if detail else "."))
     return completed.stdout.strip()
@@ -3046,7 +3105,65 @@ def _windows_path(path: Path) -> str:
     return completed.stdout.strip().replace("'", "''")
 
 
+def _windows_trust_observation(thumbprint: str) -> dict[str, Any]:
+    if not isinstance(thumbprint, str) or not re.fullmatch(r"[A-F0-9]{40}", thumbprint):
+        raise DeploymentKitError("The recorded local HTTPS Auth CA thumbprint is invalid.")
+    path = f"Cert:\\CurrentUser\\Root\\{thumbprint}"
+    output = _powershell(
+        "$identity = [System.Security.Principal.WindowsIdentity]::GetCurrent(); "
+        "$profile = [Environment]::GetFolderPath('UserProfile'); "
+        "$boot = (Get-CimInstance Win32_OperatingSystem -ErrorAction Stop)."
+        "LastBootUpTime.ToUniversalTime().Ticks; "
+        "$null = Get-Item -LiteralPath 'Cert:\\CurrentUser\\Root' -ErrorAction Stop; "
+        "$item = $null; "
+        f"try {{ $item = Get-Item -LiteralPath '{path}' -ErrorAction Stop }} "
+        "catch [System.Management.Automation.ItemNotFoundException] { }; "
+        "$der = if ($null -eq $item) { $null } else { [Convert]::ToBase64String($item.RawData) }; "
+        "@{ sid = $identity.User.Value; profile = $profile; boot = $boot; der = $der } | "
+        "ConvertTo-Json -Compress"
+    )
+    try:
+        value = json.loads(output)
+        sid = value["sid"]
+        profile = value["profile"]
+        boot = value["boot"]
+        encoded = value["der"]
+        if (
+            not isinstance(sid, str) or not re.fullmatch(r"S-1-(?:[0-9]+-)*[0-9]+", sid)
+            or not isinstance(profile, str) or not profile
+            or not isinstance(boot, int) or isinstance(boot, bool) or boot <= 0
+            or (encoded is not None and not isinstance(encoded, str))
+        ):
+            raise ValueError("invalid Windows identity or certificate evidence")
+        der = base64.b64decode(encoded, validate=True) if encoded is not None else None
+        if der == b"":
+            raise ValueError("empty Windows certificate")
+    except (ValueError, KeyError, TypeError, json.JSONDecodeError) as error:
+        raise DeploymentKitError("Windows returned invalid CurrentUser Root inspection evidence.") from error
+    return {
+        "sid": sid,
+        "profile": profile,
+        "profileSha256": hashlib.sha256(profile.casefold().encode("utf-8")).hexdigest(),
+        "boot": boot,
+        "thumbprint": hashlib.sha1(der).hexdigest().upper() if der is not None else None,
+        "sha256": hashlib.sha256(der).hexdigest() if der is not None else None,
+    }
+
+
 def local_https_auth_trust_status(spec: dict[str, Any]) -> dict[str, Any]:
+    if not _load_state(spec):
+        return {"state": "not-configured", "mutated": False}
+    with _lifecycle_observation_lock(spec) as acquired:
+        if not acquired:
+            return {
+                "state": "in-progress",
+                "mutated": False,
+                "nextAction": "Wait for the lifecycle operation or reconcile the missing lifecycle lock.",
+            }
+        return _local_https_auth_trust_status_unlocked(spec)
+
+
+def _local_https_auth_trust_status_unlocked(spec: dict[str, Any]) -> dict[str, Any]:
     state = _load_state(spec)
     if not state:
         return {"state": "not-configured", "mutated": False}
@@ -3061,76 +3178,293 @@ def local_https_auth_trust_status(spec: dict[str, Any]) -> dict[str, Any]:
             "mutated": False,
             "nextAction": "Inspect the exact app-scoped CA volume and state before any trust operation.",
         }
-    path = f"Cert:\\CurrentUser\\Root\\{expected}"
-    found = _powershell(
-        f"$item = Get-Item -LiteralPath '{path}' -ErrorAction SilentlyContinue; "
-        "if ($null -eq $item) { 'ABSENT' } else { $item.Thumbprint }"
-    )
+    found = _windows_trust_observation(expected)
     certificate_valid = observed == expected and bool(sha256) and sha256 == state.get("caSha256")
-    if found.upper() == "ABSENT":
-        status = "not-installed"
-    elif found.replace(" ", "").upper() == expected:
-        status = "trusted" if certificate_valid else "stale-trusted"
+    if found["thumbprint"] is None:
+        store_state = "not-installed"
+    elif found["thumbprint"] == expected and found["sha256"] == state.get("caSha256"):
+        store_state = "trusted" if certificate_valid else "stale-trusted"
     else:
-        raise DeploymentKitError("Windows returned an unexpected CurrentUser root thumbprint.")
+        raise DeploymentKitError("The exact Windows CurrentUser root does not match the recorded certificate identity.")
+    ownership = state.get("trustOwnership")
+    saved_sid = state.get("trustUserSid")
+    saved_profile = state.get("trustProfileSha256")
+    if ownership not in {"uninstalled", "installing", "removing", "project", "external"}:
+        status = "ownership-unknown"
+    elif saved_sid is None and saved_profile is not None:
+        status = "ownership-unknown"
+    elif saved_sid is not None and (
+        saved_sid != found["sid"] or saved_profile != found["profileSha256"]
+    ):
+        status = "user-mismatch"
+    elif ownership in {"installing", "removing"}:
+        status = ownership
+    elif ownership == "project" and (not saved_sid or not saved_profile):
+        status = "ownership-unknown"
+    else:
+        status = store_state
+    latest = _load_state(spec)
+    if latest != state:
+        status = "in-progress"
     return {
         "state": status,
+        "storeState": store_state,
+        "trustOwnership": ownership,
         "certificateState": "valid" if certificate_valid else "stale",
         "thumbprint": expected,
+        "sha256": state.get("caSha256"),
         "observedThumbprint": observed,
         "certificatePath": str(_root_certificate_file(spec)),
         "store": "Windows CurrentUser Root",
+        "windowsUserSid": found["sid"],
+        "nextAction": (
+            "Inspect the exact certificate, Windows user and interrupted trust operation before reconciliation."
+            if status in {"installing", "removing", "ownership-unknown", "user-mismatch", "in-progress"}
+            else None
+        ),
         "mutated": False,
     }
+
+
+def _run_windows_trust_import(
+    spec: dict[str, Any], state: dict[str, Any], path: str, expected: str,
+    observation: dict[str, Any],
+) -> str:
+    expected_sha256 = state["caSha256"]
+    expected_profile = observation["profile"].replace("'", "''")
+    script = (
+        "$ErrorActionPreference = 'Stop'; $ProgressPreference = 'SilentlyContinue'; "
+        "try { "
+        "$i = [System.Security.Principal.WindowsIdentity]::GetCurrent(); "
+        "$p = [System.Diagnostics.Process]::GetCurrentProcess(); "
+        "$creation = (Get-CimInstance Win32_Process -Filter ('ProcessId=' + $p.Id) "
+        "-ErrorAction Stop).CreationDate.ToUniversalTime().Ticks; "
+        "$boot = (Get-CimInstance Win32_OperatingSystem -ErrorAction Stop)."
+        "LastBootUpTime.ToUniversalTime().Ticks; "
+        "[Console]::Out.WriteLine((@{ sid=$i.User.Value; pid=$p.Id; "
+        "start=$creation; boot=$boot } | ConvertTo-Json -Compress)); "
+        "[Console]::Out.Flush(); "
+        "if ([Console]::In.ReadLine() -ne 'START') { exit 2 }; "
+        f"if ($i.User.Value -ne '{observation['sid']}') {{ throw 'Windows user changed' }}; "
+        f"if ([Environment]::GetFolderPath('UserProfile') -ne '{expected_profile}') "
+        "{ throw 'Windows profile changed' }; "
+        f"$candidate = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2('{path}'); "
+        "$sha = [BitConverter]::ToString([System.Security.Cryptography.SHA256]::Create()."
+        "ComputeHash($candidate.RawData)).Replace('-', '').ToLowerInvariant(); "
+        f"if ($candidate.Thumbprint -ne '{expected}' -or $sha -ne '{expected_sha256}') "
+        "{ throw 'Certificate identity changed before import' }; "
+        "$temp = [IO.Path]::Combine([IO.Path]::GetTempPath(), "
+        "('project-forge-ca-' + [Guid]::NewGuid().ToString('N') + '.cer')); "
+        "$file = [IO.File]::Open($temp, [IO.FileMode]::CreateNew, "
+        "[IO.FileAccess]::Write, [IO.FileShare]::None); "
+        "try { "
+        "try { $file.Write($candidate.RawData, 0, $candidate.RawData.Length); $file.Flush($true) } "
+        "finally { $file.Dispose() }; "
+        "$file = [IO.File]::Open($temp, [IO.FileMode]::Open, "
+        "[IO.FileAccess]::Read, [IO.FileShare]::Read); "
+        "try { "
+        "$stagedSha = [BitConverter]::ToString([System.Security.Cryptography.SHA256]::Create()."
+        "ComputeHash($file)).Replace('-', '').ToLowerInvariant(); "
+        f"if ($stagedSha -ne '{expected_sha256}') {{ throw 'Staged certificate identity changed' }}; "
+        "$imported = Import-Certificate -FilePath $temp "
+        "-CertStoreLocation 'Cert:\\CurrentUser\\Root' -ErrorAction Stop "
+        "} finally { $file.Dispose() } "
+        "} finally { Remove-Item -LiteralPath $temp -ErrorAction Stop }; "
+        "if ($null -eq $imported) { throw 'Windows import returned no certificate' }; "
+        "[Console]::Out.WriteLine('PF_IMPORTED:' + $imported.Thumbprint); "
+        "[Console]::Out.Flush() "
+        "} catch { [Console]::Error.WriteLine($_.Exception.Message); "
+        "[Console]::Out.WriteLine('PF_FAILED'); [Console]::Out.Flush(); exit 1 }"
+    )
+    return _run_windows_trust_process(spec, state, observation, script, "PF_IMPORTED:", "import")
+
+
+def _run_windows_trust_process(
+    spec: dict[str, Any], state: dict[str, Any], observation: dict[str, Any],
+    script: str, success_prefix: str, operation: str,
+) -> str:
+    executable = shutil.which("powershell.exe")
+    if not executable:
+        raise DeploymentKitError("Windows PowerShell is unavailable from this WSL2 Ubuntu session.")
+    encoded = base64.b64encode(script.encode("utf-16le")).decode("ascii")
+    try:
+        process = subprocess.Popen(
+            [executable, "-NoProfile", "-EncodedCommand", encoded],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, encoding="utf-8", errors="replace",
+        )
+    except OSError as error:
+        raise DeploymentKitError(f"Windows trust {operation} could not start; reconciliation is required.") from error
+    assert process.stdin is not None and process.stdout is not None
+    try:
+        with selectors.DefaultSelector() as selector:
+            selector.register(process.stdout, selectors.EVENT_READ)
+            if not selector.select(timeout=30):
+                raise DeploymentKitError(f"Windows trust {operation} did not establish its process identity; reconciliation is required.")
+        line = process.stdout.readline()
+        try:
+            identity = json.loads(line)
+            pid = identity["pid"]
+            start = identity["start"]
+            if (
+                identity["sid"] != observation["sid"] or identity["boot"] != observation["boot"]
+                or not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0
+                or not isinstance(start, int) or isinstance(start, bool) or start <= 0
+            ):
+                raise ValueError("unexpected Windows process identity")
+        except (ValueError, KeyError, TypeError, json.JSONDecodeError) as error:
+            raise DeploymentKitError(f"Windows trust {operation} process identity is unavailable; reconciliation is required.") from error
+        state["trustOperation"] = {
+            "phase": "started", "boot": observation["boot"], "pid": pid, "start": start,
+        }
+        _safe_state_write(spec, state)
+        process.stdin.write("START\n")
+        process.stdin.flush()
+        process.stdin.close()
+        process.stdin = None
+        try:
+            stdout, stderr = process.communicate(timeout=180)
+        except subprocess.TimeoutExpired as error:
+            raise DeploymentKitError(
+                f"Windows trust {operation} timed out; its process and consent dialog must be reconciled before retry."
+            ) from error
+        lines = stdout.splitlines()
+        completed = (
+            process.returncode == 0 and sum(line.startswith(success_prefix) for line in lines) == 1
+        ) or (process.returncode == 1 and lines.count("PF_FAILED") == 1)
+        if completed:
+            state["trustOperation"]["phase"] = "finished"
+            _safe_state_write(spec, state)
+        if process.returncode != 0 or _powershell_stderr_has_error(stderr):
+            detail = stderr.strip()
+            raise DeploymentKitError(
+                f"Windows trust {operation} failed or was cancelled; reconciliation is required"
+                + (f": {detail}" if detail else ".")
+            )
+        results = [line.removeprefix(success_prefix).strip().replace(" ", "").upper()
+                   for line in lines if line.startswith(success_prefix)]
+        if len(results) != 1 or not results[0]:
+            raise DeploymentKitError(f"Windows trust {operation} returned no unambiguous result; reconciliation is required.")
+        return results[0]
+    except (OSError, subprocess.SubprocessError) as error:
+        raise DeploymentKitError(
+            f"Windows trust {operation} communication failed; its process must be reconciled before retry."
+        ) from error
+    finally:
+        if process.stdin is not None:
+            try:
+                process.stdin.close()
+            except OSError as error:
+                raise DeploymentKitError(
+                    f"Windows trust {operation} communication failed; its process must be reconciled before retry."
+                ) from error
 
 
 def _install_local_https_auth_trust_unlocked(spec: dict[str, Any]) -> dict[str, Any]:
     state = _load_state(spec)
     if not state or state.get("lifecycle") != "active":
         raise DeploymentKitError("A ready local HTTPS Auth runtime is required before installing its CA root.")
-    trust = local_https_auth_trust_status(spec)
+    trust = _local_https_auth_trust_status_unlocked(spec)
     if trust["state"] == "trusted":
         raise DeploymentKitError("The exact local HTTPS Auth CA root is already installed.")
     if trust["state"] != "not-installed" or trust.get("certificateState") != "valid":
         raise DeploymentKitError("The local HTTPS Auth CA root is stale; reconcile its exact recorded thumbprint first.")
     path = _windows_path(_root_certificate_file(spec))
     expected = state["caThumbprint"]
+    observation = _windows_trust_observation(expected)
+    if observation["thumbprint"] is not None or (
+        state.get("trustUserSid") is not None and (
+            state["trustUserSid"] != observation["sid"]
+            or state.get("trustProfileSha256") != observation["profileSha256"]
+        )
+    ):
+        raise DeploymentKitError("The Windows user or exact CurrentUser root changed before trust installation.")
     state["trustOwnership"] = "installing"
+    state["trustUserSid"] = observation["sid"]
+    state["trustProfileSha256"] = observation["profileSha256"]
+    state.pop("trustRecovery", None)
+    state["trustOperation"] = {"phase": "starting", "boot": observation["boot"]}
     _safe_state_write(spec, state)
-    imported = _powershell(
-        f"$certificate = Import-Certificate -FilePath '{path}' "
-        "-CertStoreLocation 'Cert:\\CurrentUser\\Root' -ErrorAction Stop; "
-        "$certificate.Thumbprint"
-    ).replace(" ", "").upper()
+    imported = _run_windows_trust_import(spec, state, path, expected, observation)
     if imported != expected:
         raise DeploymentKitError(
-            "Windows imported a certificate with an unexpected thumbprint; inspect the exact CurrentUser root entry."
+            "Windows returned a different imported certificate thumbprint; preserve the store and reconcile."
         )
-    result = local_https_auth_trust_status(spec)
-    if result["state"] != "trusted":
+    result = _windows_trust_observation(expected)
+    if (
+        result["sid"] != observation["sid"]
+        or result["profileSha256"] != observation["profileSha256"]
+        or result["thumbprint"] != expected
+        or result["sha256"] != state.get("caSha256")
+    ):
         raise DeploymentKitError("The exact local HTTPS Auth root was imported but did not verify in CurrentUser Root.")
-    return {**result, "mutated": True}
+    state["trustOwnership"] = "project"
+    state.pop("trustOperation", None)
+    _safe_state_write(spec, state)
+    return {**_local_https_auth_trust_status_unlocked(spec), "mutated": True}
 
 
-def _remove_local_https_auth_trust_unlocked(spec: dict[str, Any], thumbprint: str) -> dict[str, Any]:
-    state = _load_state(spec)
-    if not state or not isinstance(thumbprint, str) or thumbprint.replace(":", "").replace(" ", "").upper() != state.get("caThumbprint"):
-        raise DeploymentKitError("Trust removal requires the exact recorded local HTTPS Auth CA thumbprint.")
-    if state.get("trustOwnership") not in {"project", "installing"}:
-        raise DeploymentKitError("Refusing to remove a preexisting or unowned CurrentUser CA root.")
-    exact = state["caThumbprint"]
+def _remove_windows_trust_exact(
+    spec: dict[str, Any], state: dict[str, Any], exact: str, expected_sha256: str, sid: str, profile: str,
+) -> dict[str, Any]:
+    if (
+        not isinstance(sid, str) or not re.fullmatch(r"S-1-(?:[0-9]+-)*[0-9]+", sid)
+        or not isinstance(profile, str) or not re.fullmatch(r"[a-f0-9]{64}", profile)
+        or not isinstance(expected_sha256, str) or not re.fullmatch(r"[a-f0-9]{64}", expected_sha256)
+    ):
+        raise DeploymentKitError("The trust owner or recorded certificate identity requires reconciliation.")
+    observed = _windows_trust_observation(exact)
+    if observed["sid"] != sid or observed["profileSha256"] != profile:
+        raise DeploymentKitError("The Windows CurrentUser profile differs from the recorded trust owner.")
+    if observed["thumbprint"] is not None and (
+        observed["thumbprint"] != exact or observed["sha256"] != expected_sha256
+    ):
+        raise DeploymentKitError("The CurrentUser root does not match the recorded certificate identity.")
+    if observed["thumbprint"] is None:
+        return {"state": "not-installed", "thumbprint": exact, "store": "Windows CurrentUser Root", "mutated": False}
+    state["trustRemovalPreviousOwnership"] = "project" if state.get("trustOwnership") == "project" else "external"
+    state["trustOwnership"] = "removing"
+    state["trustUserSid"] = sid
+    state["trustProfileSha256"] = profile
+    state.pop("trustRecovery", None)
+    state["trustOperation"] = {"phase": "starting", "boot": observed["boot"]}
+    _safe_state_write(spec, state)
     path = f"Cert:\\CurrentUser\\Root\\{exact}"
-    result = _powershell(
-        f"$item = Get-Item -LiteralPath '{path}' -ErrorAction SilentlyContinue; "
-        "if ($null -eq $item) { 'ABSENT' } else { "
-        "Remove-Item -LiteralPath $item.PSPath -ErrorAction Stop; 'REMOVED' }"
+    expected_profile = observed["profile"].replace("'", "''")
+    script = (
+        "$ErrorActionPreference = 'Stop'; $ProgressPreference = 'SilentlyContinue'; "
+        "try { "
+        "$i = [System.Security.Principal.WindowsIdentity]::GetCurrent(); "
+        "$p = [System.Diagnostics.Process]::GetCurrentProcess(); "
+        "$creation = (Get-CimInstance Win32_Process -Filter ('ProcessId=' + $p.Id) "
+        "-ErrorAction Stop).CreationDate.ToUniversalTime().Ticks; "
+        "$boot = (Get-CimInstance Win32_OperatingSystem -ErrorAction Stop)."
+        "LastBootUpTime.ToUniversalTime().Ticks; "
+        "[Console]::Out.WriteLine((@{ sid=$i.User.Value; pid=$p.Id; "
+        "start=$creation; boot=$boot } | ConvertTo-Json -Compress)); "
+        "[Console]::Out.Flush(); "
+        "if ([Console]::In.ReadLine() -ne 'START') { exit 2 }; "
+        f"if ([System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value -ne '{sid}') "
+        "{ throw 'Windows user changed' }; "
+        f"if ([Environment]::GetFolderPath('UserProfile') -ne '{expected_profile}') "
+        "{ throw 'Windows profile changed' }; "
+        "$item = $null; "
+        f"try {{ $item = Get-Item -LiteralPath '{path}' -ErrorAction Stop }} "
+        "catch [System.Management.Automation.ItemNotFoundException] { }; "
+        "if ($null -eq $item) { $result = 'ABSENT' } else { "
+        "$sha = [BitConverter]::ToString([System.Security.Cryptography.SHA256]::Create()."
+        "ComputeHash($item.RawData)).Replace('-', '').ToLowerInvariant(); "
+        f"if ($sha -ne '{expected_sha256}') {{ throw 'Certificate identity changed' }}; "
+        "Remove-Item -LiteralPath $item.PSPath -ErrorAction Stop; $result = 'REMOVED' }; "
+        "[Console]::Out.WriteLine('PF_REMOVAL:' + $result); [Console]::Out.Flush() "
+        "} catch { [Console]::Error.WriteLine($_.Exception.Message); "
+        "[Console]::Out.WriteLine('PF_FAILED'); [Console]::Out.Flush(); exit 1 }"
     )
+    result = _run_windows_trust_process(spec, state, observed, script, "PF_REMOVAL:", "removal")
     if result not in {"ABSENT", "REMOVED"}:
         raise DeploymentKitError("Windows returned an unexpected result while removing the exact CA root.")
-    verified = _powershell(
-        f"if (Test-Path -LiteralPath '{path}') {{ 'PRESENT' }} else {{ 'ABSENT' }}"
-    )
-    if verified != "ABSENT":
+    verified = _windows_trust_observation(exact)
+    if verified["sid"] != sid or verified["profileSha256"] != profile or verified["thumbprint"] is not None:
         raise DeploymentKitError("The exact local HTTPS Auth CA thumbprint remains in Windows CurrentUser Root.")
     return {
         "state": "not-installed",
@@ -3140,14 +3474,161 @@ def _remove_local_https_auth_trust_unlocked(spec: dict[str, Any], thumbprint: st
     }
 
 
+def _remove_local_https_auth_trust_unlocked(spec: dict[str, Any], thumbprint: str) -> dict[str, Any]:
+    state = _load_state(spec)
+    if not state or not isinstance(thumbprint, str) or thumbprint.replace(":", "").replace(" ", "").upper() != state.get("caThumbprint"):
+        raise DeploymentKitError("Trust removal requires the exact recorded local HTTPS Auth CA thumbprint.")
+    if state.get("trustOwnership") != "project":
+        raise DeploymentKitError("Refusing to remove an unowned or uncertain CurrentUser CA root.")
+    exact, sha256 = state.get("caThumbprint"), state.get("caSha256")
+    sid, profile = state.get("trustUserSid"), state.get("trustProfileSha256")
+    if not isinstance(exact, str) or not isinstance(sha256, str) or not isinstance(sid, str) or not isinstance(profile, str):
+        raise DeploymentKitError("The trust owner or recorded certificate identity requires reconciliation.")
+    return _remove_windows_trust_exact(
+        spec, state, exact, sha256, sid, profile,
+    )
+
+
+def _windows_process_is_running(pid: int, start: int) -> bool:
+    if (
+        not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0
+        or not isinstance(start, int) or isinstance(start, bool) or start <= 0
+    ):
+        raise DeploymentKitError("The recorded Windows trust process identity is invalid.")
+    output = _powershell(
+        f"$p = Get-CimInstance Win32_Process -Filter 'ProcessId={pid}' -ErrorAction Stop; "
+        "if ($null -eq $p) { 'ABSENT' } else { $p.CreationDate.ToUniversalTime().Ticks }"
+    )
+    if output == "ABSENT":
+        return False
+    if not output.isascii() or not output.isdigit():
+        raise DeploymentKitError("Windows trust process liveness could not be established.")
+    return int(output) == start
+
+
+def reconcile_local_https_auth_trust(
+    spec: dict[str, Any], *, action: str, thumbprint: str, windows_sid: str,
+) -> dict[str, Any]:
+    with _lifecycle_lock(spec):
+        state = _load_state(spec)
+        if not isinstance(state, dict) or state.get("lifecycle") != "active":
+            raise DeploymentKitError("An active state-backed local HTTPS Auth runtime is required.")
+        expected = state.get("caThumbprint")
+        if not isinstance(thumbprint, str) or thumbprint.replace(":", "").replace(" ", "").upper() != expected:
+            raise DeploymentKitError("Trust reconciliation requires the exact recorded CA thumbprint.")
+        observed, sha256 = _certificate_thumbprint(_root_certificate_file(spec))
+        if observed != expected or not sha256 or sha256 != state.get("caSha256"):
+            raise DeploymentKitError("The recorded public CA identity is missing or changed; reconciliation is blocked.")
+        observation = _windows_trust_observation(expected)
+        if windows_sid != observation["sid"]:
+            raise DeploymentKitError("The confirmed Windows user SID differs from the current user.")
+        if observation["thumbprint"] is not None and (
+            observation["thumbprint"] != expected or observation["sha256"] != sha256
+        ):
+            raise DeploymentKitError("The CurrentUser root differs from the recorded certificate identity.")
+        sid = state.get("trustUserSid")
+        profile = state.get("trustProfileSha256")
+        if sid is not None and (
+            sid != observation["sid"] or profile != observation["profileSha256"]
+        ):
+            raise DeploymentKitError("The current Windows profile differs from the recorded trust user.")
+        ownership = state.get("trustOwnership")
+        if action == "bind-project":
+            if ownership != "project" or sid is not None or profile is not None or observation["thumbprint"] is None:
+                raise DeploymentKitError("Only a matching legacy project-owned root can be bound.")
+            state["trustUserSid"] = observation["sid"]
+            state["trustProfileSha256"] = observation["profileSha256"]
+            _safe_state_write(spec, state)
+            return {"state": "project-bound", "mutated": True, "thumbprint": expected}
+        if ownership == "external" and action == "remove-uncertain":
+            if not sid or not profile or observation["thumbprint"] is None:
+                raise DeploymentKitError("The exact unowned root and Windows user must be verified before removal.")
+            result = _remove_windows_trust_exact(
+                spec, state, expected, sha256, observation["sid"], observation["profileSha256"],
+            )
+            state["trustOwnership"] = "uninstalled"
+            state.pop("trustOperation", None)
+            state.pop("trustRemovalPreviousOwnership", None)
+            _safe_state_write(spec, state)
+            return {"state": "uninstalled", "mutated": True, "storeMutated": result["mutated"], "thumbprint": expected}
+        if ownership not in {"installing", "removing"}:
+            raise DeploymentKitError("Only an interrupted trust operation can be reconciled.")
+        if action == "checkpoint":
+            state["trustRecovery"] = {
+                "sid": observation["sid"], "profileSha256": observation["profileSha256"],
+                "boot": observation["boot"],
+            }
+            _safe_state_write(spec, state)
+            return {"state": "restart-required", "mutated": True, "thumbprint": expected}
+        operation = state.get("trustOperation")
+        boot = operation.get("boot") if isinstance(operation, dict) else None
+        pid = operation.get("pid") if isinstance(operation, dict) else None
+        start = operation.get("start") if isinstance(operation, dict) else None
+        completed = (
+            isinstance(boot, int) and not isinstance(boot, bool)
+            and boot > 0 and observation["boot"] > boot
+        )
+        if (
+            isinstance(operation, dict) and operation.get("phase") == "finished"
+            and boot == observation["boot"] and pid is not None and start is not None
+        ):
+            completed = not _windows_process_is_running(pid, start)
+        if not completed:
+            checkpoint = state.get("trustRecovery")
+            completed = (
+                isinstance(checkpoint, dict)
+                and checkpoint.get("sid") == observation["sid"]
+                and checkpoint.get("profileSha256") == observation["profileSha256"]
+                and isinstance(checkpoint.get("boot"), int)
+                and not isinstance(checkpoint["boot"], bool)
+                and checkpoint["boot"] > 0
+                and observation["boot"] > checkpoint["boot"]
+            )
+        if not completed:
+            raise DeploymentKitError(
+                "The prior Windows import may still be running; checkpoint reconciliation and restart Windows before retry."
+            )
+        if action == "absent":
+            if observation["thumbprint"] is not None:
+                raise DeploymentKitError("The exact root is present with uncertain ownership; do not retry installation.")
+            new_ownership = "uninstalled"
+            mutated_store = False
+        elif action == "keep-unowned":
+            if observation["thumbprint"] is None:
+                raise DeploymentKitError("The exact root is absent; use absent reconciliation.")
+            new_ownership = "external"
+            mutated_store = False
+        elif action == "restore-project":
+            if (
+                ownership != "removing" or state.get("trustRemovalPreviousOwnership") != "project"
+                or observation["thumbprint"] is None
+            ):
+                raise DeploymentKitError("Only a still-present previously project-owned root can be restored.")
+            new_ownership = "project"
+            mutated_store = False
+        elif action == "remove-uncertain":
+            if observation["thumbprint"] is None:
+                raise DeploymentKitError("The exact root is absent; use absent reconciliation.")
+            result = _remove_windows_trust_exact(
+                spec, state, expected, sha256, observation["sid"], observation["profileSha256"],
+            )
+            new_ownership = "uninstalled"
+            mutated_store = result["mutated"]
+        else:
+            raise DeploymentKitError("Unsupported trust reconciliation action.")
+        state["trustOwnership"] = new_ownership
+        state["trustUserSid"] = observation["sid"]
+        state["trustProfileSha256"] = observation["profileSha256"]
+        state.pop("trustOperation", None)
+        state.pop("trustRecovery", None)
+        state.pop("trustRemovalPreviousOwnership", None)
+        _safe_state_write(spec, state)
+        return {"state": new_ownership, "mutated": True, "storeMutated": mutated_store, "thumbprint": expected}
+
+
 def install_local_https_auth_trust(spec: dict[str, Any]) -> dict[str, Any]:
     with _lifecycle_lock(spec):
-        result = _install_local_https_auth_trust_unlocked(spec)
-        state = _load_state(spec)
-        if isinstance(state, dict):
-            state["trustOwnership"] = "project"
-            _safe_state_write(spec, state)
-        return result
+        return _install_local_https_auth_trust_unlocked(spec)
 
 
 def remove_local_https_auth_trust(spec: dict[str, Any], thumbprint: str) -> dict[str, Any]:
@@ -3156,6 +3637,8 @@ def remove_local_https_auth_trust(spec: dict[str, Any], thumbprint: str) -> dict
         state = _load_state(spec)
         if isinstance(state, dict):
             state["trustOwnership"] = "uninstalled"
+            state.pop("trustOperation", None)
+            state.pop("trustRemovalPreviousOwnership", None)
             _safe_state_write(spec, state)
         return result
 
@@ -3478,7 +3961,7 @@ def _remove_local_https_auth_unlocked(spec: dict[str, Any]) -> dict[str, Any]:
     state = _load_state(spec)
     if not state or state.get("lifecycle") != "active":
         raise DeploymentKitError("Only an active, state-backed local HTTPS Auth runtime can be removed.")
-    trust = local_https_auth_trust_status(spec)
+    trust = _local_https_auth_trust_status_unlocked(spec)
     if trust["state"] != "not-installed":
         raise DeploymentKitError(
             "Remove the exact CurrentUser CA thumbprint in a separate authorized operation before runtime teardown."
@@ -3570,7 +4053,7 @@ def recover_local_https_auth(spec: dict[str, Any]) -> dict[str, Any]:
             raise DeploymentKitError("The retained app-data volume is missing; explicit reconciliation is required.")
         root = _root_certificate_file(reconstructed)
         if state.get("caThumbprint"):
-            trust = local_https_auth_trust_status(reconstructed)
+            trust = _local_https_auth_trust_status_unlocked(reconstructed)
             if trust["state"] != "not-installed":
                 raise DeploymentKitError("Remove the exact CurrentUser CA thumbprint before recovering local HTTPS Auth.")
             if root.exists() and _certificate_thumbprint(root) != (state["caThumbprint"], state.get("caSha256")):

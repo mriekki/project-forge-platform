@@ -62,7 +62,13 @@ def remote_setup_status(name: str) -> dict[str, Any]:
         ),
         "targetAccess": _phase("TARGET ACCESS READY", "blocked"),
         "hostPlatform": _phase("HOST PLATFORM READY", "blocked"),
-        "deploymentPath": _phase("DEPLOYMENT PATH PROVEN", "not-proven"),
+        "deploymentPath": _phase(
+            "DEPLOYMENT PATH PROVEN", "scope-unknown",
+            detail={
+                "reason": "An owner repository and logical environment are required to assess proof freshness.",
+                "requiredContext": ["ownerRepo", "environment"],
+            },
+        ),
         "application": _phase("APPLICATION DEPLOYED", "not-part-of-setup"),
     }
 

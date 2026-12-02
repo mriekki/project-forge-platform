@@ -434,6 +434,22 @@ def main(argv: list[str] | None = None) -> int:
                     "Supply a non-nested Deployment Kit subcommand after '--'. "
                     "The SSH-agent session does not authorize remote operations."
                 )
+            # agent-session dispatches a Kit command, NOT another Python/CLI
+            # launcher. Reject the common accidental double-launcher before
+            # touching profiles or loading any SSH identity.
+            first = command[0].replace("\\", "/").rsplit("/", 1)[-1].lower()
+            if (
+                first in {"python", "python3", "python.exe", "py", "py.exe", "project-forge-deploy"}
+                or first.startswith("python3.")
+                or first.startswith("project-forge-deploy.")
+            ):
+                raise DeploymentKitError(
+                    "After '--' supply a Deployment Kit group/subcommand, not a "
+                    "Python or project-forge-deploy launcher. Example: "
+                    f"project-forge-deploy target agent-session {args.name} -- "
+                    f"environment setup status {args.name} --json. "
+                    "For a local executable, use 'target agent-run' instead."
+                )
             from .agent_session import target_agent_session
             from .entrypoint import main as dispatch
 
