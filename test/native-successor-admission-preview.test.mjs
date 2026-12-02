@@ -129,7 +129,8 @@ test('admission pin inventory matches exact reviewed relocation harness and reta
     'tests/migration/test_bootstrap_relocation.py':'6f397973ec6996f1dc423ade56a2b3b4d34055c9',
     'tools/shared/verify_current_main_snapshot.py':'48158c418c4dacdd39206a5d8a068995d76f954b',
     'tools/npm/qualify_native_successor.py':'548e2eb18de91cfc1974edef2925ec4062f997c1',
-    'packages/deployment/tests/test_local_https_named_volume.py':'cb75071c9afd3db2f048642e032e82db4e67769c'
+    'packages/deployment/tests/test_local_https_named_volume.py':'cb75071c9afd3db2f048642e032e82db4e67769c',
+    'packages/deployment/src/project_forge_deployment/local_https_auth.py':'91ee22c889f693b937cb967ebaef8f114b8b371f'
   };
   for(const [path,sha] of Object.entries(changed)) assert.equal(pins[path],sha);
   assert.ok(Object.values(pins).every(sha=>/^[0-9a-f]{40}$/.test(sha)));
