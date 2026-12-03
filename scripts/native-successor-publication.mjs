@@ -47,7 +47,7 @@ export const PREVIEW_STEPS=[
 // New route requires the added reviewed module and transport step.
 // Historical inventory is retained for immutable verify-only recovery.
 export const RUNNABLE_PREVIEW_CODE_PATHS=Object.freeze([...PREVIEW_CODE_PATHS,
- 'scripts/runnable-reference-trust.mjs']);
+ 'scripts/runnable-reference-trust.mjs','scripts/native-successor-intent.mjs']);
 export const RUNNABLE_PREVIEW_STEPS=Object.freeze(PREVIEW_STEPS.flatMap(name=>
  name==='Verify reviewed assembly code and clean exact checkout'?[name,'Verify independent runnable reference transport binding']:[name]));
 const need=(ok,msg)=>{if(!ok)throw new Error(msg);};
@@ -101,7 +101,8 @@ export function reviewedPublicationRoute({event,version,selectionBytes,policyByt
  if(policyBytes!==undefined){
    need(Buffer.isBuffer(policyBytes),'Reviewed publication policy required');
    const policy=parse(policyBytes.toString('utf8'));
-   validateReviewedPublicationSelection(parse(selectionBytes.toString('utf8')),policy);
+   const selected=validateReviewedPublicationSelection(parse(selectionBytes.toString('utf8')),policy);
+   need(selected.source.version===version,'Selected release policy differs');
    return policy;
  }
  const blob=createHash('sha1').update('blob '+selectionBytes.length+'\0').update(selectionBytes).digest('hex');
@@ -117,6 +118,9 @@ export function resolveSuccessorPublication({event,owner,platformSha,currentRunI
  need(Buffer.isBuffer(selectionBytes)&&selectionBytes.length>0&&selectionBytes.length<=64*1024,
  'Reviewed selection missing');
  const selection=validateSelection(parse(selectionBytes.toString('utf8')),referencePolicy);
+ if(referencePolicy!==undefined)need(event.repository?.id===PLATFORM_ID&&event.repository?.owner?.id===OWNER_ID&&
+   event.sender?.id===OWNER_ID&&event.issue.user?.id===OWNER_ID&&positive(event.issue.id)&&positive(event.issue.number),
+   'Exact numeric owner and publication issue required');
  const version=selection.source.version;
  const title=event.issue.title;
  const mode=title==='[project-forge-native-successor-publish] '+version?'publish':
