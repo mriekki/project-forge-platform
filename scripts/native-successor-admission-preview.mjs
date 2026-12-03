@@ -177,7 +177,7 @@ function localPins(root,head){
     // modules, checkout-local sitecustomize or candidate shell code.
     need(git('ls-tree','HEAD','--',file)===codeModes[file]+' blob '+oid+'\t'+file,
       'Reviewed code must be regular Git data');
-    const bytes=execFileSync('git',['-C',root,'show','HEAD:'+file],
+    const bytes=execFileSync('git',['-C',root,'cat-file','blob',oid],
       {timeout:30000,maxBuffer:2*1024*1024,stdio:['ignore','pipe','pipe']});
     const blob=createHash('sha1').update('blob '+bytes.length+'\0').update(bytes).digest('hex');
     need(blob===oid,'Reviewed code blob bytes differ');

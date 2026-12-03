@@ -55,7 +55,7 @@ if(process.argv[1]&&import.meta.url===pathToFileURL(process.argv[1]).href){
   const r=strictJson(fs.readFileSync(process.env.RUNNER_TEMP+'/pf-successor-publish-request.json','utf8'));
   const event=strictJson(fs.readFileSync(process.env.GITHUB_EVENT_PATH,'utf8'));
   console.log(JSON.stringify(claimAuthorization({selection:r.selection,request:r,requestIssue:event.issue.number,
-    runAttempt:Number(process.env.GITHUB_RUN_ATTEMPT),api})));
+    runAttempt:Number(process.env.GITHUB_RUN_ATTEMPT),api,referencePolicy:r.referencePolicy})));
   console.log('PASS durable single-use authorization consumed before preflight');
  }catch(e){console.error('Single-use authorization refused');process.exitCode=2;}
 }

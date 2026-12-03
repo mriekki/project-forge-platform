@@ -85,6 +85,31 @@ export function validateSelection(s,referencePolicy){
  need(positive(s.authorization.issueNumber)&&positive(s.authorization.issueId),'Exact authorization issue identity required');
  return s;
 }
+// Exact admitted historical selection blobs only. They may be used for
+// verify-only recovery, never to select a fresh legacy publication after cutover.
+const HISTORICAL_SELECTIONS=Object.freeze({
+ '4.36.1':'c62b3185854bd1ae24c0741842b890124d564803',
+ '4.36.2':'b921e709ba51ef09afbe2c096b69879628127659',
+ '4.36.3':'a8c149f95ca7fa4c3670c4d6700d8a9bf081c717',
+ '4.36.4':'bddcbc40b09e4efc1e8d024eac4461fb60ff5c15',
+ '4.36.5':'49f0e92601db741266a62d465047241b0c3155d9',
+ '4.36.6':'a8621ad2a65d655159de15b4b10327022823977a',
+ '4.36.7':'9145d369531cfa136df768bc66076c9a480c2cb1'
+});
+export function reviewedPublicationRoute({event,version,selectionBytes,policyBytes}){
+ need(exact(version,VERSION)&&Buffer.isBuffer(selectionBytes),'Exact reviewed selection required');
+ if(policyBytes!==undefined){
+   need(Buffer.isBuffer(policyBytes),'Reviewed publication policy required');
+   const policy=parse(policyBytes.toString('utf8'));
+   validateReviewedPublicationSelection(parse(selectionBytes.toString('utf8')),policy);
+   return policy;
+ }
+ const blob=createHash('sha1').update('blob '+selectionBytes.length+'\0').update(selectionBytes).digest('hex');
+ need(event.issue?.title==='[project-forge-native-successor-publish-verify] '+version&&
+   HISTORICAL_SELECTIONS[version]===blob,'No reviewed runnable publication policy; legacy is immutable verify-only');
+ validateSelection(parse(selectionBytes.toString('utf8')));
+ return undefined;
+}
 export function resolveSuccessorPublication({event,owner,platformSha,currentRunId,currentRunAttempt,selectionBytes,referencePolicy}){
  need(typeof owner==='string'&&owner.length>0&&event?.action==='opened'&&event.issue?.state==='open'&&
  event.issue.user?.login===owner&&event.sender?.login===owner&&positive(currentRunId)&&positive(currentRunAttempt)&&exact(platformSha,SHA),
@@ -171,10 +196,12 @@ export function verifyAdmissionWitness({selection,run,jobs,log,unchangedReviewed
  orderedSteps(job,referencePolicy===undefined?PREVIEW_STEPS:RUNNABLE_PREVIEW_STEPS);
  const w=uniqueBlock(log,'PROJECT_FORGE_SUCCESSOR_ADMISSION_WITNESS_BEGIN','PROJECT_FORGE_SUCCESSOR_ADMISSION_WITNESS_END');
  fields(w,['schemaVersion','kind','selection','platformCommit','previewRunId','previewRunAttempt',
- 'priorComponentDigests','componentDigests','previousSourceCommit','changedComponents','releaseAuthorized','published','productionAuthorized'],
+ 'priorComponentDigests','componentDigests','previousSourceCommit','changedComponents','releaseAuthorized','published','productionAuthorized',
+ ...(referencePolicy===undefined?[]:['previewEvidenceSha256'])],
  'admission witness');
  need(w.schemaVersion===(referencePolicy===undefined?1:2)&&w.kind==='project-forge-successor-admission-witness'&&equal(w.selection,selection.source)&&
  w.platformCommit===p.platformCommit&&w.previewRunId===p.runId&&w.previewRunAttempt===p.runAttempt&&
+ (referencePolicy===undefined||w.previewEvidenceSha256===p.previewEvidenceSha256)&&
  exact(w.previousSourceCommit,SHA)&&w.releaseAuthorized===false&&w.published===false&&w.productionAuthorized===false,
  'Witness differs from selected nonpublishing evidence');
  for(const d of [w.priorComponentDigests,w.componentDigests]){
@@ -257,9 +284,14 @@ if(process.argv[1]&&import.meta.url===pathToFileURL(process.argv[1]).href){
    case 'request':{
     const version=JSON.parse(fs.readFileSync('package.json','utf8')).version;
     need(exact(version,VERSION),'Exact stable mirror version required');
-    const r=resolveSuccessorPublication({event:JSON.parse(fs.readFileSync(process.env.GITHUB_EVENT_PATH,'utf8')),
-      owner:process.env.REPOSITORY_OWNER,platformSha:process.env.GITHUB_SHA,
-      currentRunId:Number(process.env.GITHUB_RUN_ID),currentRunAttempt:Number(process.env.GITHUB_RUN_ATTEMPT),selectionBytes:fs.readFileSync('release/native-selections/'+version+'.json')});
+    const event=parse(fs.readFileSync(process.env.GITHUB_EVENT_PATH,'utf8'));
+    const selectionBytes=fs.readFileSync('release/native-selections/'+version+'.json');
+    const policyFile='release/native-policies/'+version+'.json';
+    const policyBytes=fs.existsSync(policyFile)?fs.readFileSync(policyFile):undefined;
+    const referencePolicy=reviewedPublicationRoute({event,version,selectionBytes,policyBytes});
+    const r=resolveSuccessorPublication({event,owner:process.env.REPOSITORY_OWNER,platformSha:process.env.GITHUB_SHA,
+      currentRunId:Number(process.env.GITHUB_RUN_ID),currentRunAttempt:Number(process.env.GITHUB_RUN_ATTEMPT),selectionBytes,referencePolicy});
+    if(referencePolicy!==undefined)r.referencePolicy=referencePolicy;
     save('pf-successor-publish-request.json',r);
     output({mode:r.mode,version:r.version,platformCommit:r.platformCommit,publicationRunId:r.publicationRunId,
       publicationRunAttempt:r.publicationRunAttempt??'',provenanceUrl:r.provenanceUrl,
@@ -277,12 +309,16 @@ if(process.argv[1]&&import.meta.url===pathToFileURL(process.argv[1]).href){
     const j=exactJob(jobs,run,PREVIEW_JOB,true);
     output({jobId:j.id});break;
    }
-   case 'code-paths':console.log(PREVIEW_CODE_PATHS.join('\n'));break;
+   case 'code-paths':{
+    const r=json('pf-successor-publish-request.json');
+    validateSelection(r.selection,r.referencePolicy);
+    console.log((r.referencePolicy===undefined?PREVIEW_CODE_PATHS:RUNNABLE_PREVIEW_CODE_PATHS).join('\n'));break;
+   }
    case 'prepare':{
     const r=json('pf-successor-publish-request.json');
     const witness=verifyAdmissionWitness({selection:r.selection,run:json('pf-successor-preview-run.json'),
      jobs:json('pf-successor-preview-jobs.json'),log:read('pf-successor-preview.log').toString('utf8'),
-     unchangedReviewedCode:process.env.PREVIEW_CODE_IDENTICAL==='true'});
+     unchangedReviewedCode:process.env.PREVIEW_CODE_IDENTICAL==='true',referencePolicy:r.referencePolicy});
     requireRegistryState({mode:r.mode,targetStatus:Number(process.env.TARGET_HTTP_STATUS),
      latest:json('pf-successor-latest.json').version,previousVersion:r.selection.source.previousVersion,version:r.version});
     const intent=prepareSuccessor({request:r,witness,priorReceiptBytes:read('pf-successor-prior-receipt.json'),

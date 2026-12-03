@@ -1,4 +1,7 @@
 import test from 'node:test';
+import fs from 'node:fs';
+import {reviewedPublicationRoute,resolveSuccessorPublication,verifyAdmissionWitness,RUNNABLE_PREVIEW_CODE_PATHS,RUNNABLE_PREVIEW_STEPS} from '../scripts/native-successor-publication.mjs';
+import {validateUnusedAuthorization} from '../scripts/native-successor-authorization.mjs';
 import assert from 'node:assert/strict';
 import {referenceDigest,bindingDigest,reviewProjection,expectedReferenceProof,resolveRunnablePreview,
   validateReviewedPublicationSelection,runnableAuthorizationProjection,referenceProofFields,reviewedHarnessFields} from '../scripts/runnable-reference-trust.mjs';
@@ -68,4 +71,29 @@ test('runnable proof projection cannot silently fall back and harness binds run'
  assert.equal(bound.workflowRunId,review.workflowRunId);
  assert.equal(bound.runnableEvidenceSha256,selection.runnableEvidenceSha256);
  assert.notEqual(reviewedHarnessFields({...review,runAttempt:2}).runnableEvidenceSha256,bound.runnableEvidenceSha256);
+});
+
+test('live fresh publication route requires exact reviewed v2 policy; legacy only immutable recovery',()=>{
+ const {selection:source}=fixture();
+ const selection={schemaVersion:2,kind:'project-forge-reviewed-native-successor-selection',source,
+  preview:{platformCommit:sha,workflowId:40,runId:41,runAttempt:1,previewEvidenceSha256:digest},
+  authorization:{issueNumber:42,issueId:43}};
+ const frozen={schemaVersion:2,selection},selectionBytes=Buffer.from(JSON.stringify(selection));
+ const event={issue:{title:'[project-forge-native-successor-publish] '+source.version}};
+ assert.throws(()=>reviewedPublicationRoute({event,version:source.version,selectionBytes}));
+ assert.deepEqual(reviewedPublicationRoute({event,version:source.version,selectionBytes,policyBytes:Buffer.from(JSON.stringify(frozen))}),frozen);
+ const historic=fs.readFileSync(new URL('../release/native-selections/4.36.7.json',import.meta.url));
+ assert.throws(()=>reviewedPublicationRoute({event:{issue:{title:'[project-forge-native-successor-publish] 4.36.7'}},version:'4.36.7',selectionBytes:historic}));
+ assert.equal(reviewedPublicationRoute({event:{issue:{title:'[project-forge-native-successor-publish-verify] 4.36.7'}},
+  version:'4.36.7',selectionBytes:historic}),undefined);
+ assert.throws(()=>reviewedPublicationRoute({event:{issue:{title:'[project-forge-native-successor-publish-verify] 4.36.7'}},
+  version:'4.36.7',selectionBytes:Buffer.concat([historic,Buffer.from(' ')])}));
+ const issue={number:42,id:43,user:{id:12054121},state:'open',title:'[project-forge-native-successor-authorize] '+source.version,
+  body:JSON.stringify(runnableAuthorizationProjection(selection,frozen)),comments:0};
+ const auth={selection,issue,comments:[],requestIssue:44,runAttempt:1,referencePolicy:frozen};
+ assert.equal(validateUnusedAuthorization(auth),true);
+ assert.throws(()=>validateUnusedAuthorization({...auth,referencePolicy:undefined}));
+ assert.throws(()=>validateUnusedAuthorization({...auth,issue:{...issue,body:JSON.stringify({...JSON.parse(issue.body),runnableEvidenceSha256:'e'.repeat(64)})}}));
+ assert.ok(RUNNABLE_PREVIEW_CODE_PATHS.includes('scripts/runnable-reference-trust.mjs'));
+ assert.ok(RUNNABLE_PREVIEW_STEPS.includes('Verify independent runnable reference transport binding'));
 });
