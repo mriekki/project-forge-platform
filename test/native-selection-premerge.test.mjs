@@ -68,6 +68,41 @@ test('immutable existing selection and policy cannot be edited or deleted even i
  f.pair();const restored=f.commit();assert.throws(()=>validateSelectionDelta({cwd:f.cwd,base,head:restored}));
  fs.unlinkSync(path.join(f.cwd,FILE));assert.throws(()=>validateSelectionDelta({cwd:f.cwd,base,head:f.commit()}));
 });
+test('actual publication request CLI resolves v2 policy then exact Git gate admits only that request',t=>{
+ const f=fixture(t);f.pair();f.write('package.json',{version:VERSION});const head=f.commit();
+ const scratch=fs.mkdtempSync(path.join(tmpdir(),'pf-request-'));t.after(()=>fs.rmSync(scratch,{recursive:true,force:true}));
+ const requestCli=fileURLToPath(new URL('../scripts/native-successor-publication.mjs',import.meta.url));
+ const bytes=fs.readFileSync(path.join(f.cwd,FILE));
+ const body={version:VERSION,platformCommit:head,selectionSha256:createHash('sha256').update(bytes).digest('hex')};
+ const owner={id:12054121,login:'owner'};
+ const event={action:'opened',repository:{id:1420848802,owner},sender:owner,issue:{id:100,number:101,
+  state:'open',user:owner,title:'[project-forge-native-successor-publish] '+VERSION,body:JSON.stringify(body)}};
+ const eventPath=path.join(scratch,'event.json'),output=path.join(scratch,'output');
+ const env={...process.env,RUNNER_TEMP:scratch,GITHUB_EVENT_PATH:eventPath,GITHUB_OUTPUT:output,
+  GITHUB_SHA:head,GITHUB_RUN_ID:'123',GITHUB_RUN_ATTEMPT:'1',REPOSITORY_OWNER:'owner'};
+ const invoke=e=>{fs.writeFileSync(eventPath,JSON.stringify(e));return spawnSync(process.execPath,[requestCli,'request'],
+  {cwd:f.cwd,env,encoding:'utf8'});};
+ const resolved=invoke(event);
+ assert.equal(resolved.status,0,resolved.stderr);
+ assert.equal(spawnSync(process.execPath,[cli,'publication'],{cwd:f.cwd,env,encoding:'utf8'}).status,0);
+ const r=JSON.parse(fs.readFileSync(path.join(scratch,'pf-successor-publish-request.json'),'utf8'));
+ assert.deepEqual(r.referencePolicy,{schemaVersion:2,selection:selection()});
+ assert.equal(r.mode,'publish');
+ fs.unlinkSync(path.join(scratch,'pf-successor-publish-request.json'));
+ const spoof=structuredClone(event);spoof.sender.id=99;assert.notEqual(invoke(spoof).status,0);
+ const wrong=structuredClone(event);wrong.issue.body=JSON.stringify({...body,selectionSha256:'0'.repeat(64)});
+ assert.notEqual(invoke(wrong).status,0);
+ fs.unlinkSync(path.join(f.cwd,POLICY));assert.notEqual(invoke(event).status,0);
+});
+test('actual workflows enforce authority before consumption and preflight',()=>{
+ const workflow=fs.readFileSync(new URL('../.github/workflows/npm-publish.yml',import.meta.url),'utf8');
+ const claim=workflow.slice(workflow.indexOf('\n  native-successor-claim:'),workflow.indexOf('\n  native-successor-preflight:'));
+ const pre=workflow.slice(workflow.indexOf('\n  native-successor-preflight:'),workflow.indexOf('\n  native-successor-publish:'));
+ assert.ok(claim.indexOf('validate-native-selection-pr.mjs publication')>=0);
+ assert.ok(claim.indexOf('validate-native-selection-pr.mjs publication')<claim.indexOf('native-successor-authorization.mjs'));
+ assert.ok(pre.indexOf('validate-native-selection-pr.mjs publication')>=0);
+ assert.ok(pre.indexOf('validate-native-selection-pr.mjs publication')<pre.indexOf('native-successor-publication.mjs code-paths'));
+});
 test('exact admitted historical selection remains verification-only',t=>{
  const f=fixture(t),version='4.36.7',file='release/native-selections/'+version+'.json';
  const bytes=fs.readFileSync(new URL('../'+file,import.meta.url));
