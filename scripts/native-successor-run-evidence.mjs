@@ -7,6 +7,7 @@
  */
 import {isDeepStrictEqual as equal} from 'node:util';
 import {strictJson} from './strict-json.mjs';
+import {reviewedHarnessFields} from './runnable-reference-trust.mjs';
 
 const SHA=/^[0-9a-f]{40}$/;
 const REPO=/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
@@ -73,16 +74,28 @@ export const REQUIRED_STEPS=Object.freeze([
   'Qualify Release Notes Python, .NET, and UI contracts',
   'Reverify current main SHA after all source qualifications'
 ]);
+// Activated only by independently reviewed policy, never candidate log shape.
+export const RUNNABLE_CODE_PATHS=Object.freeze([...REQUIRED_CODE_PATHS,'tools/release/runnable_reference_trust.py','tools/npm/check_distribution_privacy.py']);
+export const RUNNABLE_REQUIRED_STEPS=Object.freeze(REQUIRED_STEPS.flatMap(name=>
+ name==='Checkout exact selected predecessor receipt and mirror'?[name,'Verify independent runnable reference transport binding']:[name]));
 function fields(value,keys,label){
   need(value&&typeof value==='object'&&!Array.isArray(value)&&
     equal(Object.keys(value).sort(),[...keys].sort()),'Invalid '+label);
 }
 
-export function verifySuccessorRunEvidence({policy,selected,repo,mainRef,run,jobs,code}) {
+export function verifySuccessorRunEvidence({policy,selected,repo,mainRef,run,jobs,code,referenceReview}) {
+  const paths=referenceReview===undefined?REQUIRED_CODE_PATHS:RUNNABLE_CODE_PATHS;
+  const steps=referenceReview===undefined?REQUIRED_STEPS:RUNNABLE_REQUIRED_STEPS;
+  if(referenceReview!==undefined){
+    const expected=reviewedHarnessFields(referenceReview);
+    need(expected.sourceRepositoryId===policy.repositoryId&&expected.sourceOwnerId===repo.owner?.id&&
+      expected.workflowRunId===selected.workflowRunId&&expected.runAttempt===selected.runAttempt&&
+      referenceReview.request.exactSourceSha===selected.sourceCommit,'Exact runnable run policy differs');
+  }
   fields(policy,['repository','repositoryId','workflowId','codePins'],'reviewed run policy');
   need(exact(policy.repository,REPO)&&positive(policy.repositoryId)&&positive(policy.workflowId),
     'Expected protected repository and workflow identity');
-  fields(policy.codePins,REQUIRED_CODE_PATHS,'reviewed code pin inventory');
+  fields(policy.codePins,paths,'reviewed code pin inventory');
   for(const sha of Object.values(policy.codePins)) need(exact(sha,SHA),'Invalid reviewed code pin');
   fields(selected,['sourceCommit','workflowRunId','runAttempt'],'selected source run identity');
   need(exact(selected.sourceCommit,SHA)&&positive(selected.workflowRunId)&&positive(selected.runAttempt),
@@ -100,8 +113,8 @@ export function verifySuccessorRunEvidence({policy,selected,repo,mainRef,run,job
     run.actor?.id===repo.owner.id&&run.triggering_actor?.id===repo.owner.id&&
     Array.isArray(run.pull_requests)&&run.pull_requests.length===0,
     'Exact owner-issued successful successor run not established');
-  fields(code,REQUIRED_CODE_PATHS,'authenticated code metadata inventory');
-  for(const path of REQUIRED_CODE_PATHS){
+  fields(code,paths,'authenticated code metadata inventory');
+  for(const path of paths){
     const file=code[path];
     need(file?.path===path&&file.type==='file'&&file.sha===policy.codePins[path],
       'Reviewed successor qualification code differs');
@@ -122,7 +135,7 @@ export function verifySuccessorRunEvidence({policy,selected,repo,mainRef,run,job
       'Failed, skipped, duplicate or reordered successor job step');
     previous=step.number; names.add(step.name);
   }
-  for(const name of REQUIRED_STEPS){
+  for(const name of steps){
     const index=job.steps.findIndex(s=>s.name===name);
     need(index>last,'Required successor qualification step missing or reordered');
     last=index;
@@ -137,7 +150,7 @@ export function verifySuccessorRunEvidence({policy,selected,repo,mainRef,run,job
 // The caller must fetch the exact job log using the verified job ID, not an
 // arbitrary attachment. Do not echo the log or include private locators in
 // public output. Only a single exact final proof block is accepted.
-export function extractSuccessorProof(log){
+export function extractSuccessorProof(log,referenceReview){
   need(typeof log==='string'&&Buffer.byteLength(log,'utf8')<=16*1024*1024,
     'Invalid source qualification log size');
   const lines=log.split(/\r?\n/).map(line=>line.replace(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z /,''));
@@ -152,7 +165,7 @@ export function extractSuccessorProof(log){
   let proof;
   try{proof=strictJson(raw,64*1024);}catch{throw new Error('Malformed successor proof');}
   need(proof&&typeof proof==='object'&&!Array.isArray(proof)&&
-    proof.kind==='project-forge-offline-native-successor-proof'&&proof.schemaVersion===1&&
+    proof.kind==='project-forge-offline-native-successor-proof'&&proof.schemaVersion===(referenceReview===undefined?1:2)&&
     proof.releaseAuthorized===false&&proof.published===false&&proof.productionAuthorized===false,
     'Invalid nonauthorizing successor proof');
   // Full field-by-field comparison to independent candidate evidence is
@@ -160,7 +173,10 @@ export function extractSuccessorProof(log){
   return proof;
 }
 
-export function verifyReviewedHarness(log,review){
+export function verifyReviewedHarness(log,review,referenceReview){
+ if(referenceReview!==undefined){
+   need(equal(review,reviewedHarnessFields(referenceReview)),'Independent runnable harness policy differs');
+ }
  need(typeof log==='string'&&Buffer.byteLength(log)<=16*1024*1024,'Invalid source qualification log size');
  const lines=log.split(/\r?\n/).map(line=>line.replace(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z /,''));
  const begin='PROJECT_FORGE_NATIVE_SUCCESSOR_HARNESS_BEGIN',end='PROJECT_FORGE_NATIVE_SUCCESSOR_HARNESS_END';
