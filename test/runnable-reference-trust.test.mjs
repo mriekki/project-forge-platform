@@ -46,7 +46,7 @@ test('owner preview and publication routing are selected by protected policy, no
  const spoof=structuredClone(event);spoof.sender.id=99;
  assert.throws(()=>resolveRunnablePreview(spoof,policy,review));
  const publication={schemaVersion:2,kind:'project-forge-reviewed-native-successor-selection',source:selection,
- preview:{platformCommit:sha,workflowId:40,runId:41,runAttempt:1},authorization:{issueNumber:42,issueId:43}};
+ preview:{platformCommit:sha,workflowId:40,runId:41,runAttempt:1,previewEvidenceSha256:digest},authorization:{issueNumber:42,issueId:43}};
  const frozen={schemaVersion:2,selection:publication};
  assert.deepEqual(validateReviewedPublicationSelection(publication,frozen),publication);
  assert.equal(runnableAuthorizationProjection(publication,frozen).runnableEvidenceSha256,selection.runnableEvidenceSha256);

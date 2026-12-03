@@ -5,14 +5,14 @@ import {execFileSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
 import {isDeepStrictEqual as equal} from 'node:util';
 import {pathToFileURL} from 'node:url';
-import {verifySuccessorRunEvidence,extractSuccessorProof,verifyReviewedHarness,REQUIRED_CODE_PATHS} from './native-successor-run-evidence.mjs';
+import {verifySuccessorRunEvidence,extractSuccessorProof,verifyReviewedHarness,REQUIRED_CODE_PATHS,RUNNABLE_CODE_PATHS} from './native-successor-run-evidence.mjs';
 import {verifyPriorRegistryArchive,readReleaseArchiveProjection} from './prior-registry-archive.mjs';
 import {compareSuccessorEvidence,volumeProofProjection} from './verify-native-successor-evidence.mjs';
 import {validateNativeReceipt} from './native-source-receipt.mjs';
 import {verifyAssets} from './verify-assets.mjs';
 import {loadPackageData} from '../src/package-data.mjs';
 import {strictJson} from './strict-json.mjs';
-import {referenceProofFields,resolveRunnablePreview} from './runnable-reference-trust.mjs';
+import {referenceProofFields,resolveRunnablePreview,reviewProjection,reviewedHarnessFields,verifyPrivateProjection,previewEvidenceDigest,fields as exactFields} from './runnable-reference-trust.mjs';
 
 const pins=Object.freeze({
   ".github/workflows/native-successor-main-qualification.yml": "59c55d448bbc55e9d56530add32a1d9f5a5141a7",
@@ -91,7 +91,7 @@ function gh(endpoint,args=[]){
     timeout:120000,maxBuffer:16*1024*1024,stdio:['ignore','pipe','pipe']});
 }
 function collect(){
-  const r=json('pf-successor-request.json');
+  const r=json('pf-successor-request.json'), protectedReview=json('pf-successor-runnable-review.json');
   const repository=process.env.SOURCE_REPOSITORY,repositoryId=Number(process.env.SOURCE_ID),
     workflowId=Number(process.env.SOURCE_WORKFLOW_ID);
   need(exact(repository,/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/)&&
@@ -102,27 +102,29 @@ function collect(){
   // This protected review is bound to the exact private commit/tree, test
   // harness run/attempt, and reviewed source issue/predecessor selection.
   // It cannot be derived from the issue, candidate logs or source tree.
-  const review=strictJson(process.env.PF_REVIEWED_HARNESS??'',8192);
-  need(equal(Object.keys(review).sort(),['sourceCommit','tree','workflowRunId','runAttempt','qualificationIssue',
-    'previousPlatformCommit','manifestSha256','candidateSha256'].sort())&&
-    review.sourceCommit===r.sourceCommit&&exact(review.tree,sha)&&positive(review.qualificationIssue)&&
-    exact(review.previousPlatformCommit,sha)&&review.workflowRunId===r.workflowRunId&&review.runAttempt===r.runAttempt&&
-    review.manifestSha256===r.manifestSha256&&review.candidateSha256===r.candidateSha256,
-    'Independent exact source tree/harness and run review required');
+  const {review,codePins,codeModes}=protectedReview;
+  const expected=reviewProjection(review);
+  need(equal(expected.selection,r)&&review.sourceRepositoryId===repositoryId,
+    'Independent runnable review differs');
+  exactFields(codePins,RUNNABLE_CODE_PATHS);
+  exactFields(codeModes,RUNNABLE_CODE_PATHS);
+  need(Object.values(codePins).every(x=>exact(x,sha))&&
+    Object.values(codeModes).every(x=>x==='100644'||x==='100755'),'Exact reviewed code pin/mode inventory required');
   const selectedCommit=query('/git/commits/'+r.sourceCommit);
-  need(selectedCommit.sha===r.sourceCommit&&selectedCommit.tree?.sha===review.tree,'Reviewed exact source tree differs');
+  need(selectedCommit.sha===r.sourceCommit&&selectedCommit.tree?.sha===review.sourceTree,'Reviewed exact source tree differs');
   save('pf-successor-reviewed-harness.json',review);
   const repo=query(''),mainRef=query('/git/ref/heads/main'),
     run=query('/actions/runs/'+r.workflowRunId),
     jobs=query('/actions/runs/'+r.workflowRunId+'/attempts/'+r.runAttempt+'/jobs?per_page=100');
-  const code=Object.fromEntries(REQUIRED_CODE_PATHS.map(file=>[file,
+  const code=Object.fromEntries(RUNNABLE_CODE_PATHS.map(file=>[file,
     JSON.parse(gh(prefix+'/contents/'+file,['--method','GET','-f','ref='+r.sourceCommit,'--jq','{path,type,sha}']))]));
-  const result=verifySuccessorRunEvidence({policy:{repository,repositoryId,workflowId,codePins:pins},
+  const result=verifySuccessorRunEvidence({policy:{repository,repositoryId,workflowId,codePins},
     selected:{sourceCommit:r.sourceCommit,workflowRunId:r.workflowRunId,runAttempt:r.runAttempt},
-    repo,mainRef,run,jobs,code});
+    repo,mainRef,run,jobs,code,referenceReview:review});
   const log=gh(prefix+'/actions/jobs/'+result.sourceJobId+'/logs',['--allow-escape-sequences']);
-  verifyReviewedHarness(log,review);
-  const proof=extractSuccessorProof(log);
+  verifyReviewedHarness(log,reviewedHarnessFields(review),review);
+  const proof=extractSuccessorProof(log,review);
+  need(proof.runnableEvidenceSha256===r.runnableEvidenceSha256,'Private run binding differs');
   save('pf-successor-source-proof.json',proof);
   // Bind the job log to the exact independently observed run and selected source.
   need(proof.sourceCommit===r.sourceCommit&&proof.manifestSha256===r.manifestSha256&&
@@ -155,29 +157,31 @@ function fetchPrivateSource(){
   git(['fetch','--quiet','--no-tags','--no-recurse-submodules','https://github.com/'+repository+'.git','refs/heads/main'],auth);
   need(git(['rev-parse','FETCH_HEAD'])===r.sourceCommit,'Fetched main differs');
   git(['checkout','--quiet','--detach','--no-recurse-submodules',r.sourceCommit]);
-  need(git(['rev-parse','HEAD^{tree}'])===review.tree,'Fetched reviewed tree differs');
+  need(git(['rev-parse','HEAD^{tree}'])===review.sourceTree,'Fetched reviewed tree differs');
   const after=JSON.parse(gh('/repos/'+repository));
   need(after.id===repositoryId&&after.full_name===repository&&after.private===true&&!after.archived,'Source identity changed');
   console.log('Exact reviewed source tree fetched with private output suppressed.');
 }
 function localPins(root,head){
+  const {codePins,codeModes}=json('pf-successor-runnable-review.json');
+  exactFields(codePins,RUNNABLE_CODE_PATHS);exactFields(codeModes,RUNNABLE_CODE_PATHS);
   const git=(...args)=>execFileSync('git',['-C',root,...args],
     {encoding:'utf8',timeout:30000,stdio:['ignore','pipe','pipe']}).trim();
   need(git('rev-parse','HEAD')===head&&!git('status','--porcelain','--untracked-files=all'),
     'Exact clean source checkout required');
   const codeRoot=at('pf-successor-reviewed-code');
   fs.mkdirSync(codeRoot,{mode:0o700});
-  for(const [file,oid] of Object.entries(pins)){
+  for(const [file,oid] of Object.entries(codePins)){
     need(git('rev-parse','HEAD:'+file)===oid,'Local reviewed source code differs');
     // Import only exact reviewed Python blobs, never adjacent unreviewed
     // modules, checkout-local sitecustomize or candidate shell code.
-    if(!file.endsWith('.py'))continue;
-    need(/^100(?:644|755) blob [0-9a-f]{40}\t/.test(git('ls-tree','HEAD','--',file)),
+    need(git('ls-tree','HEAD','--',file)===codeModes[file]+' blob '+oid+'\t'+file,
       'Reviewed code must be regular Git data');
     const bytes=execFileSync('git',['-C',root,'show','HEAD:'+file],
       {timeout:30000,maxBuffer:2*1024*1024,stdio:['ignore','pipe','pipe']});
     const blob=createHash('sha1').update('blob '+bytes.length+'\0').update(bytes).digest('hex');
     need(blob===oid,'Reviewed code blob bytes differ');
+    if(!file.endsWith('.py'))continue;
     const destination=path.join(codeRoot,file);
     fs.mkdirSync(path.dirname(destination),{recursive:true,mode:0o700});
     fs.writeFileSync(destination,bytes,{flag:'wx',mode:0o600});
@@ -224,12 +228,14 @@ function compare(){
     ...json('pf-successor-prior-observations.json')};
   const preview=verifyPreview({selection,prior,observed:json('pf-successor-observations.json'),
     manifestBytes:read('pf-successor-manifest.json'),evidence:json('pf-successor-assembly.json'),
-    sourceProof:json('pf-successor-source-proof.json'),archiveBytes:read('pf-successor-candidate.tgz')});
+    sourceProof:json('pf-successor-source-proof.json'),archiveBytes:read('pf-successor-candidate.tgz'),
+    referenceReview:json('pf-successor-runnable-review.json').review});
   // The final public witness is emitted only after the workflow's separately
   // authenticated source and public-main rechecks. It contains no locators,
   // private code, credentials, raw logs, or purported authority.
   save('pf-successor-preview-witness.json',{
-    schemaVersion:1,kind:'project-forge-successor-admission-witness',
+    schemaVersion:2,kind:'project-forge-successor-admission-witness',
+    previewEvidenceSha256:json('pf-successor-preview-event-binding.json').previewEvidenceSha256,
     selection,platformCommit:process.env.GITHUB_SHA,
     previewRunId:Number(process.env.GITHUB_RUN_ID),previewRunAttempt:Number(process.env.GITHUB_RUN_ATTEMPT),
     priorComponentDigests:prior.componentDigests,
@@ -257,8 +263,12 @@ if(process.argv[1]&&import.meta.url===pathToFileURL(process.argv[1]).href){
   try{
     switch(process.argv[2]){
       case 'request':{
-        const r=resolveSuccessorPreview(JSON.parse(fs.readFileSync(process.env.GITHUB_EVENT_PATH,'utf8')),
-          process.env.REPOSITORY_OWNER);
+        const protectedReview=strictJson(process.env.PF_REVIEWED_HARNESS??'',65536);
+        exactFields(protectedReview,['policy','review','codePins','codeModes']);
+        const event=strictJson(fs.readFileSync(process.env.GITHUB_EVENT_PATH,'utf8'));
+        const r=resolveSuccessorPreview(event,process.env.REPOSITORY_OWNER,protectedReview.policy,protectedReview.review);
+        save('pf-successor-runnable-review.json',protectedReview);
+        save('pf-successor-preview-event-binding.json',{previewEvidenceSha256:previewEvidenceDigest(event,protectedReview.policy)});
         save('pf-successor-request.json',r);
         fs.appendFileSync(process.env.GITHUB_OUTPUT,Object.entries(r).map(([k,v])=>k+'='+v+'\n').join(''));
         break;
@@ -266,6 +276,13 @@ if(process.argv[1]&&import.meta.url===pathToFileURL(process.argv[1]).href){
       case 'collect':collect();break;
       case 'fetch-source':fetchPrivateSource();break;
       case 'verify-checkout':localPins(process.argv[3],json('pf-successor-request.json').sourceCommit);break;
+      case 'verify-transport':{
+        const r=json('pf-successor-request.json'),review=json('pf-successor-runnable-review.json').review;
+        need(equal(reviewProjection(review).selection,r),'Reviewed projection selection differs');
+        verifyPrivateProjection(at('pf-successor-private-source'),review.binding,r.sourceCommit);
+        console.log('Exact independently reviewed runnable transport binding matched (private details withheld)');
+        break;
+      }
       case 'verify-assets':verifyStagedAssets(process.argv[3]);break;
       case 'compare':compare();break;
       case 'witness':finalizeWitness();break;

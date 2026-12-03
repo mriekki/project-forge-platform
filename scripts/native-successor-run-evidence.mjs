@@ -75,7 +75,7 @@ export const REQUIRED_STEPS=Object.freeze([
   'Reverify current main SHA after all source qualifications'
 ]);
 // Activated only by independently reviewed policy, never candidate log shape.
-export const RUNNABLE_CODE_PATHS=Object.freeze([...REQUIRED_CODE_PATHS,'tools/release/runnable_reference_trust.py']);
+export const RUNNABLE_CODE_PATHS=Object.freeze([...REQUIRED_CODE_PATHS,'tools/release/runnable_reference_trust.py','tools/npm/check_distribution_privacy.py']);
 export const RUNNABLE_REQUIRED_STEPS=Object.freeze(REQUIRED_STEPS.flatMap(name=>
  name==='Checkout exact selected predecessor receipt and mirror'?[name,'Verify independent runnable reference transport binding']:[name]));
 function fields(value,keys,label){

@@ -3,6 +3,7 @@
  * not event bodies, candidate proof, or caller-selected schema fallback.
  */
 import {createHash} from 'node:crypto';
+import {execFileSync} from 'node:child_process';
 import {isDeepStrictEqual as equal} from 'node:util';
 import {strictJson} from './strict-json.mjs';
 
@@ -27,7 +28,7 @@ function canonical(x) {
   return '{'+Object.keys(x).sort().map(k=>canonical(k)+':'+canonical(x[k])).join(',')+'}';
 }
 export function referenceDigest(domain,x){
-  need(['binding','inventory','request','review'].includes(domain),'Unknown digest domain');
+  need(['binding','inventory','request','review','preview'].includes(domain),'Unknown digest domain');
   return createHash('sha256').update(DOMAIN+':'+domain+'\n'+canonical(x),'ascii').digest('hex');
 }
 export function bindingDigest(b){
@@ -118,8 +119,8 @@ export function validateReviewedPublicationSelection(selection,policy){
   fields(selection,['schemaVersion','kind','source','preview','authorization']);
   need(selection.schemaVersion===2&&selection.kind==='project-forge-reviewed-native-successor-selection','Runnable selection schema required');
   validatePublicReferenceSelection(selection.source);
-  fields(selection.preview,['platformCommit','workflowId','runId','runAttempt']);
-  need(exact(selection.preview.platformCommit,SHA)&&[selection.preview.workflowId,selection.preview.runId,selection.preview.runAttempt].every(positive),'Exact preview identity required');
+  fields(selection.preview,['platformCommit','workflowId','runId','runAttempt','previewEvidenceSha256']);
+  need(exact(selection.preview.previewEvidenceSha256,DIGEST)&&exact(selection.preview.platformCommit,SHA)&&[selection.preview.workflowId,selection.preview.runId,selection.preview.runAttempt].every(positive),'Exact preview identity required');
   fields(selection.authorization,['issueNumber','issueId']);
   need([selection.authorization.issueNumber,selection.authorization.issueId].every(positive)&&
     equal(selection,policy.selection),'Exact independently reviewed selection differs');
@@ -130,7 +131,7 @@ export function runnableAuthorizationProjection(selection,policy){
   const s=selection.source,p=selection.preview;
   return {schemaVersion:2,version:s.version,sourceCommit:s.sourceCommit,candidateSha256:s.candidateSha256,
     manifestSha256:s.manifestSha256,previewRunId:p.runId,previewRunAttempt:p.runAttempt,
-    previewPlatformCommit:p.platformCommit,previewWorkflowId:p.workflowId,
+    previewPlatformCommit:p.platformCommit,previewWorkflowId:p.workflowId,previewEvidenceSha256:p.previewEvidenceSha256,
     runnableEvidenceSha256:s.runnableEvidenceSha256};
 }
 
@@ -153,4 +154,53 @@ export function intentReferenceSelection(selection){
 export function reviewedHarnessFields(review){
   const x=reviewProjection(review);
   return {...x.bound,runnableEvidenceSha256:x.selection.runnableEvidenceSha256};
+}
+
+export function previewEvidenceDigest(event,policy){
+  const issue=event.issue;
+  return referenceDigest('preview',{schemaVersion:2,selection:policy.selection,platformRepositoryId:policy.platformRepositoryId,
+    platformOwnerId:policy.platformOwnerId,issueId:issue.id,issueNumber:issue.number});
+}
+export function verifyPrivateProjection(root,binding,sourceSha){
+  // Read raw Git object bytes with no hooks, filters, replacement refs or
+  // credentials. This public runner never checks out or executes the generator.
+  bindingDigest(binding);
+  const env=Object.fromEntries(['PATH','LANG','LC_ALL'].filter(k=>process.env[k]).map(k=>[k,process.env[k]]));
+  Object.assign(env,{GIT_CONFIG_NOSYSTEM:'1',GIT_CONFIG_GLOBAL:'/dev/null',GIT_NO_REPLACE_OBJECTS:'1',GIT_TERMINAL_PROMPT:'0',GIT_OPTIONAL_LOCKS:'0'});
+  const git=(...args)=>execFileSync('git',['-C',root,'-c','core.hooksPath=/dev/null','-c','protocol.file.allow=never',...args],{
+    env,timeout:60000,maxBuffer:64*1024*1024,stdio:['ignore','pipe','pipe']});
+  need(exact(sourceSha,SHA)&&git('rev-parse','HEAD').toString().trim()===sourceSha&&
+    git('status','--porcelain=v1','--untracked-files=all').length===0,'Exact clean Source checkout required');
+  git('merge-base','--is-ancestor',binding.projectionCommit,sourceSha);
+  const envelopePath=binding.projectionPath.replace(/\/tree$/,'/commit-envelope');
+  const objectHash=(kind,b)=>createHash('sha1').update(kind+' '+b.length+'\0').update(b).digest('hex');
+  const hash=b=>createHash('sha256').update(b).digest('hex');
+  for(const ref of [binding.projectionCommit,sourceSha]){
+    need(git('rev-parse',ref+':'+binding.projectionPath).toString().trim()===binding.originalTree,'Projected tree differs');
+    const meta=git('ls-tree','-z',ref,'--',envelopePath).toString('ascii');
+    need(/^100644 blob [0-9a-f]{40}\t/.test(meta)&&meta.endsWith('\t'+envelopePath+'\0'),'Exact commit envelope required');
+    const raw=git('cat-file','blob',ref+':'+envelopePath);
+    need(raw.length<=65536&&hash(raw)===binding.envelopeSha256&&objectHash('commit',raw)===binding.originalCommit&&
+      raw.subarray(0,46).toString('ascii')==='tree '+binding.originalTree+'\n','Projected envelope differs');
+  }
+  const rows=git('ls-tree','-r','-t','-z',binding.originalTree).toString('latin1').split('\0');
+  need(rows.pop()===''&&rows.length>0&&rows.length<=10000,'Incomplete projection inventory');
+  const seen=new Set(),entries=[];
+  let total=0;
+  for(const row of rows){
+    const tab=row.indexOf('\t'),[mode,type,oid]=row.slice(0,tab).split(' '),name=row.slice(tab+1);
+    need(name.split('/').every(x=>/^[A-Za-z0-9_.-]+$/.test(x)&&x!=='.'&&x!=='..'&&!x.endsWith('.')&&
+      !['.git','.gitattributes','.gitmodules','.lfsconfig'].includes(x.toLowerCase())&&
+      !/^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$/i.test(x.split('.')[0])),'Unsupported projection path');
+    need(!seen.has(name.toLowerCase())&&exact(oid,SHA)&&
+      ((type==='tree'&&mode==='040000')||(type==='blob'&&['100644','100755'].includes(mode))),'Unsupported or ambiguous object');
+    seen.add(name.toLowerCase());
+    const raw=git('cat-file',type,oid);
+    total+=raw.length;
+    need(total<=64*1024*1024&&objectHash(type,raw)===oid,'Projected Git object differs');
+    entries.push({path:name,type,mode,oid,sha256:hash(raw)});
+  }
+  entries.sort((a,b)=>a.path<b.path?-1:a.path>b.path?1:0);
+  need(referenceDigest('inventory',entries)===binding.inventorySha256,'Independent projection inventory differs');
+  return true;
 }
