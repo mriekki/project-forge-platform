@@ -712,8 +712,7 @@ jobs:
           set -euo pipefail
           test "$GITHUB_RUN_ATTEMPT" = 1
           test "$(gh api "/repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq '.object.sha')" = "$GITHUB_SHA"
-          file="release/native-selections/$VERSION.json"
-          test "$(git log --format=%H -- "$file" | wc -l)" = 1
+          node scripts/validate-native-selection-pr.mjs publication
           node scripts/native-successor-authorization.mjs
 
   native-successor-preflight:
@@ -782,6 +781,7 @@ jobs:
             test "$REQUEST_MODE" = 'publish'
             test "$ORIGINAL_PLATFORM_SHA" = "$GITHUB_SHA"
           fi
+          node scripts/validate-native-selection-pr.mjs publication
           node scripts/native-successor-publication.mjs code-paths > "$RUNNER_TEMP/code-paths"
           mapfile -t paths < "$RUNNER_TEMP/code-paths"
           # Verify-only recovery checks the original immutable publication
