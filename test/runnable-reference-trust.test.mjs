@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {referenceDigest,bindingDigest,reviewProjection,expectedReferenceProof,resolveRunnablePreview,
-  validateReviewedPublicationSelection,runnableAuthorizationProjection} from '../scripts/runnable-reference-trust.mjs';
+  validateReviewedPublicationSelection,runnableAuthorizationProjection,referenceProofFields,reviewedHarnessFields} from '../scripts/runnable-reference-trust.mjs';
 
 const sha='a'.repeat(40),tree='b'.repeat(40),digest='c'.repeat(64);
 function fixture(){
@@ -54,4 +54,18 @@ test('owner preview and publication routing are selected by protected policy, no
  assert.throws(()=>validateReviewedPublicationSelection({...publication,schemaVersion:1},frozen));
  const changed=structuredClone(publication);changed.preview.runAttempt=2;
  assert.throws(()=>runnableAuthorizationProjection(changed,frozen));
+});
+
+test('runnable proof projection cannot silently fall back and harness binds run',()=>{
+ const {review,selection,proof}=fixture();
+ assert.deepEqual(referenceProofFields(selection,review),{schemaVersion:2,runnableReference:proof,
+   runnableEvidenceSha256:selection.runnableEvidenceSha256});
+ assert.throws(()=>referenceProofFields(selection,undefined));
+ assert.deepEqual(referenceProofFields({version:'4.36.7'},undefined),{schemaVersion:1});
+ assert.throws(()=>referenceProofFields({version:'4.36.8'},review));
+ const bound=reviewedHarnessFields(review);
+ assert.equal(bound.issueId,review.issueId);
+ assert.equal(bound.workflowRunId,review.workflowRunId);
+ assert.equal(bound.runnableEvidenceSha256,selection.runnableEvidenceSha256);
+ assert.notEqual(reviewedHarnessFields({...review,runAttempt:2}).runnableEvidenceSha256,bound.runnableEvidenceSha256);
 });

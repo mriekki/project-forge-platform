@@ -133,3 +133,24 @@ export function runnableAuthorizationProjection(selection,policy){
     previewPlatformCommit:p.platformCommit,previewWorkflowId:p.workflowId,
     runnableEvidenceSha256:s.runnableEvidenceSha256};
 }
+
+export function referenceProofFields(selection,review){
+  if(review===undefined){
+    need(!Object.hasOwn(selection,'schemaVersion')&&!Object.hasOwn(selection,'runnableEvidenceSha256'),
+      'Runnable route requires independently reviewed binding');
+    return {schemaVersion:1};
+  }
+  return {schemaVersion:2,...expectedReferenceProof(selection,review),
+    runnableEvidenceSha256:selection.runnableEvidenceSha256};
+}
+export function intentReferenceSelection(selection){
+  return {schemaVersion:selection.schemaVersion,sourceCommit:selection.sourceCommit,
+    workflowRunId:selection.nativeSourceMain.workflowRunId,runAttempt:selection.nativeSourceMain.runAttempt,
+    previousVersion:selection.previousVersion,previousReceiptSha256:selection.previousReceiptSha256,
+    version:selection.version,manifestSha256:selection.manifestSha256,
+    candidateSha256:selection.candidateSha256,runnableEvidenceSha256:selection.runnableEvidenceSha256};
+}
+export function reviewedHarnessFields(review){
+  const x=reviewProjection(review);
+  return {...x.bound,runnableEvidenceSha256:x.selection.runnableEvidenceSha256};
+}

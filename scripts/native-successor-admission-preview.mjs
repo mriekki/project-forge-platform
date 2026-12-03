@@ -12,6 +12,7 @@ import {validateNativeReceipt} from './native-source-receipt.mjs';
 import {verifyAssets} from './verify-assets.mjs';
 import {loadPackageData} from '../src/package-data.mjs';
 import {strictJson} from './strict-json.mjs';
+import {referenceProofFields,resolveRunnablePreview} from './runnable-reference-trust.mjs';
 
 const pins=Object.freeze({
   ".github/workflows/native-successor-main-qualification.yml": "59c55d448bbc55e9d56530add32a1d9f5a5141a7",
@@ -64,7 +65,9 @@ const read=n=>fs.readFileSync(at(n));
 const json=n=>JSON.parse(read(n));
 const save=(n,x)=>fs.writeFileSync(at(n),JSON.stringify(x)+'\n',{flag:'wx',mode:0o600});
 
-export function resolveSuccessorPreview(event,owner){
+export function resolveSuccessorPreview(event,owner,referencePolicy,referenceReview){
+  if(referencePolicy!==undefined||referenceReview!==undefined)
+    return resolveRunnablePreview(event,referencePolicy,referenceReview);
   need(typeof owner==='string'&&owner.length>0&&event?.action==='opened'&&
     event.issue?.title===title&&event.issue?.state==='open'&&
     event.issue.user?.login===owner&&event.sender?.login===owner,'Owner-opened preview required');
@@ -186,7 +189,8 @@ function verifyStagedAssets(root){
   need(!fs.existsSync(path.join(root,'.npmrc')),'Candidate npm configuration refused');
   verifyAssets(loadPackageData(root));
 }
-export function verifyPreview({selection,prior,observed,manifestBytes,evidence,sourceProof,archiveBytes}){
+export function verifyPreview({selection,prior,observed,manifestBytes,evidence,sourceProof,archiveBytes,referenceReview}){
+  const reference=referenceProofFields(selection,referenceReview);
   const previous=verifyPriorRegistryArchive({...prior,expectedVersion:selection.previousVersion,
     expectedSha256:selection.previousReceiptSha256}).previous;
   const receipt=validateNativeReceipt(JSON.parse(prior.receiptBytes),selection.previousVersion);
@@ -198,7 +202,7 @@ export function verifyPreview({selection,prior,observed,manifestBytes,evidence,s
     requirePublishableForm:true});
   const match=compareSuccessorEvidence({manifestBytes,prior:previous,evidence,projection,
     observed:{...observed,targetVersion:selection.version,manifestSha256:selection.manifestSha256}});
-  need(equal(sourceProof,{schemaVersion:1,kind:'project-forge-offline-native-successor-proof',
+  need(equal(sourceProof,{...reference,kind:'project-forge-offline-native-successor-proof',
     sourceCommit:selection.sourceCommit,previousVersion:selection.previousVersion,
     previousReceiptSha256:selection.previousReceiptSha256,version:selection.version,
     manifestSha256:selection.manifestSha256,candidateSha256:selection.candidateSha256,

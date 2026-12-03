@@ -12,6 +12,7 @@ import {qualifyPriorProvenance} from './verify-native-publication-provenance.mjs
 import {isDeepStrictEqual as equal} from 'node:util';
 import {pathToFileURL} from 'node:url';
 import {strictJson} from './strict-json.mjs';
+import {validateReviewedPublicationSelection} from './runnable-reference-trust.mjs';
 import {validateNativeReceipt,constructNativeIntent,validateNativeIntent,constructNativeReceiptFromIntent} from './native-source-receipt.mjs';
 import {readReleaseArchiveProjection} from './prior-registry-archive.mjs';
 import {verifyNativeStableCandidate} from './native-stable-candidate-verifier.mjs';
@@ -32,7 +33,7 @@ export const PREVIEW_CODE_PATHS=Object.freeze([
  'scripts/verify-native-publication-provenance.mjs','scripts/strict-json.mjs',
  'src/package-data.mjs','src/engine.mjs','src/passkey-capability.mjs'
 ]);
-const PREVIEW_STEPS=[
+export const PREVIEW_STEPS=[
  'Checkout exact reviewed public Platform',
  'Confirm exact native archive pack client and install separate signature client',
  'Resolve exact owner-selected nonpublishing successor',
@@ -43,6 +44,12 @@ const PREVIEW_STEPS=[
  'Independently derive selection, observations and candidate archive (NO PUBLISH)',
  'Recheck authenticated private and public main after preview'
 ];
+// New route requires the added reviewed module and transport step.
+// Historical inventory is retained for immutable verify-only recovery.
+export const RUNNABLE_PREVIEW_CODE_PATHS=Object.freeze([...PREVIEW_CODE_PATHS,
+ 'scripts/runnable-reference-trust.mjs']);
+export const RUNNABLE_PREVIEW_STEPS=Object.freeze(PREVIEW_STEPS.flatMap(name=>
+ name==='Verify reviewed assembly code and clean exact checkout'?[name,'Verify independent runnable reference transport binding']:[name]));
 const need=(ok,msg)=>{if(!ok)throw new Error(msg);};
 const positive=x=>Number.isSafeInteger(x)&&x>0;
 const exact=(x,p)=>typeof x==='string'&&p.test(x);
@@ -66,7 +73,8 @@ function selectedSource(s){
  'Invalid stable successor selection');
  return s;
 }
-export function validateSelection(s){
+export function validateSelection(s,referencePolicy){
+ if(referencePolicy!==undefined)return validateReviewedPublicationSelection(s,referencePolicy);
  fields(s,['schemaVersion','kind','source','preview','authorization'],'reviewed publication selection');
  need(s.schemaVersion===1&&s.kind==='project-forge-reviewed-native-successor-selection','Invalid selection kind');
  selectedSource(s.source);
@@ -77,13 +85,13 @@ export function validateSelection(s){
  need(positive(s.authorization.issueNumber)&&positive(s.authorization.issueId),'Exact authorization issue identity required');
  return s;
 }
-export function resolveSuccessorPublication({event,owner,platformSha,currentRunId,currentRunAttempt,selectionBytes}){
+export function resolveSuccessorPublication({event,owner,platformSha,currentRunId,currentRunAttempt,selectionBytes,referencePolicy}){
  need(typeof owner==='string'&&owner.length>0&&event?.action==='opened'&&event.issue?.state==='open'&&
  event.issue.user?.login===owner&&event.sender?.login===owner&&positive(currentRunId)&&positive(currentRunAttempt)&&exact(platformSha,SHA),
  'Exact owner publication issue required');
  need(Buffer.isBuffer(selectionBytes)&&selectionBytes.length>0&&selectionBytes.length<=64*1024,
  'Reviewed selection missing');
- const selection=validateSelection(parse(selectionBytes.toString('utf8')));
+ const selection=validateSelection(parse(selectionBytes.toString('utf8')),referencePolicy);
  const version=selection.source.version;
  const title=event.issue.title;
  const mode=title==='[project-forge-native-successor-publish] '+version?'publish':
@@ -153,19 +161,19 @@ function uniqueBlock(log,begin,end){
  need(starts.length===1&&stops.length===1&&stops[0]===starts[0]+2,'Unique exact witness required');
  return decodeAdmissionWitnessPayload(lines[starts[0]+1]);
 }
-export function verifyAdmissionWitness({selection,run,jobs,log,unchangedReviewedCode}){
- validateSelection(selection);
+export function verifyAdmissionWitness({selection,run,jobs,log,unchangedReviewedCode,referencePolicy}){
+ validateSelection(selection,referencePolicy);
  const p=selection.preview;
  exactRun(run,{id:p.runId,attempt:p.runAttempt,commit:p.platformCommit,workflowId:p.workflowId,
  workflowPath:PREVIEW_PATH,workflowName:PREVIEW_NAME,success:true});
  need(unchangedReviewedCode===true&&jobs.total_count===1,'Reviewed admission code must be identical or rerun admission');
  const job=exactJob(jobs,run,PREVIEW_JOB,true);
- orderedSteps(job,PREVIEW_STEPS);
+ orderedSteps(job,referencePolicy===undefined?PREVIEW_STEPS:RUNNABLE_PREVIEW_STEPS);
  const w=uniqueBlock(log,'PROJECT_FORGE_SUCCESSOR_ADMISSION_WITNESS_BEGIN','PROJECT_FORGE_SUCCESSOR_ADMISSION_WITNESS_END');
  fields(w,['schemaVersion','kind','selection','platformCommit','previewRunId','previewRunAttempt',
  'priorComponentDigests','componentDigests','previousSourceCommit','changedComponents','releaseAuthorized','published','productionAuthorized'],
  'admission witness');
- need(w.schemaVersion===1&&w.kind==='project-forge-successor-admission-witness'&&equal(w.selection,selection.source)&&
+ need(w.schemaVersion===(referencePolicy===undefined?1:2)&&w.kind==='project-forge-successor-admission-witness'&&equal(w.selection,selection.source)&&
  w.platformCommit===p.platformCommit&&w.previewRunId===p.runId&&w.previewRunAttempt===p.runAttempt&&
  exact(w.previousSourceCommit,SHA)&&w.releaseAuthorized===false&&w.published===false&&w.productionAuthorized===false,
  'Witness differs from selected nonpublishing evidence');

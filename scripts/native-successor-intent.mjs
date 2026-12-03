@@ -10,6 +10,7 @@ import {verifyPriorRegistryArchive,readReleaseArchiveProjection} from './prior-r
 import {compareSuccessorEvidence,volumeProofProjection} from './verify-native-successor-evidence.mjs';
 import {validateNativeReceipt,constructNativeIntent} from './native-source-receipt.mjs';
 import {verifyNativeStableCandidate} from './native-stable-candidate-verifier.mjs';
+import {referenceProofFields,intentReferenceSelection} from './runnable-reference-trust.mjs';
 
 const hash = bytes => createHash('sha256').update(bytes).digest('hex');
 const need = (ok,msg) => {if(!ok) throw new Error(msg);};
@@ -27,12 +28,13 @@ function archive(bytes) {
 }
 
 export function composeSuccessorIntent({selection,prior,observed,evidence,sourceProof,
-  rebuiltArchive,mirrorArchive}) {
+  rebuiltArchive,mirrorArchive,referenceReview}) {
+  const reference=referenceProofFields(referenceReview===undefined?selection:intentReferenceSelection(selection),referenceReview);
   // Selection is an independently reviewed immutable digest/run identity, NOT
   // an owner publication request or a value inferred from candidate logs.
   fields(selection,['version','previousVersion','previousReceiptSha256','sourceCommit',
     'manifestSha256','candidateSha256','platformSource','qualificationEvent',
-    'nativeSourceMain','platformMain'],'selected successor');
+    'nativeSourceMain','platformMain',...(referenceReview===undefined?[]:['schemaVersion','runnableEvidenceSha256'])],'selected successor');
   for(const k of ['sourceCommit','platformSource']) need(exact(selection[k],sha),'Exact selected commit required');
   for(const k of ['previousReceiptSha256','manifestSha256','candidateSha256'])
     need(exact(selection[k],digest),'Exact selected digest required');
@@ -65,7 +67,7 @@ export function composeSuccessorIntent({selection,prior,observed,evidence,source
   // Compare the exact success proof from the selected private run, not a
   // candidate's self-declared authority. The protected caller binds its origin.
   need(equal(sourceProof,{
-    schemaVersion:1,kind:'project-forge-offline-native-successor-proof',
+    ...reference,kind:'project-forge-offline-native-successor-proof',
     sourceCommit:selection.sourceCommit,previousVersion:selection.previousVersion,
     previousReceiptSha256:selection.previousReceiptSha256,version:selection.version,
     manifestSha256:selection.manifestSha256,candidateSha256:selection.candidateSha256,
