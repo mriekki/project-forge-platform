@@ -426,3 +426,88 @@ test('independent preview rejects mismatched predecessor, manifest, source proof
     x=>x.archiveBytes[0]^=1
   ]){const x=previewFixture();mutate(x);assert.throws(()=>verifyPreview(x));}
 });
+
+
+// Actual complete comparators, not a helper-only projection. All receipts,
+// archive bytes and original-owner evidence are deliberately synthetic.
+import {bindingDigest,reviewProjection} from '../scripts/runnable-reference-trust.mjs';
+function runnableFixture(){
+ const x=successorFixture(true,'deployment','4.36.8');
+ const s=x.selection,sha='9'.repeat(40),tree='8'.repeat(40),digest='7'.repeat(64);
+ const binding={originalRepositoryId:11,originalOwnerId:12,reviewId:13,originalCommit:sha,originalTree:tree,
+  reviewedHead:sha,reviewedTree:tree,acceptanceEvidenceSha256:digest,inventorySha256:digest,
+  envelopeSha256:digest,projectionCommit:sha,projectionPath:'qualification-inputs/runnable-bootstrap/tree'};
+ const review={schemaVersion:2,binding,request:{schemaVersion:2,exactSourceSha:s.sourceCommit,
+  previousVersion:s.previousVersion,previousReceiptSha256:s.previousReceiptSha256,
+  previousPlatformCommit:'6'.repeat(40),targetVersion:s.version,bindingSha256:bindingDigest(binding)},
+  sourceRepositoryId:21,sourceOwnerId:12,issueId:22,issueNumber:23,sourceTree:tree,
+  workflowRunId:s.nativeSourceMain.workflowRunId,runAttempt:s.nativeSourceMain.runAttempt,
+  manifestSha256:s.manifestSha256,candidateSha256:s.candidateSha256,predecessorBootstrapRevision:'5'.repeat(40)};
+ // The independently reviewed selection is derived from review, not proof.
+ const projection=reviewProjection(review);
+ x.referenceReview=review;
+ x.selection={...s,schemaVersion:2,runnableEvidenceSha256:projection.selection.runnableEvidenceSha256};
+ x.sourceProof={...x.sourceProof,schemaVersion:2,installedLocalHttpsVolumeProof:'passed',
+  runnableReference:{predecessorBootstrapRevision:review.predecessorBootstrapRevision,
+   successorBootstrapRevision:binding.originalCommit,successorBootstrapTree:binding.originalTree,
+   profiles:['greenfield-project','greenfield-household-project','greenfield-household-feedback-project'],
+   managedUpdateRoundTrip:true,referenceAccepted:false,nativeWorkstationAccepted:false,realGoogleAccepted:false},
+  runnableEvidenceSha256:projection.selection.runnableEvidenceSha256};
+ return x;
+}
+function runnablePreview(x){
+ const y=previewFromSuccessor(x);
+ // Copy the reviewed identity from the selected intent, never candidate proof.
+ y.selection={...y.selection,schemaVersion:x.selection.schemaVersion,
+  runnableEvidenceSha256:x.selection.runnableEvidenceSha256};
+ y.referenceReview=x.referenceReview;
+ return y;
+}
+test('both complete v2 comparators accept coherent archive, receipt, component and independent binding evidence',()=>{
+ const x=runnableFixture();
+ const preview=verifyPreview(runnablePreview(x)),intent=composeSuccessorIntent(x);
+ assert.equal(preview.result,'NATIVE_SUCCESSOR_PREVIEW_MATCH');
+ assert.equal(intent.result,'NATIVE_SUCCESSOR_INTENT_EVIDENCE_MATCH');
+ assert.deepEqual(preview.changedComponents,['deployment']);
+ assert.deepEqual(intent.changedComponents,preview.changedComponents);
+ assert.equal(intent.intent.candidateSha256,x.selection.candidateSha256);
+ assert.equal(intent.priorArchiveReceiptMatched,true);
+ assert.equal(intent.sourceProofMatched,true);
+ for(const r of [preview,intent])
+  for(const key of ['releaseAuthorized','publicationAuthorized','productionAuthorized'])assert.equal(r[key],false);
+});
+test('both complete v2 comparators refuse whole-proof mutations and independent evidence drift',()=>{
+ const changes=[
+  ['missing whole-proof field',x=>delete x.sourceProof.disposableAllComponents],
+  ['extra whole-proof field',x=>x.sourceProof.unreviewed=true],
+  ['changed whole-proof field',x=>x.sourceProof.reproducibleArchive=false],
+  ['legacy proof downgrade',x=>{x.sourceProof.schemaVersion=1;delete x.sourceProof.runnableReference;delete x.sourceProof.runnableEvidenceSha256;}],
+  ['omitted reference',x=>delete x.sourceProof.runnableReference],
+  ['wrong digest',x=>x.sourceProof.runnableEvidenceSha256='0'.repeat(64)],
+  ['wrong original tree',x=>x.sourceProof.runnableReference.successorBootstrapTree='0'.repeat(40)],
+  ['missing profile',x=>x.sourceProof.runnableReference.profiles.pop()],
+  ['extra profile',x=>x.sourceProof.runnableReference.profiles.push('extra')],
+  ['changed profile order',x=>x.sourceProof.runnableReference.profiles.reverse()],
+  ['extra reference field',x=>x.sourceProof.runnableReference.extra=true],
+  ['reference authority',x=>x.sourceProof.runnableReference.referenceAccepted=true],
+  ['workstation authority',x=>x.sourceProof.runnableReference.nativeWorkstationAccepted=true],
+  ['Google authority',x=>x.sourceProof.runnableReference.realGoogleAccepted=true],
+  ['rollback claim',x=>x.sourceProof.runnableReference.managedUpdateRoundTrip=false],
+  ['publication authority',x=>x.sourceProof.published=true],
+  ['wrong volume proof',x=>x.sourceProof.installedLocalHttpsVolumeProof='not-required'],
+  ['changed component proof',x=>x.sourceProof.components.feedback.revision='0'.repeat(40)],
+  ['changed component evidence',x=>x.evidence.components.feedback.mappedInputSha256='0'.repeat(64)],
+  ['changed independent component',x=>x.observed.componentDigests.feedback='0'.repeat(64)],
+  ['changed receipt bytes',x=>x.prior.receiptBytes[0]^=1],
+  ['changed predecessor archive',x=>x.prior.archiveBytes[0]^=1],
+  ['changed candidate archive',x=>x.rebuiltArchive[0]^=1],
+  ['changed manifest',x=>x.observed.manifestBytes[0]^=1],
+  ['wrong reviewed attempt',x=>x.referenceReview.runAttempt++],
+  ['missing independent review',x=>delete x.referenceReview]
+ ];
+ for(const [label,mutate] of changes){
+  const x=runnableFixture();mutate(x);
+  assert.throws(()=>verifyPreview(runnablePreview(x)),undefined,'preview: '+label);
+  assert.throws(()=>composeSuccessorIntent(x),undefined,'intent: '+label);
+ }
+});
