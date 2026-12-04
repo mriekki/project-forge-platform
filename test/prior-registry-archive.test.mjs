@@ -434,9 +434,12 @@ import {bindingDigest,reviewProjection} from '../scripts/runnable-reference-trus
 function runnableFixture(){
  const x=successorFixture(true,'deployment','4.36.8');
  const s=x.selection,sha='9'.repeat(40),tree='8'.repeat(40),digest='7'.repeat(64);
- const binding={originalRepositoryId:11,originalOwnerId:12,reviewId:13,originalCommit:sha,originalTree:tree,
+ const binding={bindingSchemaVersion:3,originalRepositoryId:11,originalOwnerId:12,reviewId:13,originalCommit:sha,originalTree:tree,
   reviewedHead:sha,reviewedTree:tree,acceptanceEvidenceSha256:digest,inventorySha256:digest,
-  envelopeSha256:digest,projectionCommit:sha,projectionPath:'qualification-inputs/runnable-bootstrap/tree'};
+  envelopeSha256:digest,projectionCommit:sha,projectionPath:'qualification-inputs/runnable-bootstrap/tree',
+  reviewEvidence:{schemaVersion:1,kind:'github-issue-comment-owner-attestation',repositoryId:21,
+   issueId:22,issueNumber:23,commentId:24,authorId:12,commentBodySha256:digest,disposition:'READY',
+   reviewedHead:sha,reviewedTree:tree,priorReviewId:13,priorReviewState:'COMMENTED',priorReviewHead:'0'.repeat(40)}};
  const review={schemaVersion:2,binding,request:{schemaVersion:2,exactSourceSha:s.sourceCommit,
   previousVersion:s.previousVersion,previousReceiptSha256:s.previousReceiptSha256,
   previousPlatformCommit:'6'.repeat(40),targetVersion:s.version,bindingSha256:bindingDigest(binding)},

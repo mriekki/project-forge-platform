@@ -1,6 +1,7 @@
-/** Runnable successor v2 trust contract. No activation, credentials or I/O.
+/** Runnable successor v2 protocol with v3 binding. No activation, credentials or I/O.
  * All policy arguments originate from independently reviewed protected inputs,
  * not event bodies, candidate proof, or caller-selected schema fallback.
+ * Binding validation checks evidence structure and equality, not GitHub authenticity.
  */
 import {createHash} from 'node:crypto';
 import {execFileSync} from 'node:child_process';
@@ -10,6 +11,9 @@ import {strictJson} from './strict-json.mjs';
 const SHA=/^[0-9a-f]{40}$/, DIGEST=/^[0-9a-f]{64}$/, VERSION=/^(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})$/;
 const DOMAIN='project-forge-runnable-reference-v2';
 const PROFILES=['greenfield-project','greenfield-household-project','greenfield-household-feedback-project'];
+const REVIEW_EVIDENCE_FIELDS=['schemaVersion','kind','repositoryId','issueId','issueNumber','commentId',
+  'authorId','commentBodySha256','disposition','reviewedHead','reviewedTree','priorReviewId',
+  'priorReviewState','priorReviewHead'];
 const need=(ok,msg)=>{if(!ok)throw Error(msg);};
 const exact=(x,p)=>typeof x==='string'&&p.test(x);
 const positive=x=>Number.isSafeInteger(x)&&x>0;
@@ -32,13 +36,25 @@ export function referenceDigest(domain,x){
   return createHash('sha256').update(DOMAIN+':'+domain+'\n'+canonical(x),'ascii').digest('hex');
 }
 export function bindingDigest(b){
-  fields(b,['originalRepositoryId','originalOwnerId','originalCommit','originalTree','reviewedHead','reviewedTree','reviewId',
-    'acceptanceEvidenceSha256','inventorySha256','envelopeSha256','projectionCommit','projectionPath']);
+  fields(b,['bindingSchemaVersion','originalRepositoryId','originalOwnerId','originalCommit','originalTree',
+    'reviewedHead','reviewedTree','reviewId','acceptanceEvidenceSha256','inventorySha256',
+    'envelopeSha256','projectionCommit','projectionPath','reviewEvidence']);
+  need(b.bindingSchemaVersion===3,'Runnable binding schema v3 required');
   need([b.originalRepositoryId,b.originalOwnerId,b.reviewId].every(positive)&&
     [b.originalCommit,b.originalTree,b.reviewedHead,b.reviewedTree,b.projectionCommit].every(x=>exact(x,SHA))&&
     b.originalTree===b.reviewedTree&&
     [b.acceptanceEvidenceSha256,b.inventorySha256,b.envelopeSha256].every(x=>exact(x,DIGEST))&&
     b.projectionPath==='qualification-inputs/runnable-bootstrap/tree','Invalid independently reviewed binding');
+  const e=b.reviewEvidence;
+  fields(e,REVIEW_EVIDENCE_FIELDS);
+  need(e.schemaVersion===1&&e.kind==='github-issue-comment-owner-attestation'&&
+    e.priorReviewState==='COMMENTED'&&e.disposition==='READY'&&
+    [e.repositoryId,e.issueId,e.issueNumber,e.commentId,e.authorId,e.priorReviewId].every(positive)&&
+    e.priorReviewId===b.reviewId&&e.commentId!==b.reviewId&&
+    [e.reviewedHead,e.reviewedTree,e.priorReviewHead].every(x=>exact(x,SHA))&&
+    e.reviewedHead===b.reviewedHead&&e.reviewedTree===b.reviewedTree&&
+    e.priorReviewHead!==e.reviewedHead&&exact(e.commentBodySha256,DIGEST),
+    'Typed owner-comment review evidence required');
   return referenceDigest('binding',b);
 }
 const SOURCE_FIELDS=['sourceCommit','workflowRunId','runAttempt','previousVersion','previousReceiptSha256','version','manifestSha256','candidateSha256'];
@@ -71,6 +87,9 @@ export function reviewProjection(review){
     'previousPlatformCommit','targetVersion','bindingSha256']);
   need(r.schemaVersion===2&&exact(r.exactSourceSha,SHA)&&exact(r.previousPlatformCommit,SHA)&&
     exact(r.previousReceiptSha256,DIGEST)&&r.bindingSha256===bindingDigest(review.binding)&&
+    review.binding.originalOwnerId===review.sourceOwnerId&&
+    review.binding.reviewEvidence.repositoryId===review.sourceRepositoryId&&
+    review.binding.reviewEvidence.authorId===review.sourceOwnerId&&
     advances(r.targetVersion,r.previousVersion),'Exact protected request differs');
   const bound={schemaVersion:2,bindingSha256:r.bindingSha256,requestSha256:referenceDigest('request',r),
     sourceRepositoryId:review.sourceRepositoryId,sourceOwnerId:review.sourceOwnerId,
