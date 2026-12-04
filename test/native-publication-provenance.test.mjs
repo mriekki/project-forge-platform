@@ -100,7 +100,7 @@ test('v3 recovery verifies workflow_dispatch provenance and the original success
   attestations:{url:'https://registry.npmjs.org/-/npm/v1/attestations/%40mriekki%2fproject-forge@'+v}}};
  const identity=expectedProvenance({receipt,registry,archive,
   attestations:{attestations:[{predicateType:'https://slsa.dev/provenance/v1',bundle}]},
-  times:{[v]:receipt.publication.publishedAt}});
+  times:{[v]:'2026-03-26T12:00:00.664Z'}});
  assert.equal(identity.options.certificateOIDs['1.3.6.1.4.1.57264.1.20'],
   String.fromCharCode(12,'workflow_dispatch'.length)+'workflow_dispatch');
  const run={id:runId,run_attempt:1,workflow_id:387153969,head_sha:source,head_branch:'main',
@@ -113,6 +113,10 @@ test('v3 recovery verifies workflow_dispatch provenance and the original success
    {name:'Resolve signed provenance evidence',status:'completed',conclusion:'failure'}]}]};
  assert.equal(verifyPublicationRun({receipt,identity,run,jobs}),55);
  assert.throws(()=>verifyPublicationRun({receipt,identity,run:{...run,event:'issues'},jobs}));
+ const activeRun={...run,status:'in_progress',conclusion:undefined};
+ assert.equal(verifyPublicationRun({receipt,identity,run:activeRun,jobs,currentRunId:runId}),55);
+ assert.throws(()=>verifyPublicationRun({receipt,identity,run:activeRun,jobs}));
+ assert.throws(()=>verifyPublicationRun({receipt,identity,run:activeRun,jobs,currentRunId:runId+1}));
 });
 test('neutral lock must have only exact package and exact registry integrity',()=>{
  const x=fixture();const lock={packages:{'':{dependencies:{[pkg]:version}},['node_modules/'+pkg]:{

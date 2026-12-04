@@ -982,6 +982,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ needs.native-dispatch-preflight.outputs.version }}
+          CURRENT_PUBLICATION_RUN_ID: ${{ inputs.mode == 'publish' && github.run_id || '' }}
         run: |
           node scripts/verify-native-publication-provenance.mjs \
             "$RUNNER_TEMP/native-release-receipt.json" \

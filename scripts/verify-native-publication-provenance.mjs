@@ -93,12 +93,15 @@ export function expectedProvenance({receipt,registry,archive,attestations,times}
  certificateOIDs,ctLogThreshold:1,tlogThreshold:1,timeout:30000,retry:2};
  return {bundle,options,runId,attempt,logIndex,source,version,invocation};
 }
-export function verifyPublicationRun({receipt,identity,run,jobs,log}){
+export function verifyPublicationRun({receipt,identity,run,jobs,log,currentRunId}){
  const dispatch=receipt.schemaVersion===3;
  const eventName=dispatch?'workflow_dispatch':'issues';
+ const currentRunInProgress=dispatch&&positive(currentRunId)&&currentRunId===identity.runId&&
+ run?.id===currentRunId&&run.status==='in_progress';
  need(run?.id===identity.runId&&run.run_attempt===identity.attempt&&run.workflow_id===WORKFLOW_ID&&
  run.head_sha===receipt.platformSource&&run.head_branch==='main'&&run.path===WORKFLOW&&run.event===eventName&&
- run.status==='completed'&&run.repository?.id===REPOSITORY_ID&&run.head_repository?.id===REPOSITORY_ID&&
+ (run.status==='completed'||currentRunInProgress)&&
+ run.repository?.id===REPOSITORY_ID&&run.head_repository?.id===REPOSITORY_ID&&
  run.actor?.id===OWNER_ID&&run.triggering_actor?.id===OWNER_ID,'Publication run identity differs');
  need(Array.isArray(jobs?.jobs)&&jobs.total_count===jobs.jobs.length,'Incomplete publication job inventory');
  const first=receipt.package.version==='4.36.0';
@@ -146,7 +149,7 @@ function api(endpoint,logs=false){
  return execFileSync('gh',['api',...(logs?['--allow-escape-sequences']:[]),endpoint],{
   timeout:90000,maxBuffer:16*1024*1024,encoding:'utf8',stdio:['ignore','pipe','pipe']});
 }
-export async function qualifyPriorProvenance({receipt,registry,archive,times,lock,npmRoot}){
+export async function qualifyPriorProvenance({receipt,registry,archive,times,lock,npmRoot,currentRunId}){
  verifySinglePackageLock({lock,receipt,registry});
  const url=registryURL(registry.dist.attestations?.url,receipt.package.version);
  const attestations=await boundedFetch(url);
@@ -171,7 +174,7 @@ export async function qualifyPriorProvenance({receipt,registry,archive,times,loc
   identity.version==='4.36.0'?'native-publish':'native-successor-publish';
  const row=jobs.jobs?.filter(j=>j.name===name);
  need(row?.length===1&&positive(row[0].id),'Exact original publication log missing');
- verifyPublicationRun({receipt,identity,run,jobs,log:api('/repos/mriekki/project-forge-platform/actions/jobs/'+row[0].id+'/logs',true)});
+ verifyPublicationRun({receipt,identity,run,jobs,log:api('/repos/mriekki/project-forge-platform/actions/jobs/'+row[0].id+'/logs',true),currentRunId});
  return {version:identity.version,source:identity.source,runId:identity.runId,runAttempt:identity.attempt,
  logIndex:identity.logIndex,archiveVerified:true,certificateVerified:true,publicationRunVerified:true,
  publicationAuthorized:false,productionAuthorized:false};
@@ -180,7 +183,11 @@ if(process.argv[1]&&import.meta.url===pathToFileURL(process.argv[1]).href){
  try{
   const [receipt,registry,archive,times,lock,npmRoot]=process.argv.slice(2);
   const j=f=>strictJson(fs.readFileSync(f,'utf8'),2*1024*1024);
-  const result=await qualifyPriorProvenance({receipt:j(receipt),registry:j(registry),archive:fs.readFileSync(archive),times:j(times),lock:j(lock),npmRoot});
+  const rawCurrentRunId=process.env.CURRENT_PUBLICATION_RUN_ID;
+  const currentRunId=rawCurrentRunId===undefined||rawCurrentRunId===''?undefined:
+   /^[1-9]\d{0,15}$/.test(rawCurrentRunId)?Number(rawCurrentRunId):NaN;
+  const result=await qualifyPriorProvenance({receipt:j(receipt),registry:j(registry),archive:fs.readFileSync(archive),
+   times:j(times),lock:j(lock),npmRoot,currentRunId});
   console.log(JSON.stringify(result));
   console.log('PASS: exact predecessor signed certificate, package subject, registry archive, transparency log and actual publication run');
  }catch(e){console.error('Exact predecessor provenance verification refused: '+e.message);process.exitCode=2;}

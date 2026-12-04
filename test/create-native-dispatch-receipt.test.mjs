@@ -109,4 +109,24 @@ test('receipt CLI constructs only public v3 publication facts from exact inputs'
   const publishedReceipt = JSON.parse(fs.readFileSync(publishOutputPath, 'utf8'));
   assert.equal(publishedReceipt.publication.workflowRunId, 123);
   assert.equal(publishedReceipt.publication.publishedAt, '2026-03-26T12:00:00Z');
+
+  writeJson('registry-times.json', {[VERSION]: '2026-02-31T12:00:00.000Z'});
+  assert.throws(() => execFileSync(process.execPath, [SCRIPT], {
+    cwd,
+    env: {
+      ...process.env,
+      VERSION,
+      GITHUB_SHA: SHA,
+      PLATFORM_SOURCE_COMMIT: 'f'.repeat(40),
+      GITHUB_RUN_ID: '123',
+      PUBLICATION_RUN_ID: '789',
+      PLATFORM_CI_RUN_ID: '456',
+      PLATFORM_CI_RUN_ATTEMPT: '1',
+      PROVENANCE_URL: 'https://search.sigstore.dev/?logIndex=789',
+      REGISTRY_METADATA_PATH: registryMetadataPath,
+      REGISTRY_TIMES_PATH: registryTimesPath,
+      OUTPUT_PATH: path.join(cwd, 'invalid-receipt.json'),
+    },
+    stdio: 'pipe',
+  }));
 });
