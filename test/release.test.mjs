@@ -68,19 +68,29 @@ test('packed CLI resolves through npm exec from a neutral directory', () => {
   }
 });
 
-test('trusted publish workflow is owner-authorized, exact-source, private-source-mapped OIDC publication with verification recovery', () => {
+test('native dispatch is the sole publisher and issue jobs remain verification-only', () => {
   const workflow = fs.readFileSync(path.join(ROOT, '.github', 'workflows', 'npm-publish.yml'), 'utf8');
   assert.match(workflow, /workflow_dispatch:/);
   assert.match(workflow, /issues:\s*\n\s*types: \[opened\]/);
   assert.match(workflow, /github\.event\.issue\.user\.login == github\.repository_owner/);
   assert.match(workflow, /\[project-forge-publish\]/);
   assert.match(workflow, /\[project-forge-publish-verify\]/);
+  assert.match(workflow, /Legacy new publication is retired/);
   assert.match(workflow, /source_commit:/);
   assert.match(workflow, /version:/);
   assert.match(workflow, /publicationRunId/);
   assert.match(workflow, /provenanceUrl/);
   assert.match(workflow, /search\\\.sigstore\\\.dev/);
-  assert.match(workflow, /id-token:\s*write/);
+  assert.equal((workflow.match(/id-token:\s*write/g) || []).length, 1);
+  assert.match(workflow, /native-dispatch-preflight:/);
+  assert.match(workflow, /native-dispatch-publish:/);
+  assert.match(workflow, /native-dispatch-verify:/);
+  assert.match(workflow, /github\.actor == github\.repository_owner/);
+  assert.match(workflow, /github\.ref == 'refs\/heads\/main'/);
+  assert.match(workflow, /native-dispatch-publication\.mjs" dispatch/);
+  assert.match(workflow, /native-dispatch-publication\.mjs registry/);
+  assert.match(workflow, /create-native-dispatch-receipt\.mjs/);
+  assert.match(workflow, /native-release-receipt-/);
   assert.match(workflow, /actions:\s*read/);
   assert.match(workflow, /actions\/checkout@d23441a48e516b6c34aea4fa41551a30e30af803/);
   assert.match(workflow, /secrets\.CORE_SOURCE_REPOSITORY/);
@@ -120,33 +130,26 @@ test('trusted publish workflow is owner-authorized, exact-source, private-source
   assert.equal(fs.existsSync(path.join(ROOT, '.github', 'workflows', 'npm-stage.yml')), false);
 });
 
-test('release skill owns automatic version selection, one-approval automation, protected source mapping, recovery, and consumer handoff', () => {
+test('release skill documents native version selection, owner dispatch, recovery, and consumer handoff', () => {
   const skill = fs.readFileSync(path.join(ROOT, '.github', 'skills', 'release-project-forge', 'SKILL.md'), 'utf8');
   assert.match(skill, /name: release-project-forge/);
   assert.doesNotMatch(skill, /^argument-hint:/m);
-  assert.match(skill, /Default invocation is `\/release-project-forge` with no version argument/);
-  assert.match(skill, /Choose the next package version automatically/);
-  assert.match(skill, /Do not require the user to choose `patch`, `minor`, or `major`/);
-  assert.match(skill, /Explicit bump or exact-version arguments are optional overrides/);
-  assert.match(skill, /End-to-end release authorization/);
-  assert.match(skill, /Do not ask for repeated ceremonial confirmations/i);
-  assert.match(skill, /\[project-forge-publish\] <version>/);
-  assert.match(skill, /\[project-forge-publish-verify\] <version>/);
-  assert.match(skill, /Never republish the same npm version/i);
-  assert.match(skill, /neutral.*retry/i);
-  assert.match(skill, /prepare-package-update\.mjs/);
-  assert.match(skill, /protected source-repository mappings/i);
-  assert.match(skill, /Routine releases do not require a local npm login/);
-  assert.match(skill, /do not query `npm trust list` on every routine release/i);
-  assert.match(skill, /npm login --auth-type=web/);
-  assert.match(skill, /EOTP/);
-  assert.match(skill, /npm trust list @mriekki\/project-forge --json/);
-  assert.match(skill, /\[NPM TRUST WRITE\]/);
-  assert.match(skill, /mriekki\/project-forge-platform\/\.github\/workflows\/npm-publish\.yml/);
-  assert.match(skill, /\[NPM PUBLISH\]/);
-  assert.match(skill, /gh workflow run npm-publish\.yml/);
+  assert.match(skill, /Default invocation is `\/release-project-forge` without a version argument/);
+  assert.match(skill, /Choose the next unused advancing SemVer/);
+  assert.match(skill, /Unchanged component revisions alone do not prove that no package release is needed/);
+  assert.match(skill, /existing native assembler and mapped-input planner/);
+  assert.match(skill, /repository owner personally dispatches/);
+  assert.match(skill, /exact current public Platform `source_commit`/);
+  assert.match(skill, /single publication authorization/);
+  assert.match(skill, /Do not use an issue-based publication request/);
+  assert.match(skill, /dispatch `mode=verify`/);
+  assert.match(skill, /no publishing step or OIDC permission in its verifier job/);
+  assert.match(skill, /never publish again/i);
+  assert.match(skill, /strict v3 receipt/);
+  assert.doesNotMatch(skill, /End-to-end release authorization/);
+  assert.doesNotMatch(skill, /protected source-repository mappings/i);
+  assert.doesNotMatch(skill, /\[project-forge-publish\] <version>/);
   assert.match(skill, /\/project-forge-update/);
-  assert.doesNotMatch(skill, /^\s*npm stage (?:publish|approve)(?:\s|$)/m);
 });
 
 test('package update origin matching is retained only for the public Platform checkout', () => {

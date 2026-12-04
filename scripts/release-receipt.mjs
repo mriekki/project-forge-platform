@@ -153,7 +153,7 @@ export async function loadReleaseReceipt(version, repositoryRoot = root) {
     }
     throw new Error(`Unable to read durable release receipt for @mriekki/project-forge@${version}: ${error.message}`);
   }
-  if (parsed?.schemaVersion === 2) {
+  if (parsed?.schemaVersion === 2 || parsed?.schemaVersion === 3) {
     const receipt = validateNativeReceipt(parsed, version);
     // Preserve the durable receipt byte chain. This is a local consistency
     // check, not authentication of GitHub or npm provenance.
@@ -168,7 +168,9 @@ export async function loadReleaseReceipt(version, repositoryRoot = root) {
     let previous;
     try { previous = JSON.parse(previousBytes); }
     catch { throw new Error('Malformed previous durable release receipt'); }
-    if (previous?.schemaVersion === 2) validateNativeReceipt(previous, receipt.source.previousVersion);
+    if (previous?.schemaVersion === 2 || previous?.schemaVersion === 3) {
+      validateNativeReceipt(previous, receipt.source.previousVersion);
+    }
     else validateReleaseReceipt(previous, receipt.source.previousVersion);
     return receipt;
   }
@@ -204,7 +206,9 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
     const receipt = await loadReleaseReceipt(options.version);
     if (options.json) {
       console.log(JSON.stringify({
-        ...(receipt.schemaVersion === 2 ? { schemaVersion: 2, kind: receipt.kind, source: receipt.source } : {}),
+        ...(receipt.schemaVersion >= 2
+          ? { schemaVersion: receipt.schemaVersion, kind: receipt.kind, source: receipt.source }
+          : {}),
         package: receipt.package,
         platformSource: receipt.platformSource,
         components: receipt.components,

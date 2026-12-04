@@ -49,36 +49,32 @@ test('cloud release preparation is owner-gated, exact-source, and non-publishing
   assert.doesNotMatch(workflow, /gh pr create/);
 });
 
-test('release skill supports equivalent cloud and local preparation with optional one-approval completion', () => {
+test('release skill uses accepted native assembly and one exact owner dispatch', () => {
   const skill = read('.github/skills/release-project-forge/SKILL.md');
 
-  assert.match(skill, /\*\*Cloud preparation\*\*/);
-  assert.match(skill, /\*\*Local preparation\*\*/);
-  assert.match(skill, /prepare-package-release\.yml/);
-  assert.match(skill, /\[project-forge-release\] <version>/);
-  assert.match(skill, /local checkout dirtiness must not block cloud preparation/i);
-  assert.match(skill, /End-to-end release authorization/);
-  assert.match(skill, /Granular authorization/);
-  assert.match(skill, /bare `\/release-project-forge` invocation is read-only unless a bounded action is authorized/i);
-  assert.match(skill, /Obtain explicit exact-candidate owner publication authorization and the dedicated one-use native authorization record/i);
-  assert.match(skill, /historical authorization modes above cannot supply native exact-candidate publication authorization/i);
-  assert.match(skill, /cloud agent's GitHub connection is the live CI-evidence authority for changed private components/i);
-  assert.match(skill, /changed.*component revision must have live green post-merge CI/i);
-  assert.match(skill, /unchanged.*component revision.*validated durable receipt/i);
-  assert.match(skill, /least-privilege private-source checkout credential/i);
-  assert.match(skill, /Changed component revisions require live green CI; unchanged revisions may use the validated current-published durable receipt/i);
+  assert.match(skill, /existing native assembler and mapped-input planner/i);
+  assert.match(skill, /reviewed component revision identities, CI, or required compatibility evidence/i);
+  assert.match(skill, /privacy-safe `release\/native-selections\/<version>\.json`/);
+  assert.match(skill, /single publication authorization/i);
+  assert.match(skill, /owner personally dispatches/i);
+  assert.match(skill, /exact current public Platform `source_commit`/);
+  assert.doesNotMatch(skill, /prepare-package-release\.yml/);
+  assert.doesNotMatch(skill, /\[project-forge-release\] <version>/);
+  assert.doesNotMatch(skill, /one-use native authorization record/i);
 });
 
-test('release process documents cloud/local preparation and bounded end-to-end authorization', () => {
+test('release process separates current native dispatch from historical preparation', () => {
   const process = read('docs/RELEASE_PROCESS.md');
 
-  assert.match(process, /## Two first-class preparation modes/);
+  assert.match(process, /## Historical preparation modes/);
+  assert.match(process, /retired pre-native preparation route/i);
   assert.match(process, /### Cloud preparation/);
   assert.match(process, /### Local preparation/);
   assert.match(process, /prepare-package-release\.yml/);
-  assert.match(process, /end-to-end release authorization/i);
-  assert.match(process, /\[project-forge-publish\] <version>/);
-  assert.match(process, /Dirty or stale local component checkouts block only local preparation/);
+  assert.match(process, /## Exact publication authorization/);
+  assert.match(process, /repository owner then personally dispatches/i);
+  assert.match(process, /single publication authorization/i);
+  assert.doesNotMatch(process, /\[project-forge-publish\] <version>/);
   assert.match(process, /changed component revision requires successful live post-merge CI/i);
   assert.match(process, /unchanged component revision.*validated durable receipt/i);
   assert.match(process, /does not need private Actions API access/i);
@@ -90,5 +86,7 @@ test('legacy cloud preparation fails closed before setup, credentials or branch 
   const guard = workflow.indexOf('- name: Refuse legacy preparation after native release cutover');
   assert.ok(guard > 0 && guard < workflow.indexOf('- name: Setup Node'));
   assert.match(workflow.slice(guard, workflow.indexOf('- name: Setup Node')), /exit 2/);
-  assert.match(read('.github/skills/release-project-forge/SKILL.md'), /NATIVE RELEASE QUALIFICATION REQUIRED/);
+  const skill = read('.github/skills/release-project-forge/SKILL.md');
+  assert.match(skill, /native assembler/);
+  assert.doesNotMatch(skill, /prepare-package-release\.yml/);
 });

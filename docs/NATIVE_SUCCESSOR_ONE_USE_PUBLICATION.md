@@ -1,6 +1,8 @@
-# Native successor one-use publication and recovery
+# Retired native successor one-use publication protocol
 
-Default-off pending independent review. The owner first creates a dedicated
+**Historical reference only.** This protocol is retired for new npm publications. Follow the conventional owner-authorized workflow in [the current release process](./RELEASE_PROCESS.md). Preserve this document and its related historical selections, runs, and receipts for audit and interpretation; do not create new authorization issues or selections under this protocol. The existing verification-only recovery behavior remains available where the current workflow explicitly supports it.
+
+The retired protocol required that the owner first create a dedicated
 non-triggering authorization issue for one reviewed version, exact source
 commit, manifest/candidate digest and admission run/attempt. Its immutable
 issue ID and issue number are included in the reviewed release selection.
@@ -28,7 +30,7 @@ separate independently reviewed operator reconciliation of actual registry
 bytes and signed attestation/run and a reviewed verification-only recovery.
 Do not fabricate receipt or alignment facts.
 
-## Exact owner start and package-only completion
+## Historical owner-start contract (retired)
 
 An authenticated owner may supply the exact native package grant upfront under
 the reviewed Source operator contract. The private grant must pin the version,

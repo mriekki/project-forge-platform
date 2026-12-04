@@ -40,30 +40,11 @@ If the audit fails, the workflow opens or updates one issue titled `[project-for
 
 ## npm publication authorization
 
-`Publish npm Package` is intentionally not protected by a second GitHub Environment reviewer. The meaningful human publication decision occurs before the cloud agent creates the exact publication request. Requiring another GitHub approval after that bounded authorization would duplicate the same decision without adding release evidence.
+After normal development acceptance, the repository owner personally starts `.github/workflows/npm-publish.yml` with `workflow_dispatch` on public Platform `main`, supplying the exact selected package version and exact Platform commit. This is the single publication authorization. The workflow fails closed unless the actor is the repository owner and the input commit matches the dispatch run SHA and current `main`; preflight also verifies exact successful Platform CI, the immutable selection and predecessor receipt, candidate archive bytes, registry absence, and unchanged npm latest predecessor before the isolated OIDC job can publish.
 
-The preferred cloud publication path is an owner-authored issue titled exactly:
+The workflow does not use a new-publication issue, a second GitHub Environment reviewer, a per-release reviewer attestation, a private-source checkout credential, or a protected-configuration change. Issue-triggered jobs remain limited to verification-only recovery of historical publications; standard `workflow_dispatch` also offers a nonpublishing `mode=verify` recovery for a prior successful OIDC publish, bound to its original source commit, run, immutable selection, exact registry bytes, and signed provenance. The verifier has no OIDC permission and cannot republish. Publication does not authorize unrelated merges, stable alignment, consumer updates, Project generation, or Production deployment.
 
-```text
-[project-forge-publish] <version>
-```
-
-with a body containing only:
-
-```json
-{
-  "version": "<exact-version>",
-  "sourceCommit": "<exact-current-platform-main-sha>"
-}
-```
-
-`.github/workflows/npm-publish.yml` ignores issue-triggered requests not authored by the repository owner and fails closed unless the request schema/title are exact, the authorized source is still current `main`, the package version matches, exact post-merge Platform CI is green, the target npm version is unused, protected component sources resolve, reproducible release preparation passes, and registry/provenance verification succeeds.
-
-`workflow_dispatch` remains an administrative fallback using the same exact `version` and `source_commit` authorization tuple. Neither trigger authorizes unrelated merges, Project generation, consumer updates, release/tag publication elsewhere, or Production application deployment.
-
-A single explicit end-to-end release authorization may cover the package-release merge, exact npm publication, and stable-alignment merge when those actions stay within the previously reviewed release scope and every fail-closed check remains green. If the release diff, source commit, version class, component revision, or verification evidence materially changes, the automation must stop for renewed review rather than stretching the original authorization.
-
-The publication workflow records machine-readable verified publication evidence, including the exact Platform source, component pins, release-candidate SHA-256, registry shasum, publication timestamp, workflow run, signed-provenance transparency-log URL, and exact Platform CI run. For issue-triggered publication, that evidence is also persisted as a comment on the owner-authored request before the issue is closed.
+After publication, the workflow compares the registry tarball bytes, integrity and shasum with the selected candidate, verifies npm signatures/provenance and performs a neutral `npx` smoke check. It creates a privacy-safe v3 receipt artifact with public Platform and component facts. New receipts omit private Source commit, qualification-event, Source workflow/run, and issue identifiers. Existing v1/v2 receipts remain readable and unchanged; receipt integration is not a second publication authorization.
 
 ## Acceptance evidence for issue #80
 
