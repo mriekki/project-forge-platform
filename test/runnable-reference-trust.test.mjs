@@ -13,9 +13,12 @@ import {referenceDigest,bindingDigest,reviewProjection,expectedReferenceProof,re
 
 const sha='a'.repeat(40),tree='b'.repeat(40),digest='c'.repeat(64);
 function fixture(){
- const binding={originalRepositoryId:11,originalOwnerId:12,reviewId:13,originalCommit:sha,originalTree:tree,
+ const binding={bindingSchemaVersion:3,originalRepositoryId:11,originalOwnerId:12,reviewId:13,originalCommit:sha,originalTree:tree,
    reviewedHead:sha,reviewedTree:tree,acceptanceEvidenceSha256:digest,inventorySha256:digest,
-   envelopeSha256:digest,projectionCommit:sha,projectionPath:'qualification-inputs/runnable-bootstrap/tree'};
+   envelopeSha256:digest,projectionCommit:sha,projectionPath:'qualification-inputs/runnable-bootstrap/tree',
+   reviewEvidence:{schemaVersion:1,kind:'github-issue-comment-owner-attestation',repositoryId:21,
+    issueId:22,issueNumber:23,commentId:24,authorId:12,commentBodySha256:digest,disposition:'READY',
+    reviewedHead:sha,reviewedTree:tree,priorReviewId:13,priorReviewState:'COMMENTED',priorReviewHead:'0'.repeat(40)}};
  const review={schemaVersion:2,binding,request:{schemaVersion:2,exactSourceSha:sha,previousVersion:'4.36.7',
    previousReceiptSha256:digest,previousPlatformCommit:sha,targetVersion:'4.36.8',bindingSha256:bindingDigest(binding)},
    sourceRepositoryId:21,sourceOwnerId:12,issueId:22,issueNumber:23,sourceTree:tree,workflowRunId:24,runAttempt:1,
@@ -26,6 +29,34 @@ function fixture(){
 test('restricted canonical digest matches fixed cross-language vector',()=>{
  assert.equal(referenceDigest('request',{z:'a',a:[1,true]}),
    'eeadebc456d5c032aced529dfb6d706dcdb10f23a8ee770bca15c15d1746b8d1');
+});
+test('v3 typed owner-comment binding shares its digest and rejects legacy or malformed evidence',()=>{
+ const binding={bindingSchemaVersion:3,originalRepositoryId:11,originalOwnerId:12,reviewId:13,
+  originalCommit:'a'.repeat(40),originalTree:'b'.repeat(40),reviewedHead:'c'.repeat(40),reviewedTree:'b'.repeat(40),
+  acceptanceEvidenceSha256:'d'.repeat(64),inventorySha256:'e'.repeat(64),envelopeSha256:'f'.repeat(64),
+  projectionCommit:'1'.repeat(40),projectionPath:'qualification-inputs/runnable-bootstrap/tree',
+  reviewEvidence:{schemaVersion:1,kind:'github-issue-comment-owner-attestation',repositoryId:21,
+   issueId:22,issueNumber:23,commentId:24,authorId:12,commentBodySha256:'9'.repeat(64),disposition:'READY',
+   reviewedHead:'c'.repeat(40),reviewedTree:'b'.repeat(40),priorReviewId:13,priorReviewState:'COMMENTED',
+   priorReviewHead:'0'.repeat(40)}};
+ assert.equal(bindingDigest(binding),'2fa9b19c6565f25681b41967e7b0ceac868036ee5255fef7378404e15a0bea93');
+ for(const mutate of [
+  x=>delete x.bindingSchemaVersion,
+  x=>x.bindingSchemaVersion=2,
+  x=>delete x.reviewEvidence,
+  x=>x.reviewEvidence.kind='github-pull-request-review',
+  x=>x.reviewEvidence.schemaVersion=true,
+  x=>x.reviewEvidence.commentId=true,
+  x=>x.reviewEvidence.commentId=13,
+  x=>x.reviewEvidence.commentBodySha256='bad',
+  x=>x.reviewEvidence.disposition='CHANGES_REQUIRED',
+  x=>x.reviewEvidence.reviewedHead='0'.repeat(40),
+  x=>x.reviewEvidence.reviewedTree='0'.repeat(40),
+  x=>x.reviewEvidence.priorReviewId=99,
+  x=>x.reviewEvidence.priorReviewState='APPROVED',
+  x=>x.reviewEvidence.priorReviewHead='c'.repeat(40),
+  x=>x.reviewEvidence.extra=true
+ ]){const changed=structuredClone(binding);mutate(changed);assert.throws(()=>bindingDigest(changed));}
 });
 test('exact private review yields digest-only public projection and expected nonauthorizing proof',()=>{
  const {review,selection,proof}=fixture();
@@ -40,6 +71,11 @@ test('exact private review yields digest-only public projection and expected non
  }
  const changed=structuredClone(review);changed.binding.originalTree='d'.repeat(40);
  assert.throws(()=>expectedReferenceProof(selection,changed));
+ for(const field of ['repositoryId','authorId']){
+  const changedReview=structuredClone(review);
+  changedReview.binding.reviewEvidence[field]=99;
+  assert.throws(()=>reviewProjection(changedReview));
+ }
 });
 test('owner preview and publication routing are selected by protected policy, not request',()=>{
  const {review,selection}=fixture();
@@ -135,10 +171,14 @@ test('independent public reader checks raw private Git bytes and modes without e
    const oid=git(origin,'rev-parse','HEAD:'+name).toString().trim();
    return {path:name,type,mode,oid,sha256:hash(git(origin,'cat-file',type,oid))};
   });
-  const binding={originalRepositoryId:11,originalOwnerId:12,reviewId:13,originalCommit,originalTree,
+  const binding={bindingSchemaVersion:3,originalRepositoryId:11,originalOwnerId:12,reviewId:13,originalCommit,originalTree,
     reviewedHead:originalCommit,reviewedTree:originalTree,acceptanceEvidenceSha256:digest,
     inventorySha256:referenceDigest('inventory',inventory),envelopeSha256:hash(envelope),
-    projectionCommit:sourceSha,projectionPath};
+    projectionCommit:sourceSha,projectionPath,
+    reviewEvidence:{schemaVersion:1,kind:'github-issue-comment-owner-attestation',repositoryId:21,
+      issueId:22,issueNumber:23,commentId:24,authorId:12,commentBodySha256:digest,disposition:'READY',
+      reviewedHead:originalCommit,reviewedTree:originalTree,priorReviewId:13,priorReviewState:'COMMENTED',
+      priorReviewHead:'0'.repeat(40)}};
   assert.equal(verifyPrivateProjection(source,binding,sourceSha),true);
   for(const patch of [{inventorySha256:'e'.repeat(64)},{envelopeSha256:'e'.repeat(64)},
     {originalCommit:sha},{originalTree:sha,reviewedTree:sha}]){

@@ -27,3 +27,26 @@ state is uncertain, original step or marker is absent, or main advanced,
 separate independently reviewed operator reconciliation of actual registry
 bytes and signed attestation/run and a reviewed verification-only recovery.
 Do not fabricate receipt or alignment facts.
+
+## Runnable reference trust binding
+
+The runnable-reference route uses the v2 request/review protocol with a
+strict v3 binding payload. The binding requires a typed
+`github-issue-comment-owner-attestation` record, distinct from `reviewId`,
+which remains the historical pull-request review ID. The typed record binds
+the source issue/comment identity, author, exact UTF-8 body SHA-256, READY
+disposition, reviewed head/tree, and the historical review state/head. It does
+not claim the issue comment is itself a pull-request review or authenticate
+the reviewer-agent identity.
+
+The validators enforce schema, equality and digest binding only; they do not
+fetch GitHub comments or authenticate those resources. Before changing the
+protected review policy, an independent reviewer must retrieve the exact
+comment through authenticated GitHub API and verify repository/issue/comment
+IDs, author, unchanged body bytes (UTF-8 SHA-256, with no added newline), the
+final head/tree relationship, and the historical pull-request review. If the
+comment is edited, deleted or superseded before activation, hold. Preserve an
+activated evidence snapshot immutably; later invalidation requires a new
+reviewed binding and separate protected-policy approval. No runtime fallback
+or automatic migration from older binding payloads is allowed. Existing
+non-runnable and immutable historical verification paths remain distinct.
