@@ -5,8 +5,9 @@ After:
 ```text
 implementation complete
 → relevant local checks satisfactory
-→ Reviewer READY
-→ human meaningful local-diff approval
+→ appropriate review satisfactory
+→ human meaningful local-diff approval (STANDARD/ELEVATED or stricter policy)
+   OR eligible LIGHT combined acceptance: explicit scoped PR preparation authorization
 ```
 
 run `/deliver`.
@@ -41,7 +42,7 @@ Key rules:
 - inability to read branch-protection/ruleset admin settings alone is not a human gate and must not be converted into a Settings-page questionnaire; ask only when missing policy data creates a concrete block to merge/release,
 - `/start-work` should establish the short-lived work branch when implementation begins; `/deliver` may recover safely if reviewed work is still on the default branch,
 - PR templates are internal scaffolding and do not require a separate validation ceremony,
-- because implementation was already meaningfully accepted locally, a final PR acceptance prompt does not need to be separate from merge when the PR head/diff still exactly matches that accepted scope,
+- when the PR head/diff matches accepted local implementation, no duplicate final PR acceptance is needed; for eligible LIGHT work only, follow HUMAN_GATES.md's combined acceptance path and present the actual exact-head PR diff at the single acceptance + merge gate,
 - green PR CI is necessary evidence but never merge authorization by itself,
 - the explicit `Merge and finalize delivery` choice is both final acceptance of the observed PR and merge authorization,
 - if new commits/material diff changes/conflicts/regressed checks appear, final PR review is required before merge,

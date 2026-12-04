@@ -38,6 +38,12 @@ READY = verified operational evidence
 
 A requested local/remote capability becomes ready only after its applicable readiness contract passes. Preserve the prior ready state when convergence fails.
 
+## Agent-first execution
+
+One `/setup` request is the ordinary entry point. Execute the authorized repository-owned setup commands, analyze failures, and collect evidence yourself rather than giving the Builder a technical runbook. Ask for one concise action only when the host cannot perform it or an actual human gate applies. Do not assume editor/task UI automation exists; use observed capabilities. Group known prerequisites, do not ask again for accepted current evidence, and do not change normal tool approvals, workspace trust, or global configuration to reduce prompts. Give a short result with the outstanding action, if any.
+
+Provider secret entry belongs in a standalone human-controlled local terminal outside the agent's observed terminal. Never request, read for analysis, echo, or record secret bytes, OAuth challenges, token/identity data, backup contents or private key material. A local same-user agent is not isolated by file permissions alone. Reuse valid existing retained private inputs through documented commands by path only. Separate explicit provider consent, exact certificate trust and first administrator confirmation from routine setup. No destructive recovery without a specific reviewed resource plan and explicit authorization.
+
 ## 1. Resolve this workspace instance
 
 From the repository root inspect only what is needed:
@@ -132,7 +138,9 @@ Distinguish a failed declared tool check from an unobservable VS Code Remote - W
 
 Reconcile existing successful generated check evidence supplied by the Builder from the same checkout, workstation, WSL distribution and Remote - WSL editor context, when current and not contradicted by later changes or failures. In particular, `PASS VS Code WSL extension host` and the successful required checks establish the reported host/check result; identify it as Builder-supplied evidence, not an assistant-side observation. Preserve confirmed human workspace acceptance separately. Do not request the same check or acceptance again solely because an assistant-side shell lacks editor-host context. Evidence from another checkout/host, stale configuration, changed prerequisites or conflicting results requires reconciliation; unverified or absent evidence is not PASS.
 
-If the required editor-host evidence alone is missing or stale, ask the Builder to open this repository in VS Code Remote - WSL, then run this read-only check from that window's integrated terminal at the repository root:
+If the required editor-host evidence alone is missing or stale, prefer the repository-owned editor-only check (for example a generated `Project: Verify WSL editor` task, if present). Verify actual Remote - WSL context and the declared extensions for this checkout. Execute it in the current verified integrated terminal if available. Do not fabricate IPC values, infer a Windows-local extension list is remote evidence, or repeat restore. If the agent cannot access that terminal or invoke the task, ask the Builder once to run it in the exact workspace and return its compact result; then resume. The editor-only result does not establish full setup, runtime, or extension activation.
+
+For older Projects without a documented narrow check, ask the Builder to open this repository in VS Code Remote - WSL, then run this read-only check from that window's integrated terminal at the repository root:
 
 ```bash
 ./scripts/setup.sh --check
@@ -202,7 +210,9 @@ Remote environments must not block local setup unless the approved project expli
 
 If application scaffolding is intentionally deferred by `SCAFFOLD_PLAN.json` or approved work-item state, local workspace readiness may be valid without an application runtime. Do not invent source/runtime work merely to make local setup look complete.
 
-When application source/runtime exists, converge only the repository-owned local development contract.
+When application source/runtime exists, converge only the repository-owned local development contract. For a runnable generated recipe, verify the generated foundation and its actual commands; do not defer missing required generated application files to the first product work item or silently recreate them. Use the smallest current repository-owned setup/readiness operation that addresses the observed gap, reuse unchanged applicable evidence, and surface compact actionable results before expanding diagnostics. Optional tooling is not a readiness blocker, and must not be installed or reconfigured implicitly when the Project declares it optional.
+
+When a materialized scaffold has a Project-owned local development guide, tasks and setup/start/readiness commands, use those as the runtime authority. Read the actual guide (for example `docs/operations/LOCAL_DEVELOPMENT.md` when present), distinguish a positively verified fresh owned setup from stopped or damaged existing state, and follow the guide's exact operations. Do not apply legacy adapter commands to this runtime merely because a reusable kit is installed. Reuse a valid retained provider input by path. For new input use only the documented private interactive operation, outside the observed agent terminal. Do not construct secret files with shell redirection or overwrite empty, unknown or existing inputs. Do not report provider/browser/admin or debugger readiness from command availability; record observed outcomes and unresolved gaps.
 
 ### A. Prerequisites and restore
 
@@ -212,9 +222,9 @@ Treat **installation**, **version compatibility**, and **operational readiness**
 
 ### B. Local persistence
 
-For SQLite local development, resolve the project-owned database path and migration/initialization contract from repository evidence. Prefer installed Deployment Kit local SQLite ensure/status primitives when available.
+For SQLite local development, resolve the project-owned database path and migration/initialization contract from repository evidence. Prefer the declared Project-owned persistence contract; use installed Deployment Kit local SQLite ensure/status primitives only when selected by that contract. In an explicitly initialized existing-store runtime, a missing or replaced database, keyring or certificate is a recovery blocker, not authority to initialize a new identity.
 
-When the database is absent, creating the owned local SQLite file/directory and running normal forward initialization/migrations may be routine setup.
+Only when the Project's contract positively establishes a genuinely fresh owned setup and authorizes initialization may creating the owned local SQLite file/directory be routine setup. Forward migrations require the declared reviewed schema/maintenance operation. Absence of previously initialized persistence is not a fresh setup.
 
 If an existing database is corrupt, incompatible, has unexpected ownership/schema state, or recovery would be destructive, stop. **Never delete, replace, reset, or migrate destructively** merely to make setup pass. Other persistence engines require their own explicit repository-owned setup contract.
 
@@ -236,7 +246,7 @@ When local execution is Docker-based, build/acquire the application image throug
 
 ### E. Local runtime and health
 
-Converge the project-owned local application runtime through the repository-distributed workstation adapter when available. Current reusable workstation-container topology remains loopback-only:
+Converge the project-owned local application runtime through its documented repository-owned operation. Use the repository-distributed workstation adapter only when the selected runtime explicitly uses it; do not invoke a second manager for a generated Project-owned Compose graph. Current reusable workstation-container topology remains loopback-only:
 
 ```text
 placement: workstation
@@ -249,6 +259,8 @@ Mount only project-owned local persistence as required. Verify the declared heal
 Only after applicable prerequisites, persistence, build/tests, runtime, and health checks pass should local readiness be recorded as ready.
 
 ### Optional local Auth HTTPS ingress (WSL2 + Docker Desktop)
+
+This subsection applies only to Projects that explicitly select the existing Deployment Kit local HTTPS Auth adapter. If the Project has a reviewed Project-owned Compose HTTPS contract, use its documented setup, status, start and recovery operations instead; do not invoke this legacy adapter merely because the Auth Kit is present. Preserve exact peer/origin validation, explicit first initialization, protected provider material, separate trust authorization, and independently verified readiness. Do not invent a Compose contract or treat its existence as proof that Google sign-in works.
 
 Before HTTPS runtime setup, distinguish persistence initialization from ordinary
 run/deploy/resume. A fresh local HTTPS Auth app-data volume is not initialized

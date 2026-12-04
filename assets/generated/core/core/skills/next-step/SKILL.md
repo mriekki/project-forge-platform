@@ -161,8 +161,8 @@ When all are ready:
 ```text
 implementation complete
 local verification satisfactory
-Reviewer READY
-human meaningful-diff approval complete
+appropriate review satisfactory
+human meaningful-diff approval complete OR explicitly authorized eligible LIGHT PR preparation
 ```
 
 recommend `/deliver` rather than separate branch/commit/push/create-PR confirmations.
@@ -185,7 +185,7 @@ short-lived branch setup/recovery when needed
 
 Because `/deliver` is manually invoked, do not insert another permission menu merely to begin those routine mechanics. It will stop itself for changed evidence, ambiguity/risk, CI failure requiring code changes, or the merge/finalize decision.
 
-If PR CI failed, recommend inspect/diagnose/targeted fix. Do not silently change code. If PR CI is green and evidence still matches the accepted implementation, return to `/deliver` for the single merge/finalize gate. Never merge from `/next-step` merely because CI is green.
+If PR CI failed, recommend inspect/diagnose/targeted fix. Do not silently change code. If PR CI is green and evidence still matches the accepted implementation or the exact reviewed, authorized eligible LIGHT scope, return to `/deliver` for the single merge/finalize gate. Never merge from `/next-step` merely because CI is green.
 
 After merge, return to `/deliver` while required default-branch CI/finalization is incomplete; otherwise report delivery complete and only optional relevant documentation/learning follow-ups.
 

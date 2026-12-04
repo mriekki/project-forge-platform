@@ -8,6 +8,8 @@ Read `.github/project-forge-workspace.json` when present before assuming how req
 
 Existing team conventions outrank Project Forge defaults.
 
+Continuous workflow improvement is optional: /retro (Codex $retro) is explicit-only. Default Off; Manual runs only on request; Suggest requires explicit Developer opt-in (honor available working preference, otherwise session only). In Suggest mode, at natural planning, setup, implementation, review, CI/delivery or resume stopping points, use only already-observed meaningful repeatable friction (not ordinary exploration or expected failures). Offer Run retro / Defer until delivery completes / Skip once per consolidated signal; clean events stay silent, honor skips/defer and suppress repeats in available context. Do not research, analyze, write, or invoke retro until consent. Explicit invocation works in any mode. Read the exact installed retro skill after consent or for mode changes; no monitoring, extra detection calls, or delivery gate. If the skill or host/context is unavailable, do not promise automatic behavior.
+
 For browser-facing implementation or review, use the repository-managed `web-guidance` skill to consult exact-version Modern Web Guidance when available. Do not apply it to backend-only work or bypass browser support/privacy/tool permissions. `/ux-review` is the optional, read-only Builder-facing UX review; it never replaces Reviewer or authorizes fixes.
 
 Possible sources include Product Briefs, Feature Briefs, Engineering Enablers, Jira Epics/Stories, GitHub Issues, local requirements, ADRs, or small session context.
@@ -23,7 +25,7 @@ release, trust, and Production gates still apply.
 
 For ongoing tool maintenance use `/setup update` with the catalog-driven preview/approval/check contract. Do not turn normal `/setup` into a blanket package upgrade or change project-pinned runtimes and managed assets through a workstation update.
 
-Keep explicit human gates for material requirements, substantive plans, meaningful implementation acceptance, the final merge/delivery decision, and production deployment.
+Keep explicit human gates for material requirements, substantive plans, meaningful implementation acceptance, the final merge/delivery decision, and production deployment. Only eligible LIGHT work may combine implementation acceptance with the exact PR merge decision after green CI under HUMAN_GATES.md; explicit scoped PR preparation authorization and appropriate review are still required. STANDARD/ELEVATED and protected gates are unchanged.
 
 Before any substantive approval gate, identify the exact PRIMARY review subject for the current work item/scope and put the best available review surface in front of the human when the host supports it. Treat supporting documents as CONTEXT or TRACEABILITY instead of opening everything. For Markdown prefer rendered preview, for structured approval artifacts prefer formatted source plus a concise summary, for implementation acceptance prefer the meaningful diff/Source Control surface, and for plans prefer the native plan surface or durable plan document. Opening or foregrounding a review surface is read-only presentation and never implies approval.
 
@@ -67,7 +69,7 @@ Package-managed generated Projects use `/project-forge-update`. Direct `/core-sy
 
 Do not manually preserve a private consumer fork of shared managed code merely because the consumer exposed the bug. Consumer-owned product/application files remain normal consumer implementation scope.
 
-After implementation review and local human acceptance, manually invoking `/deliver` authorizes routine short-lived-branch recovery/setup as needed, selective stage/commit/push, PR creation/update, and PR-CI inspection. `/deliver` then stops once for the explicit `Merge and finalize delivery` decision. When the PR still exactly matches the accepted implementation, that one choice combines final PR acceptance, merge authorization, post-merge CI observation, and safe delivered-branch finalization.
+After implementation review and local human acceptance (or explicit eligible LIGHT preparation authorization under HUMAN_GATES.md), manually invoking `/deliver` authorizes routine short-lived-branch recovery/setup as needed, selective stage/commit/push, PR creation/update, and PR-CI inspection. `/deliver` then stops once for the explicit `Merge and finalize delivery` decision. When the PR still exactly matches the accepted implementation, that one choice combines final PR acceptance, merge authorization, post-merge CI observation, and safe delivered-branch finalization.
 
 Changed PR evidence re-opens the relevant review gate. Merge never implies production-deployment authorization.
 

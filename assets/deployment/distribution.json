@@ -8,6 +8,10 @@
       "destination": "tools/project-forge-deployment/project-forge-deploy.py"
     },
     {
+      "source": "distribution/local-compose-caddy-start.sh",
+      "destination": "tools/project-forge-deployment/local-compose-caddy-start.sh"
+    },
+    {
       "source": "src/project_forge_deployment/__init__.py",
       "destination": "tools/project-forge-deployment/project_forge_deployment/__init__.py"
     },

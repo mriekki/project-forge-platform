@@ -4,19 +4,24 @@
 
 Project Forge Core is generic; each executable Project should become deterministic.
 
-Bootstrap and early discovery do not need to know framework-specific build/run mechanics. Once an Engineering Enabler or equivalent foundational work item establishes executable application topology, the Project should expose unambiguous repository-owned commands for normal developer build and run behavior.
+For a recipe that generates a runnable foundation, generation must supply the Project-owned developer commands with that foundation; do not defer their creation to the first product work item. Bootstrap owns recipe-specific generation, while Core stays stack-neutral. For intentionally deferred or previously generated application scaffolds, the first foundational Engineering Enabler or equivalent establishes the same contract when executable topology becomes available.
 
 This contract does not require literal `build.ps1` or `run.ps1` files and does not introduce a `PROJECT_COMMANDS.json` registry. A repository-owned command may be a wrapper script, package/task script, Compose command, build-tool target, Make target, or another deterministic command already owned by the Project.
 
 ## Establishment
 
-When the first foundational Engineering Enabler makes the application executable, establish the normal local developer contract as applicable:
+At generation time for a runnable recipe, or when the first foundational Engineering Enabler makes a deferred application executable, establish the normal local developer contract as applicable:
 
 ```text
 Build ........ authoritative Project-owned build command
 Run .......... authoritative Project-owned developer runtime command
 Persistence .. runtime-associated developer persistence, when applicable
 Stop ......... how the normal developer runtime is stopped
+Restart ...... how the same runtime resumes with existing persistence
+Status ....... non-mutating runtime and persistence evidence
+Debug ........ supported developer-controlled debugging entry point
+Test ......... isolated repository-owned test command
+Recovery ..... explicit refusal and safe operator recovery path
 Readiness .... what proves the selected runtime is actually ready
 Transport .... required local HTTP/HTTPS/authentication properties when applicable
 ```
@@ -29,7 +34,7 @@ For Feature Brief and Engineering Enabler implementation/validation, use the est
 
 When the Project defines a local container and associated database as its developer topology, that container/database pair is the default. Do not silently substitute a native process or separate checkout database merely because an ecosystem-native command is easier to invoke.
 
-If the default runtime is absent, stopped, stale, or blocked by missing/pending schema prerequisites, route through `/setup local` or the repository-owned repair workflow. Do not bypass the problem by selecting another runtime/database.
+A deliberately stopped, previously initialized runtime is an ordinary start case when the Project's own start command verifies the same owned persistence and transport prerequisites. Missing resources, stale/incompatible state or missing/pending schema prerequisites require `/setup local` or the repository-owned repair workflow. Do not bypass the problem by selecting another runtime/database.
 
 An explicit developer selection may authorize a supported alternative within the relevant operation's existing boundaries. Once selected, inspect and operate only against that runtime and its persistence.
 
@@ -61,7 +66,17 @@ A work item that materially changes build topology should assess and update the 
 - required initialization/migration/readiness behavior;
 - stop/cleanup mechanics.
 
-The run command must not hide setup or destructive repair. `/run` may perform read-only prerequisite checks, but normal installation, forward initialization/migration, container convergence, or repair remain owned by `/setup` or repository-specific setup tooling.
+The run command must not hide setup or destructive repair. `/run` may perform read-only prerequisite checks and start the already prepared runtime, including its documented non-destructive stop/start lifecycle. Normal installation, forward initialization/migration, initial container convergence, or repair remain owned by `/setup` or repository-specific setup tooling.
+
+## AI-first execution without extra orchestration
+
+AI skills are the normal convenience interface, not the runtime implementation. The same Project-owned commands and editor tasks must be executable directly without AI or optional output-compression tools. Prefer a single documented operation over reconstructing its Compose, compiler or package-manager steps. Do not invent a parallel registry, wrapper hierarchy or second runtime.
+
+Use the command's compact, sanitized result first. Read detailed diagnostics only when failure or uncertainty requires them. Reuse observed evidence for the same checkout, runtime, relevant inputs and operation while it remains current; changed inputs or contradictory results invalidate the affected evidence. Never suppress required validation or claim an unobserved check passed. Keep actionable command/exit status, exact affected readiness dimensions and the next supported recovery action. Do not require human approval for routine mechanics already within the selected operation's authorization.
+
+When performing setup or acceptance, keep the Builder in the normal workspace and let the agent execute the routine commands, troubleshoot and report results. Do not present a multi-file or manual command-by-command handoff if agent execution is available. Human-only interaction is limited to actual consent, private input outside the observed agent terminal, meaningful trust/authorization, unavailable editor UI actions and acceptance. Never weaken existing approvals, runtime isolation or persistence fences. A generated debugger configuration is not debugger acceptance: observe the supported debugger against the owned runtime, including a real breakpoint, step and detach. Do not start an alternate app/database, expose a debug listener or expand privileges merely to make debugging work. Never collect secret-bearing debugger data.
+
+For recovery, the agent verifies the repository-owned backup and exact stopped resource inventory and presents one specific reviewed destructive decision before removal; no automatic purge, broad deletion or retry of initialization as repair. Preserve unaffected workloads and prior evidence. For measured acceptance, collect actual elapsed and hands-on time, prompts, retries, errors and observable AI usage; distinguish administrative reconstruction from ordinary development. Report unavailable measurements as unavailable. Human usability acceptance is separate from machine checks.
 
 ## Readiness semantics
 

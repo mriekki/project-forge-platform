@@ -51,7 +51,7 @@ When the selected runtime requires persistence, inspect repository-owned non-mut
 - If the repository does not expose a safe way to establish schema compatibility, report `PERSISTENCE UNVERIFIED`. Do not turn a successful connection, process start, `/version`, or connection-only health check into an application-readiness claim.
 - If the application has no persistence requirement for the selected runtime, report persistence as `N/A`; do not invent a database gate.
 
-A stopped, absent, stale, or migration-pending Project-owned default container/database is a prerequisite problem, not permission to select a different runtime. An explicit developer selection may authorize a supported alternative within the existing `/run` boundary; inspect only that selected runtime and persistence.
+A deliberately stopped, initialized runtime with verified owned persistence and transport prerequisites is a normal start case through its documented command. An absent, stale, or migration-pending Project-owned default container/database is a prerequisite problem, not permission to select a different runtime. An explicit developer selection may authorize a supported alternative within the existing `/run` boundary; inspect only that selected runtime and persistence.
 
 ### Transport/authentication readiness
 
@@ -59,7 +59,7 @@ Resolve documented transport prerequisites before choosing a launch profile. If 
 
 ## Execution
 
-Start the selected process/runtime in an observable developer-controlled terminal/process surface. Do not hide a long-running application in an unexplained background process.
+Start the selected process/runtime through its documented command in an observable developer-controlled terminal/process surface. Do not reconstruct its underlying steps or require AI-specific tooling. Prefer compact command output and expand diagnostics only when needed. Do not hide a long-running application in an unexplained background process.
 
 Report these evidence dimensions separately:
 

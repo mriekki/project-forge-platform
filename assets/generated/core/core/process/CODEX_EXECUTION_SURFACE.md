@@ -11,11 +11,12 @@ Project Forge keeps **one canonical workflow** across ChatGPT, GitHub Copilot, a
 - The Codex `agents/openai.yaml` policy disables implicit activation for human-invocable Project Forge workflows. `web-guidance` remains an agent-invoked skill and is not given that restriction.
 - `AGENTS.md` is the common repository instruction anchor. `.github/copilot-instructions.md` remains Copilot-specific.
 - Read `.github/instructions/project-forge-workflow.instructions.md` for shared delivery priorities and workflow guidance.
+- Optional workflow improvement: use `$retro` in Codex or `/retro` in Copilot. Explicit-only skill; opt-in Suggest mode uses already-observed context at natural stopping points and asks before analysis. Read the shared workflow instruction explicitly if the host has not loaded it. No guaranteed hook or background detection; no issue write without separate exact-draft approval.
 - Codex `$reviewer` is a read-only skill fallback that reads the existing Copilot Reviewer agent's standards; it **does not claim** native subagent equivalence.
 
 ## Workflow behavior
 
-Read the configured `.github/project-forge-workspace.json`, exact Issue/work-item authority, approved requirements, relevant design and code. `brainstorm` itself is exploratory; Issue writes require bounded authorization. `start-work` on STANDARD/ELEVATED work requires the final implementation plan and separate human authorization **before branch or code writes**. Reviewer and human meaningful-diff acceptance precede `deliver`. Delivery has one merge/finalize gate; releases and Production deployments retain their separate gates.
+Read the configured `.github/project-forge-workspace.json`, exact Issue/work-item authority, approved requirements, relevant design and code. `brainstorm` itself is exploratory; Issue writes require bounded authorization. `start-work` on STANDARD/ELEVATED work requires the final implementation plan and separate human authorization **before branch or code writes**. For STANDARD/ELEVATED, Reviewer and human meaningful-diff acceptance precede `deliver`. Eligible LIGHT work may combine exact PR acceptance and merge after authorized PR preparation and green CI under HUMAN_GATES.md; never skip review required by repository policy. Delivery has one merge/finalize gate; releases and Production deployments retain their separate gates.
 
 Use native host surfaces only when actually available. If the Codex extension cannot expose a specialized Copilot question, editor focus/review, agent or GitHub action, provide the full substantive material, exact relative links/paths and an explicit textual human gate; never pretend a provider action occurred.
 

@@ -8,22 +8,23 @@ disable-model-invocation: true
 
 # Deliver
 
-Native Codex invocation is `$deliver` from `.agents/skills/deliver/SKILL.md`; Copilot uses `/deliver`. This is the same Core contract, not a new permission source. Verify real local `git` / `gh` capabilities and require human meaningful-diff acceptance and the single merge/finalize gate regardless of editor/agent. Use a textual fallback when a Copilot-only UI/agent tool is missing; do not claim it ran. See `docs/project-forge/CODEX_EXECUTION_SURFACE.md`.
+Native Codex invocation is `$deliver` from `.agents/skills/deliver/SKILL.md`; Copilot uses `/deliver`. This is the same Core contract, not a new permission source. Verify real local `git` / `gh` capabilities and require human meaningful-diff acceptance and the single merge/finalize gate regardless of editor/agent; only the eligible LIGHT path in HUMAN_GATES.md combines those at the exact PR. Use a textual fallback when a Copilot-only UI/agent tool is missing; do not claim it ran. See `docs/project-forge/CODEX_EXECUTION_SURFACE.md`.
 
 `/deliver` is the clear handoff after:
 
 ```text
 implementation complete
 → relevant local checks satisfactory
-→ Reviewer READY
-→ human meaningful-diff approval
+→ appropriate review satisfactory
+→ human meaningful-diff approval (STANDARD/ELEVATED or stricter policy)
+   OR eligible LIGHT combined acceptance: explicit scoped PR preparation authorization
 ```
 
 Existing repository conventions outrank Project Forge defaults. Preserve branch rules, PR template, CI, merge strategy, required reviews, long-lived branch policy, and other repository policy.
 
 ## 1. Authorization model
 
-Because `/deliver` is manually invoked, invoking it is one bounded authorization for the routine delivery mechanics of the already-reviewed/accepted work item. Keep a delivery started in VS Code Copilot Chat in that interface when host tools can run the deterministic repository commands; a separate Copilot CLI session is not required for automation:
+Because `/deliver` is manually invoked, invoking it is one bounded authorization for the routine delivery mechanics of the reviewed, human-authorized work item. Eligible LIGHT work may prepare an exact scoped PR before human acceptance only under HUMAN_GATES.md's explicit LIGHT combined acceptance and merge contract. Never mark the implementation accepted until the human accepts its exact review subject. Keep a delivery started in VS Code Copilot Chat in that interface when host tools can run the deterministic repository commands; a separate Copilot CLI session is not required for automation:
 
 ```text
 establish/recover the short-lived work branch when needed
@@ -83,7 +84,7 @@ gh pr status
 
 Resolve current work-item/review evidence and detect already-completed delivery steps.
 
-If implementation, required local checks, Reviewer, or human meaningful-diff approval are not ready, route back to the missing gate. Do not perform delivery writes merely because `/deliver` was invoked too early.
+If implementation, required local checks, appropriate review, or human meaningful-diff approval are not ready, route back to the missing gate. The sole exception to pre-PR human diff acceptance is the explicitly authorized eligible LIGHT combined acceptance path in HUMAN_GATES.md. Reassess scope/risk on resume; uncertainty or escalation requires the normal gates. Do not perform delivery writes merely because `/deliver` was invoked too early.
 
 If `/deliver` is rerun after interruption/tool unavailability, continue from the observed safe state. Do not repeat already-completed branch/commit/push/PR operations and do not ask the human to re-authorize the same routine mechanics.
 
@@ -120,13 +121,13 @@ Stop instead when:
 
 Proceed automatically within `/deliver` authorization:
 
-1. Selectively stage only the accepted delivery scope. Do not use blind `git add .` when unrelated changes exist.
-2. Inspect staged diff/stat and verify it still matches the human-accepted implementation scope.
+1. Selectively stage only the accepted delivery scope (or the explicitly authorized and reviewed LIGHT scope awaiting exact PR acceptance). Do not use blind `git add .` when unrelated changes exist.
+2. Inspect staged diff/stat and verify it still matches the human-accepted implementation scope or explicitly authorized LIGHT scope; stop for unrelated changes.
 3. Generate a concise repository-appropriate commit message; do not create a separate commit-message approval ceremony unless ambiguity is material.
 4. Commit.
 5. Push normally without force.
 6. Create a normal PR when none exists, or update/use the existing branch PR when appropriate.
-7. Use Draft PR only when repository policy/convention requires it or meaningful work is still intentionally incomplete. Because `/deliver` begins after implementation/review acceptance, a normal ready PR is the default Project Forge behavior.
+7. Use Draft PR only when repository policy/convention requires it or meaningful work is still intentionally incomplete. A normal ready PR is the default for completed, reviewed work; a LIGHT PR prepared for combined acceptance is not yet human-accepted.
 8. Populate the PR body from actual evidence only.
 9. Inspect PR CI.
 
@@ -217,8 +218,8 @@ Any code fix returns through the review/meaningful-diff gate as warranted before
 Before the merge gate, verify:
 - PR head branch/head SHA are the expected delivered branch/commit,
 - no unexpected commits appeared,
-- PR diff still represents the locally reviewed/accepted implementation,
-- Reviewer/policy/check state is still satisfactory,
+- PR diff still represents the locally reviewed/accepted implementation or the exact reviewed and authorized LIGHT scope,
+- appropriate review/policy/check state is still satisfactory,
 - PR is mergeable under observed repository rules.
 
 If the final PR differs materially from the accepted local implementation, require final diff review before merge. Do not silently treat changed evidence as accepted.
@@ -227,14 +228,14 @@ If a Draft PR was required earlier and all readiness conditions are now satisfie
 
 ## 8. Single merge + finalize gate
 
-When PR evidence still matches the accepted implementation and CI/policy are satisfactory, combine final PR acceptance and merge authorization into one meaningful gate. First show:
+When PR evidence still matches the accepted implementation (or the eligible LIGHT authorized scope and actual reviewed diff), and CI/policy are satisfactory, combine final PR acceptance and merge authorization into one meaningful gate. For eligible LIGHT this is the first human implementation acceptance; present the exact PR diff as PRIMARY, exact base/head, scope/risk, actual review type, and current CI. Do not fabricate Reviewer READY for self-review. First show:
 
 ```text
 MERGE READY
 
 PR CI: GREEN
-Reviewer: READY
-PR diff: matches accepted delivery scope
+Review: actual applicable review verdict (or LIGHT self-review if permitted)
+PR diff: matches accepted or authorized LIGHT delivery scope
 Mergeable/policy: <observed state>
 ```
 
