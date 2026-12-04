@@ -6,7 +6,7 @@ import path from 'node:path';
 import {execFileSync,spawnSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
 import {fileURLToPath} from 'node:url';
-import {validateSelectionDelta,verifyPublicationAuthority} from '../scripts/validate-native-selection-pr.mjs';
+import {readQualifiedMirror,validateSelectionDelta,verifyPublicationAuthority} from '../scripts/validate-native-selection-pr.mjs';
 
 const cli=fileURLToPath(new URL('../scripts/validate-native-selection-pr.mjs',import.meta.url));
 const VERSION='4.36.8',FILE='release/native-selections/'+VERSION+'.json',POLICY='release/native-policies/'+VERSION+'.json';
@@ -67,6 +67,19 @@ test('immutable existing selection and policy cannot be edited or deleted even i
  assert.throws(()=>validateSelectionDelta({cwd:f.cwd,base,head:changed}));
  f.pair();const restored=f.commit();assert.throws(()=>validateSelectionDelta({cwd:f.cwd,base,head:restored}));
  fs.unlinkSync(path.join(f.cwd,FILE));assert.throws(()=>validateSelectionDelta({cwd:f.cwd,base,head:f.commit()}));
+});
+test('fresh mirror uses its exact v2 pair and predecessor bytes, not a hard-coded candidate',t=>{
+ const f=fixture(t),s=selection(),prior='{"fixture":true}\n';
+ const priorPath='release/receipts/'+s.source.previousVersion+'.json';
+ s.source.previousReceiptSha256=createHash('sha256').update(prior).digest('hex');
+ f.pair(s);const missing=f.commit();
+ assert.throws(()=>readQualifiedMirror({cwd:f.cwd,ref:missing,version:VERSION}),/predecessor receipt/);
+ f.write(priorPath,prior);const complete=f.commit();
+ assert.deepEqual(readQualifiedMirror({cwd:f.cwd,ref:complete,version:VERSION}),
+  {version:VERSION,candidateSha256:s.source.candidateSha256});
+ assert.throws(()=>readQualifiedMirror({cwd:f.cwd,ref:complete,version:'4.37.0'}),/Missing immutable release selection/);
+ f.write(priorPath,prior+' ');const changed=f.commit();
+ assert.throws(()=>readQualifiedMirror({cwd:f.cwd,ref:changed,version:VERSION}),/Authority file|predecessor receipt/);
 });
 test('actual publication request CLI resolves v2 policy then exact Git gate admits only that request',t=>{
  const f=fixture(t);f.pair();f.write('package.json',{version:VERSION});const head=f.commit();

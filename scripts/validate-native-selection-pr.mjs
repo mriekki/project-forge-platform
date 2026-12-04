@@ -48,6 +48,13 @@ function readPair(cwd,ref,version,{historical=false}={}){
  }
  return {selection,policy,referencePolicy};
 }
+export function readQualifiedMirror({cwd=process.cwd(),ref,version}){
+ const pair=readPair(cwd,ref,version);
+ const selected=parse(pair.selection.bytes).source;
+ const prior=readObject(cwd,ref,`release/receipts/${selected.previousVersion}.json`);
+ need(prior&&hash(prior.bytes)===selected.previousReceiptSha256,'Mirror predecessor receipt differs from the selection');
+ return {version,candidateSha256:selected.candidateSha256};
+}
 function versionOf(file){
  const match=/^release\/native-(?:selections|policies)\/([^/]+)\.json$/.exec(file);
  need(match&&VERSION.test(match[1]),'Unexpected native authority path: '+file);

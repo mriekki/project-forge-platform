@@ -28,6 +28,35 @@ separate independently reviewed operator reconciliation of actual registry
 bytes and signed attestation/run and a reviewed verification-only recovery.
 Do not fabricate receipt or alignment facts.
 
+## Exact owner start and package-only completion
+
+An authenticated owner may supply the exact native package grant upfront under
+the reviewed Source operator contract. The private grant must pin the version,
+source and tree, public base, verified predecessor, manifest and archive
+digests, scope, and expiry. It is not the public authorization issue and must
+not be copied there. Only after independent admission matches every granted
+input may the operator create the existing exact public authorization issue on
+the owner's behalf. A bare invocation, generic previous approval, unavailable
+grant, changed candidate, or admission alone is not authority.
+
+An unchanged grant covering the release-generated mirror and selection permits
+exact merge/finalize after independent review of the actual diff, exact head
+and base, and required green checks. It does not cover unrelated edits, a trust
+write, or changed scope. Review the matching runnable selection/policy pair
+and exact mirror together. Required CI retains historical 4.36.7 parity and,
+for fresh versions, repacks the mirror against the immutable version's selected
+archive SHA-256 and exact predecessor receipt. Post-merge CI and all existing
+publisher checks still apply.
+
+Once registry bytes, signed provenance and smoke verification pass, an
+unchanged package grant may likewise finalize an independently reviewed,
+receipt-only PR after required green checks. Its only change may be the
+verified new durable receipt. This does not advance stable. Report the package
+as verified and stable as pending; monitor drift is expected, not suppressed.
+Workstation, advertised profile, and Control Plane evidence and the applicable
+stable merge and protected policy gates remain required for alignment. None
+of these steps creates a Project or deploys to Production.
+
 ## Runnable reference trust binding
 
 The runnable-reference route uses the v2 request/review protocol with a

@@ -61,10 +61,18 @@ jobs:
         if: matrix.node == '22'
         shell: bash
         run: bash test/native-successor-pinned-publisher-npm11.sh
-      - name: Verify byte-exact 4.36.7 qualified public mirror (NO PUBLISH)
+      - name: Verify byte-exact qualified public mirror (NO PUBLISH)
         if: matrix.node == '22'
         shell: bash
-        run: bash test/native-successor-mirror-4367.sh
+        env:
+          MIRROR_SELECTION_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          if [[ "$(node -p "require('./package.json').version")" == 4.36.7 ]]; then
+            bash test/native-successor-mirror-4367.sh
+          else
+            node scripts/check-qualified-native-mirror.mjs
+          fi
 
   required:
     name: required
