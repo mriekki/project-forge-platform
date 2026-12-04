@@ -51,7 +51,7 @@ test('receipt CLI constructs only public v3 publication facts from exact inputs'
       integrity: `sha512-${Buffer.alloc(64, 3).toString('base64')}`,
     },
   });
-  writeJson('registry-times.json', {[VERSION]: '2026-03-26T12:00:00.000Z'});
+  writeJson('registry-times.json', {[VERSION]: '2026-03-26T12:00:00.664Z'});
 
   execFileSync(process.execPath, [SCRIPT], {
     cwd,
@@ -81,8 +81,32 @@ test('receipt CLI constructs only public v3 publication facts from exact inputs'
   assert.equal(receipt.artifact.registryIntegrity,
     `sha512-${Buffer.alloc(64, 3).toString('base64')}`);
   assert.equal(receipt.publication.workflowRunId, 789);
+  assert.equal(receipt.publication.publishedAt, '2026-03-26T12:00:00Z');
   assert.equal(receipt.ci.platformMain.workflowRunId, 456);
   assert.deepEqual(Object.keys(receipt.source).sort(),
     ['previousReceiptSha256', 'previousVersion']);
   assert.doesNotMatch(JSON.stringify(receipt), /qualificationEvent|issueNumber|sourceCommit|private-monorepo/);
+
+  const publishOutputPath = path.join(cwd, 'published-receipt.json');
+  execFileSync(process.execPath, [SCRIPT], {
+    cwd,
+    env: {
+      ...process.env,
+      VERSION,
+      GITHUB_SHA: SHA,
+      PLATFORM_SOURCE_COMMIT: 'f'.repeat(40),
+      GITHUB_RUN_ID: '123',
+      PUBLICATION_RUN_ID: '',
+      PLATFORM_CI_RUN_ID: '456',
+      PLATFORM_CI_RUN_ATTEMPT: '1',
+      PROVENANCE_URL: 'https://search.sigstore.dev/?logIndex=789',
+      REGISTRY_METADATA_PATH: registryMetadataPath,
+      REGISTRY_TIMES_PATH: registryTimesPath,
+      OUTPUT_PATH: publishOutputPath,
+    },
+    stdio: 'pipe',
+  });
+  const publishedReceipt = JSON.parse(fs.readFileSync(publishOutputPath, 'utf8'));
+  assert.equal(publishedReceipt.publication.workflowRunId, 123);
+  assert.equal(publishedReceipt.publication.publishedAt, '2026-03-26T12:00:00Z');
 });

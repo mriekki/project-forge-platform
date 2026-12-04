@@ -44,8 +44,12 @@ function createReceipt() {
     typeof registry.dist.integrity === 'string' &&
     /^sha512-[A-Za-z0-9+/]{86}==$/.test(registry.dist.integrity),
   'Exact npm registry integrity facts required');
-  need(typeof publishedAt === 'string' && !Number.isNaN(Date.parse(publishedAt)),
+  need(exact(publishedAt, /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{3})?Z$/) &&
+    !Number.isNaN(Date.parse(publishedAt)),
     'Exact registry publication timestamp required');
+  const normalizedPublishedAt = new Date(publishedAt).toISOString().replace(/\.\d{3}Z$/, 'Z');
+  need(normalizedPublishedAt === publishedAt.replace(/\.\d{3}Z$/, 'Z'),
+    'Registry publication timestamp is not canonical');
   const componentIds = Object.keys(assembly.components ?? {}).sort();
   need(JSON.stringify(componentIds) === JSON.stringify([...COMPONENTS].sort()),
     'Unexpected public component inventory');
@@ -72,7 +76,7 @@ function createReceipt() {
       registryIntegrity: registry.dist.integrity,
     },
     publication: {
-      publishedAt: new Date(publishedAt).toISOString().replace('.000Z', 'Z'),
+      publishedAt: normalizedPublishedAt,
       workflowRunId: publicationRunId,
       publisher: 'github-oidc',
       registryIdentity: 'verified',
