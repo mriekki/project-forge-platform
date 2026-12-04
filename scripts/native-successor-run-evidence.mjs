@@ -83,6 +83,29 @@ function fields(value,keys,label){
     equal(Object.keys(value).sort(),[...keys].sort()),'Invalid '+label);
 }
 
+// requiredPaths must be the independently reviewed closure, not candidate data.
+export function verifyReviewedCodeTree({requiredPaths,codePins,tree,expectedTree}) {
+  need(Array.isArray(requiredPaths)&&requiredPaths.length>0&&
+    requiredPaths.every(path=>typeof path==='string'&&path.length>0)&&
+    new Set(requiredPaths).size===requiredPaths.length,'Invalid reviewed code closure');
+  fields(codePins,requiredPaths,'reviewed code pin inventory');
+  need(exact(expectedTree,SHA)&&tree?.sha===expectedTree&&tree.truncated===false&&
+    Array.isArray(tree.tree),'Complete authenticated Git tree required');
+  const entries=new Map();
+  for(const entry of tree.tree){
+    need(typeof entry?.path==='string'&&!entries.has(entry.path),'Invalid or duplicate Git tree path');
+    entries.set(entry.path,entry);
+  }
+  for(const path of requiredPaths){
+    const pin=codePins[path],entry=entries.get(path);
+    fields(pin,['sha','mode'],'reviewed code pin');
+    need(exact(pin.sha,SHA)&&['100644','100755'].includes(pin.mode)&&
+      entry?.type==='blob'&&entry.sha===pin.sha&&entry.mode===pin.mode,
+      'Reviewed code blob or mode differs');
+  }
+  return true;
+}
+
 export function verifySuccessorRunEvidence({policy,selected,repo,mainRef,run,jobs,code,referenceReview}) {
   const paths=referenceReview===undefined?REQUIRED_CODE_PATHS:RUNNABLE_CODE_PATHS;
   const steps=referenceReview===undefined?REQUIRED_STEPS:RUNNABLE_REQUIRED_STEPS;

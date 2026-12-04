@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {verifySuccessorRunEvidence,extractSuccessorProof,verifyReviewedHarness,REQUIRED_CODE_PATHS,REQUIRED_STEPS}
+import {verifySuccessorRunEvidence,verifyReviewedCodeTree,extractSuccessorProof,verifyReviewedHarness,REQUIRED_CODE_PATHS,REQUIRED_STEPS}
   from '../scripts/native-successor-run-evidence.mjs';
 
 const sha='a'.repeat(40), name='Native Exact-Main Successor Qualification (NO PUBLISH)';
@@ -27,6 +27,29 @@ test('exact independently retrieved successor run/attempt, code pins and ordered
   assert.equal(result.sourceJobId,5);
   for(const k of ['sourceEvidenceAuthenticatedHere','releaseAuthorized','publicationAuthorized','productionAuthorized'])
     assert.equal(result[k],false);
+});
+test('reviewed code closure requires exact blobs and modes in a complete authenticated tree',()=>{
+  const requiredPaths=['workflow.yml','verifier.py'];
+  const codePins={'workflow.yml':{sha:'b'.repeat(40),mode:'100644'},
+    'verifier.py':{sha:'c'.repeat(40),mode:'100755'}};
+  const input={requiredPaths,codePins,expectedTree:sha,
+    tree:{sha,truncated:false,tree:requiredPaths.map(path=>({path,type:'blob',...codePins[path]}))}};
+  assert.equal(verifyReviewedCodeTree(input),true);
+  const next=structuredClone(input);
+  next.expectedTree=next.tree.sha='f'.repeat(40);
+  next.tree.tree.push({path:'candidate-data.json',type:'blob',sha:'e'.repeat(40),mode:'100644'});
+  assert.equal(verifyReviewedCodeTree(next),true);
+  for(const mutate of [
+    x=>x.tree.truncated=true,x=>x.tree.sha='d'.repeat(40),
+    x=>x.tree.tree[0].sha='d'.repeat(40),x=>x.tree.tree[1].mode='100644',
+    x=>x.tree.tree[0].type='tree',x=>x.tree.tree.pop(),
+    x=>x.tree.tree.push({...x.tree.tree[0]}),x=>delete x.codePins['verifier.py'],
+    x=>x.codePins['extra']={sha:'e'.repeat(40),mode:'100644'},
+    x=>x.requiredPaths.push('workflow.yml')
+  ]) {
+    const changed=structuredClone(input);mutate(changed);
+    assert.throws(()=>verifyReviewedCodeTree(changed));
+  }
 });
 test('reject stale main, wrong owner, wrong run, wrong job, unreviewed code and incomplete step evidence',()=>{
   for(const mutate of [
