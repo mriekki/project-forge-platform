@@ -247,7 +247,7 @@ gh workflow run npm-publish.yml --ref main `
 `.github/workflows/npm-publish.yml`:
 
 1. accepts only the owner-authorized `workflow_dispatch` on public Platform `main`;
-2. binds the input commit to both the workflow run SHA and current `main`;
+2. in `mode=publish`, binds the selected commit to both the workflow run SHA and current `main`; in `mode=verify`, runs from current `main` while independently checking out the original publication commit;
 3. validates the exact package version, privacy-safe native selection, candidate archive digest, predecessor receipt, and successful exact post-merge Platform CI;
 4. confirms the target version is unused and npm latest still matches the selected predecessor;
 5. independently repacks and verifies the public distribution mirror before granting OIDC to the isolated publication job;
