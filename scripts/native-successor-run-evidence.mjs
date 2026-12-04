@@ -76,6 +76,9 @@ export const REQUIRED_STEPS=Object.freeze([
 ]);
 // Activated only by independently reviewed policy, never candidate log shape.
 export const RUNNABLE_CODE_PATHS=Object.freeze([...REQUIRED_CODE_PATHS,'tools/release/runnable_reference_trust.py','tools/npm/check_distribution_privacy.py']);
+export const GRANT_CODE_PATHS=Object.freeze([...RUNNABLE_CODE_PATHS,
+  'tools/release/check_platform_release_grant.py','tools/release/observe_platform_release_grant.py',
+  'tests/release/test_platform_release_grant.py']);
 export const RUNNABLE_REQUIRED_STEPS=Object.freeze(REQUIRED_STEPS.flatMap(name=>
  name==='Checkout exact selected predecessor receipt and mirror'?[name,'Verify independent runnable reference transport binding']:[name]));
 function fields(value,keys,label){
@@ -104,6 +107,10 @@ export function verifyReviewedCodeTree({requiredPaths,codePins,tree,expectedTree
       'Reviewed code blob or mode differs');
   }
   return true;
+}
+
+export function verifyGrantCodeTree({codePins,tree,expectedTree}) {
+  return verifyReviewedCodeTree({requiredPaths:GRANT_CODE_PATHS,codePins,tree,expectedTree});
 }
 
 export function verifySuccessorRunEvidence({policy,selected,repo,mainRef,run,jobs,code,referenceReview}) {

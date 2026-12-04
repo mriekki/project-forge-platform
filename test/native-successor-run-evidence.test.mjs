@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {verifySuccessorRunEvidence,verifyReviewedCodeTree,extractSuccessorProof,verifyReviewedHarness,REQUIRED_CODE_PATHS,REQUIRED_STEPS}
+import {verifySuccessorRunEvidence,verifyReviewedCodeTree,verifyGrantCodeTree,extractSuccessorProof,verifyReviewedHarness,REQUIRED_CODE_PATHS,REQUIRED_STEPS,GRANT_CODE_PATHS}
   from '../scripts/native-successor-run-evidence.mjs';
 
 const sha='a'.repeat(40), name='Native Exact-Main Successor Qualification (NO PUBLISH)';
@@ -49,6 +49,20 @@ test('reviewed code closure requires exact blobs and modes in a complete authent
   ]) {
     const changed=structuredClone(input);mutate(changed);
     assert.throws(()=>verifyReviewedCodeTree(changed));
+  }
+});
+test('grant route refuses incomplete or changed observer code in its fixed closure',()=>{
+  const codePins=Object.fromEntries(GRANT_CODE_PATHS.map(path=>[path,{sha:'b'.repeat(40),mode:'100644'}]));
+  const input={codePins,expectedTree:sha,
+    tree:{sha,truncated:false,tree:GRANT_CODE_PATHS.map(path=>({path,type:'blob',...codePins[path]}))}};
+  assert.equal(verifyGrantCodeTree(input),true);
+  for(const path of ['tools/release/check_platform_release_grant.py','tools/release/observe_platform_release_grant.py']){
+    const absent=structuredClone(input);
+    delete absent.codePins[path];
+    assert.throws(()=>verifyGrantCodeTree(absent));
+    const changed=structuredClone(input);
+    changed.tree.tree.find(entry=>entry.path===path).mode='100755';
+    assert.throws(()=>verifyGrantCodeTree(changed));
   }
 });
 test('reject stale main, wrong owner, wrong run, wrong job, unreviewed code and incomplete step evidence',()=>{
