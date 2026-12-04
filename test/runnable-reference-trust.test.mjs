@@ -48,6 +48,7 @@ test('grant qualification binding requires independently observed facts and comp
   manifestSha256:digest,candidateSha256:digest,proofSha256:hash(canonical(proof)),
   predecessorBootstrapRevision:sha};
  const envelope={proof,bound,boundSha256:hash('project-forge-grant-qualification-v3\n'+canonical(bound))};
+ assert.equal(envelope.boundSha256,'9db0b9782e2c52167922225cdb3e8e4df1dfcdf4c2462f0590dc2a43d3dac40d');
  const input={envelope,grantSha256:digest,request:review.request,binding:review.binding,sourceTree:tree,
   runId:24,runAttempt:1,manifestSha256:digest,candidateSha256:digest,predecessorRevision:sha};
  assert.equal(verifyGrantQualificationBinding(input).releaseAuthorized,false);
