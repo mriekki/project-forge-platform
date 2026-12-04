@@ -13,6 +13,8 @@ public sealed partial class ProjectAuthStore
     /// </summary>
     public void InitializePasskeyStepUpSchema()
     {
+        if (_localStoreId is not null)
+            throw new InvalidOperationException("Local existing-store mode requires explicit schema migration.");
         using var db = Open();
         using var tx = db.BeginTransaction(deferred: false);
         using var cmd = Sql(db, tx, """

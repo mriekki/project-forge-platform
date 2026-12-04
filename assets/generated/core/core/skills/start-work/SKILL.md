@@ -106,10 +106,12 @@ human selects bounded implementation action
 → short-lived branch setup when appropriate
 → Agent
 → relevant checks
-→ human meaningful-diff review
+→ review appropriate to repository policy
+→ authorized PR preparation + exact-head CI
+→ one human meaningful-diff acceptance + merge decision (eligible LIGHT only)
 ```
 
-No formal plan or detailed requirements are required.
+No formal plan or detailed requirements are required. Follow HUMAN_GATES.md's LIGHT combined acceptance and merge contract only when the human explicitly authorizes the bounded implementation and PR preparation and the repository permits it. Otherwise use the existing local acceptance path. No merge authorization is implied.
 
 ### STANDARD
 
@@ -296,7 +298,7 @@ Environment readiness may begin early with the normal state-driven interface:
 
 It begins with existing local/repository configuration, shows simple known machine facts for confirmation, and continues only as far as current engineering/evidence safely allows. It does not authorize application deployment.
 
-After implementation review/local acceptance, use `/deliver`. After `/deliver` reports the merge, default-branch CI, and applicable repository-policy evidence satisfied, return to the same state-driven readiness command for the selected environment:
+After implementation review/local acceptance (or explicit eligible LIGHT PR preparation authorization under HUMAN_GATES.md), use `/deliver`. After `/deliver` reports the merge, default-branch CI, and applicable repository-policy evidence satisfied, return to the same state-driven readiness command for the selected environment:
 
 ```text
 /deployment-readiness <environment>

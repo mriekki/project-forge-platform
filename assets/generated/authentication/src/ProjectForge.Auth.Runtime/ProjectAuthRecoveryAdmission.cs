@@ -48,15 +48,15 @@ public sealed class ProjectAuthRecoveryAdmission
     [DllImport("libc", EntryPoint = "close", SetLastError = true)]
     private static extern int CloseNative(int fd);
     [DllImport("libc", EntryPoint = "geteuid")]
-    private static extern uint EffectiveUid();
+    internal static extern uint EffectiveUid();
     [DllImport("libc", EntryPoint = "statx", SetLastError = true)]
     private static extern int Statx(int fd, [MarshalAs(UnmanagedType.LPUTF8Str)] string path,
         int flags, uint mask, IntPtr data);
 
-    private readonly record struct Inode(ulong Number, uint DeviceMajor, uint DeviceMinor,
+    internal readonly record struct Inode(ulong Number, uint DeviceMajor, uint DeviceMinor,
         uint Uid, ushort Mode, uint Nlink);
 
-    private static Inode ReadIdentity(int fd, string path, int flags)
+    internal static Inode ReadIdentity(int fd, string path, int flags)
     {
         var buffer = Marshal.AllocHGlobal(256);
         try

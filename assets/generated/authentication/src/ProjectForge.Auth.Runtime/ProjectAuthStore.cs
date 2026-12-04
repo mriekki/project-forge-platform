@@ -30,6 +30,7 @@ public sealed partial class ProjectAuthStore
     private readonly string _connString;
     private readonly string _databasePath;
     private readonly ProjectAuthRecoveryAdmission? _recovery;
+    private readonly string? _localStoreId;
     // Sticky per-object enrollment/unknown observation. Once the store sees
     // protected or unreadable metadata, no subsequent deletion/replacement
     // may resurrect an old direct instance as a legacy writer.
@@ -42,15 +43,21 @@ public sealed partial class ProjectAuthStore
 
     public ProjectAuthStore(string databasePath,
         ProjectAuthRecoveryAdmission? recovery = null)
+        : this(databasePath, recovery, null, false) { }
+
+    private ProjectAuthStore(string databasePath,
+        ProjectAuthRecoveryAdmission? recovery, string? localStoreId, bool initializingLocal)
     {
         if (string.IsNullOrWhiteSpace(databasePath))
             throw new ArgumentException("App-owned SQLite database path is required.");
         _databasePath = Path.GetFullPath(databasePath);
         _recovery = recovery;
+        _localStoreId = localStoreId;
         _connString = new SqliteConnectionStringBuilder
         {
             DataSource = _databasePath,
-            Mode = SqliteOpenMode.ReadWriteCreate,
+            Mode = localStoreId is null && !initializingLocal
+                ? SqliteOpenMode.ReadWriteCreate : SqliteOpenMode.ReadWrite,
             Pooling = false
         }.ToString();
         // A public direct constructor must not bypass a preexisting recovery
@@ -60,6 +67,88 @@ public sealed partial class ProjectAuthStore
         if (_recovery is null && ObserveEnrollmentOrUncertainty())
             throw new InvalidOperationException(
                 "Recovery-enrolled Auth DB requires protected admission.");
+    }
+
+    /// <summary>
+    /// Explicit fresh-store primitive for the greenfield Compose integration.
+    /// Never reuses or repairs a preexisting path. A partial failure leaves the
+    /// file in place for operator recovery, not a second initialization attempt.
+    /// The caller owns the exclusive setup boundary and checkout/volume binding.
+    /// </summary>
+    public static ProjectAuthStore CreateLocalStore(string databasePath, string storeId)
+    {
+        RequireLocalStoreId(storeId);
+        RequireLocalPath(databasePath, mustExist: false);
+        using (var fresh = new FileStream(databasePath, FileMode.CreateNew,
+                   FileAccess.Write, FileShare.None))
+        {
+            if (!OperatingSystem.IsWindows())
+                File.SetUnixFileMode(databasePath, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+        }
+        var initializer = new ProjectAuthStore(databasePath, null, null, true);
+        initializer.InitializeCore(storeId);
+        return OpenExistingLocalStore(databasePath, storeId);
+    }
+
+    /// <summary>
+    /// Local existing-store primitive. Never creates SQLite files or implicitly
+    /// migrates schema. The expected identity is supplied from the independently
+    /// bound checkout configuration, not discovered from the database.
+    /// </summary>
+    public static ProjectAuthStore OpenExistingLocalStore(string databasePath, string storeId)
+    {
+        RequireLocalStoreId(storeId);
+        RequireLocalPath(databasePath, mustExist: true);
+        var store = new ProjectAuthStore(databasePath, null, storeId, false);
+        using var db = store.Open();
+        return store;
+    }
+
+    private static void RequireLocalStoreId(string storeId)
+    {
+        if (!Guid.TryParseExact(storeId, "N", out var value) || value == Guid.Empty ||
+            !string.Equals(storeId, value.ToString("N"), StringComparison.Ordinal))
+            throw new InvalidOperationException("An exact local Auth store identity is required.");
+    }
+
+    private static void RequireLocalPath(string path, bool mustExist)
+    {
+        if (string.IsNullOrWhiteSpace(path) || !Path.IsPathFullyQualified(path))
+            throw new InvalidOperationException("An absolute local Auth store path is required.");
+        var file = new FileInfo(path);
+        if (file.LinkTarget is not null || (mustExist && !file.Exists) ||
+            (!mustExist && file.Exists) || file.Directory is null ||
+            !file.Directory.Exists || file.Directory.LinkTarget is not null)
+            throw new InvalidOperationException("Local Auth store path is missing, linked or already exists.");
+    }
+
+    private void RequireExistingLocalSchema(SqliteConnection db)
+    {
+        // A missing local-mode selection may not silently grant ordinary
+        // legacy access to an already marked local database. Existing legacy
+        // databases have no marker; the explicit initializer creates it last.
+        if (_localStoreId is null)
+        {
+            using var marker = Sql(db, null, """
+                SELECT COUNT(*) FROM sqlite_master WHERE name='pf_local_store_identity';
+                """);
+            if (Convert.ToInt32(marker.ExecuteScalar(), CultureInfo.InvariantCulture) != 0)
+                throw new InvalidOperationException("A marked local Auth store requires its exact existing-store identity.");
+            return;
+        }
+        using (var schema = Sql(db, null, "PRAGMA user_version;"))
+            if (Convert.ToInt32(schema.ExecuteScalar(), CultureInfo.InvariantCulture) != 1)
+                throw new InvalidOperationException("Local Auth store schema is not current; explicit migration required.");
+        using (var tables = Sql(db, null, """
+            SELECT COUNT(*) FROM sqlite_master
+            WHERE type='table' AND name IN
+                ('accounts','external_identities','invitations','sessions','pf_local_store_identity');
+            """))
+            if (Convert.ToInt32(tables.ExecuteScalar(), CultureInfo.InvariantCulture) != 5)
+                throw new InvalidOperationException("Local Auth store schema or identity is incomplete.");
+        using var identity = Sql(db, null, "SELECT store_id FROM pf_local_store_identity WHERE singleton=1;");
+        if (!string.Equals(identity.ExecuteScalar() as string, _localStoreId, StringComparison.Ordinal))
+            throw new InvalidOperationException("Local Auth store identity does not match this checkout.");
     }
 
     private bool ObserveEnrollmentOrUncertainty()
@@ -96,6 +185,8 @@ public sealed partial class ProjectAuthStore
         // Security boundary against bypassing only the middleware via direct
         // store calls, including session issuance/revocation and passkeys.
         RefuseWhileHeld();
+        if (_localStoreId is not null)
+            RequireLocalPath(_databasePath, mustExist: true);
         var db = new SqliteConnection(_connString);
         try
         {
@@ -123,6 +214,7 @@ public sealed partial class ProjectAuthStore
             if (Volatile.Read(ref _enrollmentBlocked) != 0)
                 throw new InvalidOperationException(
                     "Recovery enrollment was observed during direct store opening.");
+            RequireExistingLocalSchema(db);
             return db;
         }
         catch
@@ -186,8 +278,11 @@ public sealed partial class ProjectAuthStore
                 Mode = SqliteOpenMode.ReadOnly,
                 Pooling = false
             };
+            if (_localStoreId is not null)
+                RequireLocalPath(_databasePath, mustExist: true);
             using var db = new SqliteConnection(options.ToString());
             db.Open();
+            RequireExistingLocalSchema(db);
             using var schema = db.CreateCommand();
             schema.CommandText = "PRAGMA user_version;";
             if (Convert.ToInt32(schema.ExecuteScalar(), CultureInfo.InvariantCulture) != 1)
@@ -198,7 +293,7 @@ public sealed partial class ProjectAuthStore
                 """;
             return Convert.ToInt32(schema.ExecuteScalar(), CultureInfo.InvariantCulture) == 2;
         }
-        catch (SqliteException)
+        catch (Exception error) when (error is SqliteException or InvalidOperationException)
         {
             // Only a coarse status may reach the caller. Never reveal a
             // physical DB path or SQLite diagnostic over HTTP.
@@ -208,11 +303,25 @@ public sealed partial class ProjectAuthStore
 
     public void Initialize()
     {
+        if (_localStoreId is not null)
+            throw new InvalidOperationException("Local existing-store mode forbids implicit initialization.");
+        InitializeCore(null);
+    }
+
+    private void InitializeCore(string? freshLocalStoreId)
+    {
         using var db = Open();
         using var cmd = Sql(db, null, "PRAGMA user_version;");
         var version = Convert.ToInt32(cmd.ExecuteScalar(), CultureInfo.InvariantCulture);
         if (version > 1) throw new InvalidOperationException("Application auth store schema is newer than this Kit.");
-        if (version == 1) return;
+        if (version == 1)
+        {
+            if (freshLocalStoreId is not null)
+                throw new InvalidOperationException("Fresh local initialization found an existing schema.");
+            return;
+        }
+        if (freshLocalStoreId is not null && version != 0)
+            throw new InvalidOperationException("Fresh local initialization requires an empty schema.");
         using var tx = db.BeginTransaction(deferred: false);
         using var schema = Sql(db, tx, """
             CREATE TABLE IF NOT EXISTS accounts (
@@ -254,6 +363,17 @@ public sealed partial class ProjectAuthStore
             PRAGMA user_version=1;
             """);
         schema.ExecuteNonQuery();
+        if (freshLocalStoreId is not null)
+        {
+            using var marker = Sql(db, tx, """
+                CREATE TABLE pf_local_store_identity (
+                    singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+                    store_id TEXT NOT NULL CHECK(length(store_id)=32)
+                );
+                INSERT INTO pf_local_store_identity(singleton,store_id) VALUES(1,$id);
+                """, ("$id", freshLocalStoreId));
+            marker.ExecuteNonQuery();
+        }
         tx.Commit();
     }
 
@@ -262,6 +382,13 @@ public sealed partial class ProjectAuthStore
     /// configuration, with a preapproved immutable Google subject.
     /// Email remains unverified until actual Google OIDC assertion.
     /// </summary>
+    internal bool HasAnyAccounts()
+    {
+        using var db = Open();
+        using var cmd = Sql(db, null, "SELECT COUNT(*) FROM accounts");
+        return Convert.ToInt32(cmd.ExecuteScalar(), CultureInfo.InvariantCulture) != 0;
+    }
+
     public string BootstrapAdministrator(
         string issuer, string subject, string email, DateTimeOffset now)
     {

@@ -25,7 +25,7 @@ Do not invent a command because a framework is recognizable. If multiple materia
 
 Once an executable Project has an established repository-owned build command, treat that command as authoritative. If it is missing, stale, or fails because the Project topology changed, report the contract problem; do not silently bypass it with a framework-native fallback. The work item that materially changes build topology should maintain the Project-owned build command in the same accepted change.
 
-During an intentionally deferred or first-scaffold phase, ecosystem-native inference remains a fallback. Repeated inference is not the preferred mature Project state.
+For a runnable generated recipe, the build entry point is part of the generated foundation; a missing declared command is a contract defect. During an intentionally deferred or first-scaffold phase, ecosystem-native inference remains a fallback. Repeated inference is not the preferred mature Project state.
 
 ## Preconditions
 
@@ -42,7 +42,7 @@ If dependencies or workstation tools are missing, recommend `/setup` rather than
 
 ## Execution
 
-Run the selected build visibly and report:
+Run the selected build visibly, without reconstructing its underlying steps or requiring AI-specific tooling. Prefer the compact command result and inspect detailed diagnostics only when needed. Report:
 
 - target;
 - resolved repository-owned command identity, or clearly labeled inference fallback when no Project-owned command exists yet;

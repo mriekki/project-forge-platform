@@ -6,11 +6,11 @@ applyTo: "**"
 
 Keep Core stack-neutral and Projects operationally deterministic. Follow `docs/process/LOCAL_DEVELOPMENT_COMMANDS.md` when it exists.
 
-When an Engineering Enabler or equivalent foundational work item first establishes executable application topology, establish unambiguous repository-owned build and run commands for the normal developer path. Do not require a particular wrapper language or invent placeholder commands before executable topology exists.
+A runnable generated recipe establishes the repository-owned developer commands at generation time. For a deliberately deferred scaffold, when an Engineering Enabler or equivalent foundational work item first establishes executable application topology, establish the same contract. Do not require a particular wrapper language or invent placeholder commands before executable topology exists. AI skills invoke these commands; direct execution and editor tasks must work without AI or optional acceleration tools.
 
 For Feature Brief and Engineering Enabler implementation/validation, default application execution and persistence operations to the established Project-owned local developer runtime and its associated persistence unless the developer explicitly selects a supported alternative. When the Project defines a local container/database pair as that topology, do not silently substitute a native process or separate checkout database.
 
-If the established default runtime/persistence is absent, stopped, stale, or blocked by initialization/schema prerequisites, route through `/setup local` or the repository-owned repair workflow. Do not bypass it by selecting another runtime/database. Preserve `/run`'s no-implicit-setup/no-automatic-migration boundary.
+If the established default runtime/persistence is absent, stale, or blocked by initialization/schema prerequisites, route through `/setup local` or the repository-owned repair workflow. A deliberately stopped, initialized runtime with verified owned persistence and transport prerequisites is a normal start case through the documented Project command. Do not bypass it by selecting another runtime/database. Preserve `/run`'s no-implicit-setup/no-automatic-migration boundary.
 
 When a work item materially changes executable topology, assess and maintain the affected Project-owned engineering interfaces in the same accepted change:
 

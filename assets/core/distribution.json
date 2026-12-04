@@ -4,6 +4,18 @@
   "profileDestination": ".github/project-forge-workspace.json",
   "mappings": [
     {
+      "source": "core/skills/retro/SKILL.md",
+      "destination": ".github/skills/retro/SKILL.md"
+    },
+    {
+      "source": "core/skills/retro/SKILL.md",
+      "destination": ".agents/skills/retro/SKILL.md"
+    },
+    {
+      "source": "core/codex/explicit-only.openai.yaml",
+      "destination": ".agents/skills/retro/agents/openai.yaml"
+    },
+    {
       "source": "core/agents/reviewer.agent.md",
       "destination": ".github/agents/reviewer.agent.md"
     },

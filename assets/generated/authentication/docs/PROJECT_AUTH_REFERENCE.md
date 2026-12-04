@@ -93,6 +93,58 @@ per-Project database path. No public endpoint may create the first admin.
 Repeated bootstrap is rejected; never infer administrator status from
 Household Registry Developer membership.
 
+### Greenfield local existing-store implementation primitive (#267)
+
+The explicit `ProjectAuthStore.CreateLocalStore(path, storeId)` and
+`OpenExistingLocalStore(path, storeId)` APIs separate first creation from
+ordinary existing-database access. The exact opaque store identity must be
+generated and bound to the checkout by the reviewed local runtime setup,
+not inferred from the database. Explicit creation refuses an existing
+path; existing-only access validates the schema and local identity and
+never creates a missing SQLite file or runs implicit schema initialization.
+An interrupted creation leaves evidence for explicit recovery.
+
+The candidate local startup path now requires both
+`ProjectForge:Authentication:LocalStoreId` and
+`ProjectForge:Authentication:LocalKeyRingProof` for exact HTTPS localhost.
+The explicit `ProjectAuthLocalKeyRing.InitializeFresh` primitive creates
+one key only in an already empty, private, owned Linux directory during
+exclusive setup. Retain its returned cryptographic proof in the separately
+bound private checkout configuration, never the replaceable volume or logs.
+Ordinary local startup verifies the exact existing database and key inventory,
+decrypts the bound proof without generating keys, and rejects missing,
+foreign or changed material. It refuses partial configuration, protected
+recovery coexistence, passkeys and the legacy sample admin-init command
+in local mode. Production defaults remain unchanged.
+
+These are implementation primitives, **not yet an advertised local
+runtime or administrator-onboarding workflow**. Local mode disables automatic key creation. The candidate explicit
+offline `ProjectAuthLocalKeyRing.RotateExisting` operation verifies the
+old proof, adds exactly one key without removing or rewriting prior keys,
+verifies the new inventory and atomically replaces the independently
+stored proof file. Configure `LocalKeyRingProofFile` instead of
+`LocalKeyRingProof` for file-backed proof; never configure both. An expired
+or changed ring blocks ordinary startup, and local transport refuses new
+requests at the conservative verified key expiry deadline. The caller
+must stop all writers, hold exclusive checkout/volume custody and verify
+a backup before rotation. A crash between volume and proof publication
+fails closed; no cross-volume atomic transaction or automatic recovery is
+claimed. Integrated maintenance, interrupted recovery, expired/revoked
+key and live deadline tests remain reference acceptance requirements.
+Generated local-only entrypoints must call
+`AddProjectForgeLocalProjectAuth` explicitly, independent of environment
+setting presence. It requires the file-backed proof and exact store ID
+before any initialization-capable legacy registration is reached.
+The integrated Compose path still needs ownership/concurrency checks, CA
+continuity, explicit initialization/migration/recovery commands, and
+verified local administrator authorization. The proof assumes exclusive
+setup/maintenance and independently protected checkout configuration; it
+does not prevent a privileged host from replacing both proof and volume.
+They do not establish file-level identity against an actor with Docker
+administrator access or detect rollback to an earlier valid copy of the
+same store. Do not use these APIs as a replacement for protected Auth
+recovery admission or to activate passkeys.
+
 ## Invitation flow
 
 With a verified administrator session, the reference UI can create a
@@ -895,3 +947,47 @@ restart, per-Project isolation, host bootstrap, and old PWA parity.
 
 Neither package assembly nor unit tests are authorization to publish
 the next kit or deploy Production.
+
+### Candidate explicit local application lifecycle
+
+The actual sample supports `local-init`, `local-serve`, `local-backup`
+and `local-rotate`. These require explicit command selection and exact
+local configuration; Production defaults are unchanged. The local process
+must be the nonroot owner of private data/control roots. The data root
+contains `project.sqlite`, `keys/` and the existing-only `runtime.lock`;
+the separate control root contains `keyring.proof`. All serving and offline
+maintenance processes hold one exclusive file fence tied to the store ID.
+Fresh initialization requires both roots empty and reserves the fence
+before creating SQLite/keys; partial initialization is a recovery blocker.
+Ordinary startup refuses missing/foreign fence, data, proof or unexpected
+SQLite sidecars. Backup uses SQLite's backup API, copies exact keys and
+proof to a unique private directory under an independent configured
+`LocalBackupRoot`, checks identity/key continuity and marks completion
+last. Rotation first makes that verified backup. No automatic restore,
+volume deletion, sidecar repair or cross-volume transaction is implied.
+The Compose caller must positively establish fresh resources, bind the
+roots to checkout/engine/volume identity, guard mounts, ensure no foreign
+writers, protect backups and supply the exact local entrypoint. This is
+not yet a supported generated-runtime workflow.
+
+### Candidate local first-administrator authorization
+
+Only `local-serve` registers the one-shot coordinator and local browser
+form at `https://localhost/local-admin`. The interactive local terminal
+command `local-admin-arm` produces a short-lived, high-entropy challenge;
+enter it only in the trusted local browser. The form uses antiforgery
+and starts the existing Google OIDC flow with protected attempt state,
+PKCE, correlation and nonce. The validated callback captures the exact
+issuer/subject/verified email in private local control evidence; it does
+not create an account, issue a session, or redeem an invitation. In the
+interactive terminal run `local-admin-confirm`, inspect the exact captured
+identity and type APPROVE. The grant is consumed before the existing atomic
+zero-account administrator transaction. Replay, wrong attempt, expired
+challenge, changed scope and existing accounts refuse. Interruption before
+the transaction requires explicit rearm only if no account exists. Normal
+Google sign-in is separate. No general enrollment or Production route is
+registered, and no identity/token belongs in chat or logs. Real provider,
+wrong-browser OIDC correlation, cross-process race and generated Compose
+acceptance remain to be qualified.
+
+Offline maintenance additionally holds the local administrator fence. Administrator commands and the callback must first validate the existing store-bound runtime fence and private persistence. The exclusive runtime flock remains held for serving or maintenance; Linux open-file-description ranges on the same inode permit shared administrator custody only with admitted serving evidence, or exclusive offline runtime custody. All lock acquisition is nonblocking. Unexpected SQLite sidecars are refused even for administrator operations during serving; retry a transient live writer, never delete or repair a sidecar. Confirmation revalidates custody, identity and pending evidence after the human prompt before consuming the grant. A terminal confirmation cannot race a backup or rotation; pending administrator identity evidence is deliberately not copied into the backup. A future reviewed restore must invalidate any pending authorization and restore the store-bound administrator fence before permitting a new arm.

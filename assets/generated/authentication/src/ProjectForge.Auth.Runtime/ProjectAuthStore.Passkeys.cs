@@ -30,6 +30,8 @@ public sealed partial class ProjectAuthStore
     /// </summary>
     public void InitializePasskeySchema()
     {
+        if (_localStoreId is not null)
+            throw new InvalidOperationException("Local existing-store mode requires explicit schema migration.");
         using var db = Open();
         using (var version = Sql(db, null, "PRAGMA user_version;"))
         {

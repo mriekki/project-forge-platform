@@ -177,7 +177,7 @@ flowchart LR
 ```
 
 - **`/start-work <ID>`** loads approved work-item context, refines requirements/plan when warranted, then authorizes bounded implementation and routine branch setup.
-- **Implement + Review** is AI-assisted bounded change with tests and Reviewer evidence, followed by human meaningful-diff acceptance.
+- **Implement + Review** is AI-assisted bounded change with tests and Reviewer evidence, followed by human meaningful-diff acceptance (at the final PR merge gate for eligible LIGHT work under HUMAN_GATES.md; otherwise locally before delivery).
 - **`/deliver`** performs selective stage, staged-diff verification, commit, push, PR creation/update, and CI inspection after delivery is invoked.
 - **Merge gate** remains one explicit “Merge and finalize delivery?” decision. If evidence materially changes, review re-opens.
 - **Post-merge** verifies default-branch CI and safely cleans up only the delivered short-lived branch.

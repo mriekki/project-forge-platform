@@ -6,7 +6,7 @@ Typical gates:
 - workspace/setup acceptance before the first substantive work item,
 - material requirements/scope approval when detailed requirements matter,
 - substantive implementation-plan approval for STANDARD/ELEVATED work,
-- meaningful local implementation/diff acceptance,
+- meaningful implementation/diff acceptance (at the final PR gate for eligible LIGHT work, otherwise locally before delivery),
 - merge/final-delivery decision after PR CI when the PR still matches the accepted implementation,
 - unrelated/out-of-band branch deletion when not already covered by a bounded delivery/cleanup choice,
 - external/remote/system writes not already covered by an explicitly invoked bounded workflow,
@@ -61,6 +61,14 @@ Do not gate routine mechanics individually after a bounded action is already aut
 
 Missing access to GitHub admin policy metadata is not itself a human gate. Use configured workflow/check results, PR mergeability, repository documentation, and any observable enforced policy as evidence. Do not ask the human to open GitHub Settings and transcribe branch-protection/ruleset check names merely to continue; ask only when unavailable policy information creates a material unresolved decision at merge, release, or another consequential action.
 
+## LIGHT combined acceptance and merge
+
+For genuinely LIGHT work only, when repository policy permits, the human may explicitly authorize a bounded implementation and preparation of its PR for review together (or authorize the PR preparation separately). This is permission for scoped branch/code/commit/push/PR/CI mechanics, not acceptance of the implementation or permission to merge. Do not infer that permission from a skill invocation, risk label, prior unrelated approval, or agent recommendation.
+
+Record the exact scope, risk rationale, implementation diff, appropriate review evidence (self-review only when policy permits), and satisfactory focused checks. No separate pre-PR human diff acceptance is required on this path. Prepare only the authorized diff; present the exact PR as PRIMARY and require the human's explicit **Merge and finalize delivery [HUMAN ACCEPTANCE + GITHUB/GIT WRITE]** decision after applicable exact-head CI is green, current base/head/diff and enforced policy are verified, and review is satisfactory. That single decision is both meaningful implementation acceptance and authorization to merge that exact evidence. Show the actual diff or exact review link and presentation status; do not replace review with a prose summary. Do not auto-merge or preapprove unseen changes.
+
+Exclude STANDARD/ELEVATED work, governance or review-policy changes, security/authentication/authorization, credentials/trust, release/admission/publication, deployment/Production, destructive operations, schema/data-loss, concurrency/recovery, and any unclear or consequential scope. Risk escalation, scope expansion, changed accepted diff/base/head or checks, new dependency/security evidence, conflicts, or policy changes invalidate the affected gate; reclassify and obtain required review/approval before proceeding. Only reuse accepted evidence after verifying it is unchanged and applicable. Existing stricter repository policy wins; never skip independent review when required. STANDARD/ELEVATED continue to require their own plan, independent review where required, meaningful local acceptance and final merge gate. This change itself is ELEVATED until independently reviewed and delivered.
+
 ## Implementation-plan review gate
 
 For STANDARD/ELEVATED work, invoking `/start-work` authorizes requirement/context inspection, risk assessment, and implementation planning. It does **not** authorize substantive implementation by itself.
@@ -112,7 +120,7 @@ Stop only when branch choice/state is ambiguous, unrelated work is present, or t
 
 ## Streamlined /deliver authorization
 
-Because `/deliver` is manually invoked after implementation review and meaningful local acceptance, invoking it is one bounded authorization for routine delivery mechanics within that accepted scope:
+Because `/deliver` is manually invoked for scoped delivery, invoking it is one bounded authorization for routine delivery mechanics within the reviewed and human-authorized scope. For STANDARD/ELEVATED, meaningful local acceptance precedes delivery. For eligible LIGHT work only, the combined acceptance path above permits authorized PR preparation before that final human acceptance:
 
 ```text
 recover/create the short-lived branch when needed
@@ -132,7 +140,7 @@ Do not separately ask `Create branch?`, `Commit?`, `Push?`, `Create PR?`, or `Ch
 
 ## Combined final acceptance + merge gate
 
-When the PR head/diff still exactly represents the implementation the human already accepted locally, Reviewer is READY, configured PR CI is green, any additional observable repository-required checks are satisfied, and repository policy/mergeability are satisfactory, final PR acceptance and merge authorization may be combined into one meaningful choice:
+When the PR head/diff still exactly represents the implementation the human already accepted locally (or the reviewed, authorized scope of the eligible LIGHT combined acceptance path above), the appropriate review is satisfactory, configured PR CI is green, any additional observable repository-required checks are satisfied, and repository policy/mergeability are satisfactory, final PR acceptance and merge authorization may be combined into one meaningful choice:
 
 ```text
 Merge and finalize delivery [HUMAN ACCEPTANCE + GITHUB/GIT WRITE]
