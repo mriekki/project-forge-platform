@@ -23,14 +23,26 @@ function git(args,cwd=process.cwd()){
  return execFileSync('git',args,{cwd,timeout:30000,maxBuffer:4*1024*1024,stdio:['ignore','pipe','pipe']});
 }
 function readObject(cwd,ref,file){
- const row=git(['ls-tree','-z',ref,'--',file],cwd).toString('utf8');
+ const entry=commit=>git(['ls-tree','-z',commit,'--',file],cwd).toString('utf8');
+ const row=entry(ref);
  if(!row)return undefined;
  const match=/^100644 blob ([0-9a-f]{40})\t([^\0]+)\0$/.exec(row);
  need(match&&match[2]===file,'Expected exact regular nonexecutable authority file: '+file);
+ need(git(['rev-parse','--is-shallow-repository'],cwd).toString().trim()==='false','Complete authority history required');
  const bytes=git(['cat-file','blob',match[1]],cwd);
  const history=git(['rev-list','--full-history',ref,'--',file],cwd).toString().trim().split('\n').filter(Boolean);
- need(history.length===1,'Authority file must have exactly one introducing commit: '+file);
- return {bytes,introducer:history[0],oid:match[1]};
+ const introductions=[];
+ for(const commit of history){
+  need(SHA.test(commit)&&entry(commit)===row,'Immutable authority history changed: '+file);
+  const lineage=git(['rev-list','--parents','-n','1',commit],cwd).toString().trim().split(' ');
+  need(lineage[0]===commit&&lineage.every(sha=>SHA.test(sha)),'Invalid authority history: '+file);
+  const parents=lineage.slice(1).map(entry);
+  need(parents.every(parent=>!parent||parent===row),'Immutable authority history changed: '+file);
+  if(parents.length>1)need(parents.includes(row),'Ambiguous authority merge introduction: '+file);
+  else if(!parents.length||!parents[0])introductions.push(commit);
+ }
+ need(introductions.length===1,'Authority file must have exactly one introducing commit: '+file);
+ return {bytes,introducer:introductions[0],oid:match[1]};
 }
 function readPair(cwd,ref,version,{historical=false}={}){
  need(SHA.test(ref)&&VERSION.test(version),'Exact commit and version required');
@@ -84,9 +96,11 @@ export function validateSelectionDelta({cwd=process.cwd(),base,head}){
   versionOf(file);need(!changed.has(file),'Duplicate authority delta');changed.set(file,status);
  }
  // Catch net-zero edits/deletes/reintroductions that a tree diff would miss.
- const touched=git(['log','--full-history','--format=','--name-only','-z','--no-renames',base+'..'+head,'--',SELECTION,POLICY],cwd)
+ const touched=git(['log','--full-history','--diff-merges=separate','--format=','--name-only','-z','--no-renames',base+'..'+head,'--',SELECTION,POLICY],cwd)
   .toString('utf8').split('\0').map(x=>x.replace(/^\n+/, '')).filter(Boolean);
- for(const file of touched)need(changed.has(file),'Immutable authority history changed: '+file);
+ for(const file of new Set(touched)){
+  if(!changed.has(file))need(readObject(cwd,head,file),'Immutable authority history changed: '+file);
+ }
  const reports=[];
  for(const version of new Set([...changed.keys()].map(versionOf))){
   need(changed.has(SELECTION+version+'.json'),'Exact new selection addition required');
