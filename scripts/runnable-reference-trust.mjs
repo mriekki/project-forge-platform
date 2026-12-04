@@ -65,6 +65,50 @@ function advances(a,b){
   for(let i=0;i<3;i++)if(x[i]!==y[i])return x[i]>y[i];
   return false;
 }
+export function deriveObservedGrantRequest({issueBody,observed,binding,repositoryId,ownerId,
+  sourceCommit,sourceTree,now}){
+  // The caller must independently authenticate the issue, inventory and live ref.
+  need(typeof issueBody==='string'&&Buffer.byteLength(issueBody,'utf8')<=8192,
+    'Bounded owner grant body required');
+  const plan=strictJson(issueBody,8192);
+  fields(plan,['schemaVersion','version','sourceCommit','sourceTree','platformBase','previousVersion',
+    'previousPlatformCommit','previousReceiptSha256','manifestSha256','candidateSha256','scope','expiresAt']);
+  const identityFields=['repositoryId','ownerId','issueId','nodeId','issueNumber','createdAt','title','bodySha256'];
+  fields(observed,[...identityFields,'grantSha256','scope','expiresAt']);
+  const utc=value=>{
+    if(typeof value!=='string'||value.startsWith('0000-')||
+      !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/.test(value))return NaN;
+    const time=Date.parse(value);
+    return Number.isFinite(time)&&new Date(time).toISOString().replace('.000Z','Z')===value?time:NaN;
+  };
+  const created=utc(observed.createdAt),expires=utc(plan.expiresAt),current=utc(now);
+  need(plan.schemaVersion===1&&advances(plan.version,plan.previousVersion)&&
+    (plan.previousVersion==='4.36.0'||advances(plan.previousVersion,'4.36.0'))&&
+    [plan.sourceCommit,plan.sourceTree,plan.platformBase,plan.previousPlatformCommit].every(x=>exact(x,SHA))&&
+    [plan.previousReceiptSha256,plan.manifestSha256,plan.candidateSha256].every(x=>exact(x,DIGEST))&&
+    ['npm-only','npm-and-stable'].includes(plan.scope)&&
+    [repositoryId,ownerId,observed.issueId,observed.issueNumber].every(positive)&&
+    observed.repositoryId===repositoryId&&observed.ownerId===ownerId&&
+    typeof observed.nodeId==='string'&&observed.nodeId.length>0&&
+    observed.title==='[project-forge-platform-release] '+plan.version&&
+    observed.scope===plan.scope&&observed.expiresAt===plan.expiresAt&&
+    plan.sourceCommit===sourceCommit&&plan.sourceTree===sourceTree&&
+    Number.isFinite(created)&&Number.isFinite(expires)&&Number.isFinite(current)&&
+    created<=current&&current<expires&&expires<=created+48*60*60*1000,
+    'Observed owner grant or live source differs');
+  const hash=x=>createHash('sha256').update(x).digest('hex');
+  const identity=Object.fromEntries(identityFields.map(key=>[key,observed[key]]));
+  need(observed.bodySha256===hash(Buffer.from(issueBody,'utf8'))&&
+    observed.grantSha256===hash(Buffer.from('project-forge-owner-release-grant-v1\n'+canonical(identity),'ascii'))&&
+    binding.originalOwnerId===ownerId&&binding.reviewEvidence?.repositoryId===repositoryId&&
+    binding.reviewEvidence.authorId===ownerId,'Observed grant identity or Bootstrap owner differs');
+  const request={schemaVersion:2,exactSourceSha:plan.sourceCommit,previousVersion:plan.previousVersion,
+    previousReceiptSha256:plan.previousReceiptSha256,previousPlatformCommit:plan.previousPlatformCommit,
+    targetVersion:plan.version,bindingSha256:bindingDigest(binding)};
+  return {request,grantSha256:observed.grantSha256,sourceTree:plan.sourceTree,
+    manifestSha256:plan.manifestSha256,candidateSha256:plan.candidateSha256,scope:plan.scope,
+    sourceEvidenceAuthenticatedHere:false,releaseAuthorized:false};
+}
 export function verifyGrantQualificationBinding({envelope,grantSha256,request,binding,sourceTree,
   runId,runAttempt,manifestSha256,candidateSha256,predecessorRevision}){
   // Inputs other than the envelope must come from independently authenticated observations.
@@ -105,6 +149,33 @@ export function verifyGrantQualificationBinding({envelope,grantSha256,request,bi
   const boundSha256=createHash('sha256').update('project-forge-grant-qualification-v3\n'+canonical(bound),'ascii').digest('hex');
   need(equal(envelope.bound,bound)&&envelope.boundSha256===boundSha256,'Grant qualification binding differs');
   return Object.freeze({boundSha256,sourceEvidenceAuthenticatedHere:false,releaseAuthorized:false});
+}
+export function verifyObservedGrantQualification({envelope,runId,runAttempt,predecessorRevision,...observation}){
+  const facts=deriveObservedGrantRequest(observation);
+  return verifyGrantQualificationBinding({envelope,runId,runAttempt,predecessorRevision,
+    grantSha256:facts.grantSha256,request:facts.request,binding:observation.binding,
+    sourceTree:facts.sourceTree,manifestSha256:facts.manifestSha256,candidateSha256:facts.candidateSha256});
+}
+export function verifyGrantClaimBoundary({observation,envelope,runId,runAttempt,predecessorRevision,
+  preflight,platformCommit,registry,publishAttempt}){
+  // The serialized claim job must fetch these facts afresh from trusted sources.
+  const facts=deriveObservedGrantRequest(observation);
+  const qualification=verifyGrantQualificationBinding({envelope,runId,runAttempt,predecessorRevision,
+    grantSha256:facts.grantSha256,request:facts.request,binding:observation.binding,
+    sourceTree:facts.sourceTree,manifestSha256:facts.manifestSha256,candidateSha256:facts.candidateSha256});
+  fields(preflight,['schemaVersion','grantSha256','qualificationBindingSha256','platformCommit',
+    'candidateSha256','manifestSha256','previousVersion','previousReceiptSha256','version','scope']);
+  fields(registry,['targetStatus','latestVersion']);
+  need(preflight.schemaVersion===3&&publishAttempt===1&&exact(platformCommit,SHA)&&
+    preflight.platformCommit===platformCommit&&preflight.grantSha256===facts.grantSha256&&
+    preflight.qualificationBindingSha256===qualification.boundSha256&&
+    preflight.candidateSha256===facts.candidateSha256&&preflight.manifestSha256===facts.manifestSha256&&
+    preflight.previousVersion===facts.request.previousVersion&&
+    preflight.previousReceiptSha256===facts.request.previousReceiptSha256&&
+    preflight.version===facts.request.targetVersion&&preflight.scope===facts.scope&&
+    registry.targetStatus===404&&registry.latestVersion===facts.request.previousVersion,
+    'Grant claim boundary differs from verified preflight or registry');
+  return Object.freeze({boundaryMatched:true,releaseAuthorized:false,claimConsumed:false});
 }
 export function validatePublicReferenceSelection(s){
   fields(s,[...SOURCE_FIELDS,'schemaVersion','runnableEvidenceSha256']);

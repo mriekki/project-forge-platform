@@ -10,9 +10,14 @@ import {claimAuthorization,validateUnusedAuthorization} from '../scripts/native-
 import assert from 'node:assert/strict';
 import {referenceDigest,bindingDigest,reviewProjection,expectedReferenceProof,resolveRunnablePreview,
   validateReviewedPublicationSelection,runnableAuthorizationProjection,referenceProofFields,reviewedHarnessFields,verifyPrivateProjection,previewEvidenceDigest,
-  verifyGrantQualificationBinding} from '../scripts/runnable-reference-trust.mjs';
+  verifyGrantQualificationBinding,deriveObservedGrantRequest,verifyObservedGrantQualification,
+  verifyGrantClaimBoundary} from '../scripts/runnable-reference-trust.mjs';
 
 const sha='a'.repeat(40),tree='b'.repeat(40),digest='c'.repeat(64);
+const canonical=x=>Array.isArray(x)?'['+x.map(canonical).join(',')+']':
+ x&&typeof x==='object'?'{'+Object.keys(x).sort().map(k=>JSON.stringify(k)+':'+canonical(x[k])).join(',')+'}':
+ JSON.stringify(x);
+const hash=x=>createHash('sha256').update(x).digest('hex');
 function fixture(){
  const binding={bindingSchemaVersion:3,originalRepositoryId:11,originalOwnerId:12,reviewId:13,originalCommit:sha,originalTree:tree,
    reviewedHead:sha,reviewedTree:tree,acceptanceEvidenceSha256:digest,inventorySha256:digest,
@@ -39,10 +44,6 @@ test('grant qualification binding requires independently observed facts and comp
   disposableAllComponents:true,disposableGeneratedConsumers:true,previousAcceptanceAuthenticatedHere:false,
   releaseAuthorized:false,published:false,productionAuthorized:false,sourceOwnershipTransferred:false,
   installedLocalHttpsVolumeProof:'not-required',runnableReference:reference};
- const canonical=x=>Array.isArray(x)?'['+x.map(canonical).join(',')+']':
-  x&&typeof x==='object'?'{'+Object.keys(x).sort().map(k=>JSON.stringify(k)+':'+canonical(x[k])).join(',')+'}':
-  JSON.stringify(x);
- const hash=x=>createHash('sha256').update(x,'ascii').digest('hex');
  const bound={schemaVersion:3,grantSha256:digest,requestSha256:referenceDigest('request',review.request),
   bindingSha256:review.request.bindingSha256,sourceTree:tree,workflowRunId:24,runAttempt:1,
   manifestSha256:digest,candidateSha256:digest,proofSha256:hash(canonical(proof)),
@@ -59,6 +60,54 @@ test('grant qualification binding requires independently observed facts and comp
   x=>x.envelope.bound.proofSha256='f'.repeat(64),x=>x.envelope.boundSha256='f'.repeat(64),
   x=>x.request.bindingSha256='f'.repeat(64),x=>x.envelope.extra=true
  ]){const changed=structuredClone(input);mutate(changed);assert.throws(()=>verifyGrantQualificationBinding(changed));}
+});
+test('authenticated grant facts derive the exact request and reject stale or altered authority',()=>{
+ const {review,proof:reference}=fixture();
+ const plan={schemaVersion:1,version:'4.36.8',sourceCommit:sha,sourceTree:tree,platformBase:sha,
+  previousVersion:'4.36.7',previousPlatformCommit:sha,previousReceiptSha256:digest,
+  manifestSha256:digest,candidateSha256:digest,scope:'npm-only',expiresAt:'2026-01-03T00:00:00Z'};
+ const issueBody=JSON.stringify(plan);
+ const identity={repositoryId:21,ownerId:12,issueId:22,nodeId:'fixture',issueNumber:23,
+  createdAt:'2026-01-01T12:00:00Z',title:'[project-forge-platform-release] 4.36.8',bodySha256:hash(issueBody)};
+ const observed={...identity,grantSha256:hash('project-forge-owner-release-grant-v1\n'+canonical(identity)),
+  scope:plan.scope,expiresAt:plan.expiresAt};
+ const input={issueBody,observed,binding:review.binding,repositoryId:21,ownerId:12,
+  sourceCommit:sha,sourceTree:tree,now:'2026-01-02T00:00:00Z'};
+ const result=deriveObservedGrantRequest(input);
+ assert.deepEqual(result.request,review.request);
+ assert.equal(result.sourceEvidenceAuthenticatedHere,false);
+ const proof={schemaVersion:1,kind:'project-forge-offline-native-successor-proof',sourceCommit:sha,
+  previousVersion:plan.previousVersion,previousReceiptSha256:digest,version:plan.version,manifestSha256:digest,
+  candidateSha256:digest,changedComponents:[],components:{},reproducibleArchive:true,
+  disposableAllComponents:true,disposableGeneratedConsumers:true,previousAcceptanceAuthenticatedHere:false,
+  releaseAuthorized:false,published:false,productionAuthorized:false,sourceOwnershipTransferred:false,
+  installedLocalHttpsVolumeProof:'not-required',runnableReference:reference};
+ const bound={schemaVersion:3,grantSha256:result.grantSha256,requestSha256:referenceDigest('request',result.request),
+  bindingSha256:result.request.bindingSha256,sourceTree:tree,workflowRunId:24,runAttempt:1,
+  manifestSha256:digest,candidateSha256:digest,proofSha256:hash(canonical(proof)),
+  predecessorBootstrapRevision:sha};
+ const envelope={proof,bound,boundSha256:hash('project-forge-grant-qualification-v3\n'+canonical(bound))};
+ const qualification={...input,envelope,runId:24,runAttempt:1,predecessorRevision:sha};
+ assert.equal(verifyObservedGrantQualification(qualification).releaseAuthorized,false);
+ assert.throws(()=>verifyObservedGrantQualification({...qualification,runAttempt:2}));
+ const preflight={schemaVersion:3,grantSha256:result.grantSha256,qualificationBindingSha256:envelope.boundSha256,
+  platformCommit:sha,candidateSha256:digest,manifestSha256:digest,previousVersion:plan.previousVersion,
+  previousReceiptSha256:digest,version:plan.version,scope:plan.scope};
+ const boundary={observation:input,envelope,runId:24,runAttempt:1,predecessorRevision:sha,
+  preflight,platformCommit:sha,registry:{targetStatus:404,latestVersion:plan.previousVersion},publishAttempt:1};
+ assert.equal(verifyGrantClaimBoundary(boundary).claimConsumed,false);
+ for(const mutate of [
+  x=>x.publishAttempt=2,x=>x.platformCommit='f'.repeat(40),x=>x.registry.targetStatus=200,
+  x=>x.registry.targetStatus=0,x=>x.registry.latestVersion='4.36.6',x=>x.preflight.scope='npm-and-stable',
+  x=>x.preflight.qualificationBindingSha256='f'.repeat(64),x=>x.observation.now='2026-01-03T00:00:00Z'
+ ]){const changed=structuredClone(boundary);mutate(changed);assert.throws(()=>verifyGrantClaimBoundary(changed));}
+ for(const mutate of [
+  x=>x.issueBody+=' ',x=>x.observed.bodySha256='f'.repeat(64),
+  x=>x.observed.grantSha256='f'.repeat(64),x=>x.observed.ownerId=99,
+  x=>x.observed.title+='changed',x=>x.repositoryId=99,x=>x.sourceTree='f'.repeat(40),
+  x=>x.now='2026-01-03T00:00:00Z',x=>x.binding.reviewEvidence.authorId=99,
+  x=>x.issueBody=x.issueBody.replace('"scope":"npm-only"','"scope":"npm-and-stable"')
+ ]){const changed=structuredClone(input);mutate(changed);assert.throws(()=>deriveObservedGrantRequest(changed));}
 });
 test('v3 typed owner-comment binding shares its digest and rejects legacy or malformed evidence',()=>{
  const binding={bindingSchemaVersion:3,originalRepositoryId:11,originalOwnerId:12,reviewId:13,
