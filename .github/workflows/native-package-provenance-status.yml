@@ -75,7 +75,14 @@ jobs:
                   if len(body) > 4 * 1024 * 1024:
                       raise ValueError()
                   result = json.loads(body)
-                  if not isinstance(result, dict) or result.get("errors"):
+                  if not isinstance(result, dict):
+                      raise ValueError()
+                  if result.get("errors"):
+                      kinds = {error.get("type") for error in result["errors"] if isinstance(error, dict)}
+                      if kinds & {"FORBIDDEN", "INSUFFICIENT_SCOPES"}:
+                          raise PermissionError()
+                      if "NOT_FOUND" in kinds:
+                          raise FileNotFoundError()
                       raise ValueError()
                   return result
 
@@ -85,7 +92,7 @@ jobs:
                   }})
                   repo = result["data"]["repository"]
                   if repo["databaseId"] != repository_id or not repo["isPrivate"]:
-                      raise ValueError()
+                      raise LookupError()
                   return repo
 
               stage = "issue-inventory"
