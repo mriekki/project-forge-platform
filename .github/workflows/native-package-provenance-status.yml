@@ -95,7 +95,17 @@ jobs:
                       raise LookupError()
                   return repo
 
+              stage = "repository-identity"
+              graphql("""query($owner:String!,$name:String!) {
+                repository(owner:$owner,name:$name) { databaseId isPrivate }
+              }""")
+
               stage = "issue-inventory"
+              graphql("""query($owner:String!,$name:String!) {
+                repository(owner:$owner,name:$name) {
+                  databaseId isPrivate issues(first:1) { totalCount }
+                }
+              }""")
               query = """query($owner:String!,$name:String!,$cursor:String) {
                 repository(owner:$owner,name:$name) {
                   databaseId isPrivate
