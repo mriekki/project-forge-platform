@@ -82,7 +82,102 @@ test('fresh mirror uses its exact v2 pair and predecessor bytes, not a hard-code
   {version:VERSION,candidateSha256:s.source.candidateSha256});
  assert.throws(()=>readQualifiedMirror({cwd:f.cwd,ref:complete,version:'4.37.0'}),/Missing immutable release selection/);
  f.write(priorPath,prior+' ');const changed=f.commit();
- assert.throws(()=>readQualifiedMirror({cwd:f.cwd,ref:changed,version:VERSION}),/Authority file|predecessor receipt/);
+ assert.throws(()=>readQualifiedMirror({cwd:f.cwd,ref:changed,version:VERSION}),/authority|predecessor receipt/i);
+});
+for(const topicFirst of [false,true])test(`unchanged conventional merge preserves authority in both parent orders (${topicFirst})`,t=>{
+ const f=fixture(t),s=selection(),prior='{"fixture":true}\n';
+ s.source.previousReceiptSha256=createHash('sha256').update(prior).digest('hex');
+ const main=f.git('branch','--show-current');
+ f.git('checkout','-qb','topic');f.pair(s);f.write('release/receipts/4.36.7.json',prior);
+ const introduced=f.commit();
+ f.git('checkout','-q',main);f.write('unrelated','main');f.commit();
+ if(topicFirst)f.git('checkout','-q','topic');
+ f.git('merge','--no-ff','-qm','merge',topicFirst?main:'topic');
+ const head=f.git('rev-parse','HEAD');
+ assert.equal(validateSelectionDelta({cwd:f.cwd,base:f.base,head}).length,1);
+ assert.deepEqual(readQualifiedMirror({cwd:f.cwd,ref:head,version:VERSION}),
+  {version:VERSION,candidateSha256:s.source.candidateSha256});
+ const request={mode:'verify',version:VERSION,platformCommit:introduced,selection:s,
+  referencePolicy:{schemaVersion:2,selection:s},
+  selectionSha256:createHash('sha256').update(fs.readFileSync(path.join(f.cwd,FILE))).digest('hex')};
+ assert.equal(verifyPublicationAuthority({cwd:f.cwd,head,approved:introduced,request}),true);
+});
+test('PR delta accepts integration of an existing unchanged authority',t=>{
+ const f=fixture(t),main=f.git('branch','--show-current');
+ f.git('checkout','-qb','topic');f.write('topic','topic');f.commit();
+ f.git('checkout','-q',main);f.pair();const base=f.commit();
+ f.git('merge','--no-ff','-qm','merge','topic');
+ assert.deepEqual(validateSelectionDelta({cwd:f.cwd,base,head:f.git('rev-parse','HEAD')}),[]);
+});
+test('rejects a changed and restored predecessor receipt integrated by merge',t=>{
+ const f=fixture(t),s=selection(),prior='{"fixture":true}\n',file='release/receipts/4.36.7.json';
+ s.source.previousReceiptSha256=createHash('sha256').update(prior).digest('hex');
+ const main=f.git('branch','--show-current');
+ f.git('checkout','-qb','topic');f.pair(s);f.write(file,prior);f.commit();
+ f.write(file,prior+' ');f.commit();f.write(file,prior);f.commit();
+ f.git('checkout','-q',main);f.write('main','main');f.commit();
+ f.git('merge','--no-ff','-qm','merge','topic');
+ assert.throws(()=>readQualifiedMirror({cwd:f.cwd,ref:f.git('rev-parse','HEAD'),version:VERSION}),/authority/i);
+});
+test('refuses incomplete shallow authority history',t=>{
+ const f=fixture(t);f.pair();f.commit();
+ f.write('other','advance');f.commit();
+ const shallow=path.join(f.cwd,'shallow');
+ execFileSync('git',['clone','-q','--depth=1','file://'+f.cwd,shallow],{stdio:['ignore','pipe','pipe']});
+ const head=execFileSync('git',['rev-parse','HEAD'],{cwd:shallow}).toString().trim();
+ assert.throws(()=>readQualifiedMirror({cwd:shallow,ref:head,version:VERSION}),/Complete authority history required/);
+});
+for(const file of [FILE,POLICY,'release/receipts/4.36.7.json']){
+ for(const operation of ['edit','delete','mode'])test(`rejects ${operation} and restoration of ${file} in history`,t=>{
+  const f=fixture(t),s=selection(),prior='{"fixture":true}\n';
+  s.source.previousReceiptSha256=createHash('sha256').update(prior).digest('hex');
+  f.pair(s);f.write('release/receipts/4.36.7.json',prior);const base=f.commit();
+  const original=fs.readFileSync(path.join(f.cwd,file),'utf8');
+  if(operation==='delete')fs.unlinkSync(path.join(f.cwd,file));
+  else if(operation==='mode')fs.chmodSync(path.join(f.cwd,file),0o755);
+  else f.write(file,original+' ');
+  f.commit();f.write(file,original);fs.chmodSync(path.join(f.cwd,file),0o644);
+  const head=f.commit();
+  assert.throws(()=>readQualifiedMirror({cwd:f.cwd,ref:head,version:VERSION}),/authority|introducing/i);
+  if(file!== 'release/receipts/4.36.7.json')
+   assert.throws(()=>validateSelectionDelta({cwd:f.cwd,base,head}),/authority|introducing/i);
+ });
+}
+for(const operation of ['edit','delete'])test(`rejects merge-only ${operation} and restoration of existing authority`,t=>{
+ const f=fixture(t);f.pair();const base=f.commit(),main=f.git('branch','--show-current');
+ const original=fs.readFileSync(path.join(f.cwd,FILE),'utf8');
+ f.git('checkout','-qb','topic');f.write('topic','topic');f.commit();
+ f.git('checkout','-q',main);f.write('main','main');f.commit();
+ f.git('merge','--no-ff','--no-commit','topic');
+ if(operation==='delete')fs.unlinkSync(path.join(f.cwd,FILE));else f.write(FILE,original+' ');
+ f.commit();f.write(FILE,original);const head=f.commit();
+ assert.throws(()=>validateSelectionDelta({cwd:f.cwd,base,head}),/authority|introducing/i);
+});
+test('rejects authority introduced and removed entirely in a PR',t=>{
+ const f=fixture(t);f.pair();f.commit();
+ fs.unlinkSync(path.join(f.cwd,FILE));fs.unlinkSync(path.join(f.cwd,POLICY));
+ assert.throws(()=>validateSelectionDelta({cwd:f.cwd,base:f.base,head:f.commit()}),/authority/i);
+});
+test('rejects merge-only and independent authority introductions',t=>{
+ for(const independent of [false,true]){
+  const f=fixture(t),main=f.git('branch','--show-current');
+  f.git('checkout','-qb','topic');if(independent)f.pair();f.write('topic','topic');f.commit();
+  f.git('checkout','-q',main);if(independent)f.pair();f.write('main','main');f.commit();
+  f.git('merge','--no-ff','--no-commit','topic');
+  if(!independent)f.pair();
+  const head=f.commit();
+  assert.throws(()=>validateSelectionDelta({cwd:f.cwd,base:f.base,head}),/authority|introducing/i);
+ }
+});
+test('rejects a conflicting merge resolved to the original authority',t=>{
+ const f=fixture(t);f.pair();const base=f.commit(),main=f.git('branch','--show-current');
+ const original=fs.readFileSync(path.join(f.cwd,FILE),'utf8');
+ f.git('checkout','-qb','topic');f.write(FILE,original+' ');f.commit();
+ f.git('checkout','-q',main);f.write(FILE,original+'\n');f.commit();
+ const merge=spawnSync('git',['merge','--no-ff','--no-commit','topic'],{cwd:f.cwd,encoding:'utf8'});
+ assert.notEqual(merge.status,0);
+ f.write(FILE,original);const head=f.commit();
+ assert.throws(()=>validateSelectionDelta({cwd:f.cwd,base,head}),/authority|introducing/i);
 });
 test('standard dispatch selection binds only public package bytes and predecessor receipt',t=>{
  const f=fixture(t),s=standardSelection(),prior='{"fixture":true}\n';
