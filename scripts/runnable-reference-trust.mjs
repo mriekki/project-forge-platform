@@ -65,6 +65,47 @@ function advances(a,b){
   for(let i=0;i<3;i++)if(x[i]!==y[i])return x[i]>y[i];
   return false;
 }
+export function verifyGrantQualificationBinding({envelope,grantSha256,request,binding,sourceTree,
+  runId,runAttempt,manifestSha256,candidateSha256,predecessorRevision}){
+  // Inputs other than the envelope must come from independently authenticated observations.
+  fields(request,['schemaVersion','exactSourceSha','previousVersion','previousReceiptSha256',
+    'previousPlatformCommit','targetVersion','bindingSha256']);
+  need(request.schemaVersion===2&&exact(request.exactSourceSha,SHA)&&exact(request.previousPlatformCommit,SHA)&&
+    exact(request.previousReceiptSha256,DIGEST)&&advances(request.targetVersion,request.previousVersion)&&
+    (request.previousVersion==='4.36.0'||advances(request.previousVersion,'4.36.0'))&&
+    request.bindingSha256===bindingDigest(binding)&&exact(grantSha256,DIGEST)&&exact(sourceTree,SHA)&&
+    [runId,runAttempt].every(positive)&&[manifestSha256,candidateSha256].every(x=>exact(x,DIGEST))&&
+    exact(predecessorRevision,SHA),'Invalid independently observed qualification facts');
+  fields(envelope,['proof','bound','boundSha256']);
+  const proof=envelope.proof;
+  fields(proof,['schemaVersion','kind','sourceCommit','previousVersion','previousReceiptSha256',
+    'version','manifestSha256','candidateSha256','changedComponents','components','reproducibleArchive',
+    'disposableAllComponents','disposableGeneratedConsumers','previousAcceptanceAuthenticatedHere',
+    'releaseAuthorized','published','productionAuthorized','sourceOwnershipTransferred',
+    'installedLocalHttpsVolumeProof','runnableReference']);
+  need(proof.schemaVersion===1&&proof.kind==='project-forge-offline-native-successor-proof'&&
+    proof.sourceCommit===request.exactSourceSha&&proof.previousVersion===request.previousVersion&&
+    proof.previousReceiptSha256===request.previousReceiptSha256&&proof.version===request.targetVersion&&
+    proof.manifestSha256===manifestSha256&&proof.candidateSha256===candidateSha256&&
+    Array.isArray(proof.changedComponents)&&proof.components&&typeof proof.components==='object'&&
+    !Array.isArray(proof.components)&&
+    ['reproducibleArchive','disposableAllComponents','disposableGeneratedConsumers'].every(k=>proof[k]===true)&&
+    ['previousAcceptanceAuthenticatedHere','releaseAuthorized','published','productionAuthorized',
+      'sourceOwnershipTransferred'].every(k=>proof[k]===false)&&
+    proof.installedLocalHttpsVolumeProof===(proof.changedComponents.includes('deployment')?'passed':'not-required')&&
+    equal(proof.runnableReference,{predecessorBootstrapRevision:predecessorRevision,
+      successorBootstrapRevision:binding.originalCommit,successorBootstrapTree:binding.originalTree,
+      profiles:PROFILES,managedUpdateRoundTrip:true,referenceAccepted:false,
+      nativeWorkstationAccepted:false,realGoogleAccepted:false}),
+    'Qualified proof differs from authenticated observations');
+  const proofSha256=createHash('sha256').update(canonical(proof),'ascii').digest('hex');
+  const bound={schemaVersion:3,grantSha256,requestSha256:referenceDigest('request',request),
+    bindingSha256:request.bindingSha256,sourceTree,workflowRunId:runId,runAttempt,
+    manifestSha256,candidateSha256,proofSha256,predecessorBootstrapRevision:predecessorRevision};
+  const boundSha256=createHash('sha256').update('project-forge-grant-qualification-v3\n'+canonical(bound),'ascii').digest('hex');
+  need(equal(envelope.bound,bound)&&envelope.boundSha256===boundSha256,'Grant qualification binding differs');
+  return Object.freeze({boundSha256,sourceEvidenceAuthenticatedHere:false,releaseAuthorized:false});
+}
 export function validatePublicReferenceSelection(s){
   fields(s,[...SOURCE_FIELDS,'schemaVersion','runnableEvidenceSha256']);
   need(s.schemaVersion===2&&exact(s.sourceCommit,SHA)&&positive(s.workflowRunId)&&positive(s.runAttempt)&&

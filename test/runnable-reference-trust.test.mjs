@@ -9,7 +9,8 @@ import {reviewedPublicationRoute,resolveSuccessorPublication,verifyAdmissionWitn
 import {claimAuthorization,validateUnusedAuthorization} from '../scripts/native-successor-authorization.mjs';
 import assert from 'node:assert/strict';
 import {referenceDigest,bindingDigest,reviewProjection,expectedReferenceProof,resolveRunnablePreview,
-  validateReviewedPublicationSelection,runnableAuthorizationProjection,referenceProofFields,reviewedHarnessFields,verifyPrivateProjection,previewEvidenceDigest} from '../scripts/runnable-reference-trust.mjs';
+  validateReviewedPublicationSelection,runnableAuthorizationProjection,referenceProofFields,reviewedHarnessFields,verifyPrivateProjection,previewEvidenceDigest,
+  verifyGrantQualificationBinding} from '../scripts/runnable-reference-trust.mjs';
 
 const sha='a'.repeat(40),tree='b'.repeat(40),digest='c'.repeat(64);
 function fixture(){
@@ -29,6 +30,34 @@ function fixture(){
 test('restricted canonical digest matches fixed cross-language vector',()=>{
  assert.equal(referenceDigest('request',{z:'a',a:[1,true]}),
    'eeadebc456d5c032aced529dfb6d706dcdb10f23a8ee770bca15c15d1746b8d1');
+});
+test('grant qualification binding requires independently observed facts and complete proof bytes',()=>{
+ const {review,proof:reference}=fixture();
+ const proof={schemaVersion:1,kind:'project-forge-offline-native-successor-proof',sourceCommit:sha,
+  previousVersion:'4.36.7',previousReceiptSha256:digest,version:'4.36.8',manifestSha256:digest,
+  candidateSha256:digest,changedComponents:[],components:{},reproducibleArchive:true,
+  disposableAllComponents:true,disposableGeneratedConsumers:true,previousAcceptanceAuthenticatedHere:false,
+  releaseAuthorized:false,published:false,productionAuthorized:false,sourceOwnershipTransferred:false,
+  installedLocalHttpsVolumeProof:'not-required',runnableReference:reference};
+ const canonical=x=>Array.isArray(x)?'['+x.map(canonical).join(',')+']':
+  x&&typeof x==='object'?'{'+Object.keys(x).sort().map(k=>JSON.stringify(k)+':'+canonical(x[k])).join(',')+'}':
+  JSON.stringify(x);
+ const hash=x=>createHash('sha256').update(x,'ascii').digest('hex');
+ const bound={schemaVersion:3,grantSha256:digest,requestSha256:referenceDigest('request',review.request),
+  bindingSha256:review.request.bindingSha256,sourceTree:tree,workflowRunId:24,runAttempt:1,
+  manifestSha256:digest,candidateSha256:digest,proofSha256:hash(canonical(proof)),
+  predecessorBootstrapRevision:sha};
+ const envelope={proof,bound,boundSha256:hash('project-forge-grant-qualification-v3\n'+canonical(bound))};
+ const input={envelope,grantSha256:digest,request:review.request,binding:review.binding,sourceTree:tree,
+  runId:24,runAttempt:1,manifestSha256:digest,candidateSha256:digest,predecessorRevision:sha};
+ assert.equal(verifyGrantQualificationBinding(input).releaseAuthorized,false);
+ for(const mutate of [
+  x=>x.grantSha256='f'.repeat(64),x=>x.sourceTree='f'.repeat(40),x=>x.runAttempt=2,
+  x=>x.envelope.proof.components.changed=true,x=>x.envelope.proof.published=true,
+  x=>x.envelope.proof.schemaVersion=true,x=>x.envelope.proof.changedComponents={},
+  x=>x.envelope.bound.proofSha256='f'.repeat(64),x=>x.envelope.boundSha256='f'.repeat(64),
+  x=>x.request.bindingSha256='f'.repeat(64),x=>x.envelope.extra=true
+ ]){const changed=structuredClone(input);mutate(changed);assert.throws(()=>verifyGrantQualificationBinding(changed));}
 });
 test('v3 typed owner-comment binding shares its digest and rejects legacy or malformed evidence',()=>{
  const binding={bindingSchemaVersion:3,originalRepositoryId:11,originalOwnerId:12,reviewId:13,
