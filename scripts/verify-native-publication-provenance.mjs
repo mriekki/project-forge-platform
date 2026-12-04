@@ -40,9 +40,11 @@ function envelope(bundle){
 export function expectedProvenance({receipt,registry,archive,attestations,times}){
  validateNativeReceipt(receipt);
  const version=receipt.package.version,source=receipt.platformSource,runId=receipt.publication.workflowRunId;
+ const eventName=receipt.schemaVersion===3?'workflow_dispatch':'issues';
  need(Buffer.isBuffer(archive)&&archive.length>0&&archive.length<=32*1024*1024&&
  hash('sha256',archive)===receipt.artifact.releaseCandidateSha256&&hash('sha1',archive)===receipt.artifact.registryShasum&&
  registry?.name===PKG&&registry.version===version&&registry.dist?.shasum===hash('sha1',archive)&&
+ (receipt.schemaVersion!==3||registry.dist?.integrity===receipt.artifact.registryIntegrity)&&
  registry.dist?.integrity==='sha512-'+hash('sha512',archive,'base64'),'Exact registry subject bytes differ');
  const time=times?.[version];
  need(exact(time,/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{3})?Z$/)&&
@@ -59,7 +61,7 @@ export function expectedProvenance({receipt,registry,archive,attestations,times}
  const definition=statement.predicate?.buildDefinition,detail=statement.predicate?.runDetails;
  need(definition?.buildType==='https://slsa-framework.github.io/github-actions-buildtypes/workflow/v1'&&
  equal(definition.externalParameters?.workflow,{ref:'refs/heads/main',repository:REPO,path:WORKFLOW})&&
- equal(definition.internalParameters?.github,{event_name:'issues',repository_id:String(REPOSITORY_ID),repository_owner_id:String(OWNER_ID)})&&
+ equal(definition.internalParameters?.github,{event_name:eventName,repository_id:String(REPOSITORY_ID),repository_owner_id:String(OWNER_ID)})&&
  equal(definition.resolvedDependencies,[{uri:'git+'+REPO+'@refs/heads/main',digest:{gitCommit:source}}])&&
  detail?.builder?.id==='https://github.com/actions/runner/github-hosted','Signed workflow or source identity differs');
  const prefix=REPO+'/actions/runs/'+runId+'/attempts/';
@@ -84,7 +86,7 @@ export function expectedProvenance({receipt,registry,archive,attestations,times}
  };
  const certificateOIDs=Object.fromEntries(Object.entries({
   9:SIGNER,10:source,11:'github-hosted',12:REPO,13:source,14:'refs/heads/main',
-  15:String(REPOSITORY_ID),17:String(OWNER_ID),18:SIGNER,19:source,20:'issues',21:invocation,22:'public'
+  15:String(REPOSITORY_ID),17:String(OWNER_ID),18:SIGNER,19:source,20:eventName,21:invocation,22:'public'
  }).map(([k,v])=>[OID+k,derUTF8(v)]));
  const options={certificateIssuer:ISSUER,
  certificateIdentityURI:'^'+SIGNER.replace(/[.*+?^${}()|[\]\\]/g,'\\$&')+'$',
@@ -92,25 +94,31 @@ export function expectedProvenance({receipt,registry,archive,attestations,times}
  return {bundle,options,runId,attempt,logIndex,source,version,invocation};
 }
 export function verifyPublicationRun({receipt,identity,run,jobs,log}){
+ const dispatch=receipt.schemaVersion===3;
+ const eventName=dispatch?'workflow_dispatch':'issues';
  need(run?.id===identity.runId&&run.run_attempt===identity.attempt&&run.workflow_id===WORKFLOW_ID&&
- run.head_sha===receipt.platformSource&&run.head_branch==='main'&&run.path===WORKFLOW&&run.event==='issues'&&
+ run.head_sha===receipt.platformSource&&run.head_branch==='main'&&run.path===WORKFLOW&&run.event===eventName&&
  run.status==='completed'&&run.repository?.id===REPOSITORY_ID&&run.head_repository?.id===REPOSITORY_ID&&
- run.actor?.id===OWNER_ID&&run.triggering_actor?.id===OWNER_ID,'Historical publication run identity differs');
- need(Array.isArray(jobs?.jobs)&&jobs.total_count===jobs.jobs.length,'Incomplete historical publication job inventory');
- const first=receipt.package.version==='4.36.0',name=first?'native-publish':'native-successor-publish';
+ run.actor?.id===OWNER_ID&&run.triggering_actor?.id===OWNER_ID,'Publication run identity differs');
+ need(Array.isArray(jobs?.jobs)&&jobs.total_count===jobs.jobs.length,'Incomplete publication job inventory');
+ const first=receipt.package.version==='4.36.0';
+ const name=first?'native-publish':dispatch?'native-dispatch-publish':'native-successor-publish';
  const stepName=first?'Publish verified native archive with existing npm trusted publisher':
+ dispatch?'Publish exact mirror through existing npm OIDC trusted publisher':
  'Publish exact successor archive through existing trusted publisher';
  const matches=jobs.jobs.filter(j=>j.name===name);
  need(matches.length===1,'Exact historical trusted-publisher job required');
  const j=matches[0];
  need(positive(j.id)&&j.run_id===run.id&&j.run_attempt===identity.attempt&&j.head_sha===receipt.platformSource&&
- j.head_branch==='main'&&j.status==='completed','Historical publication job differs');
+ j.head_branch==='main'&&j.status==='completed','Publication job differs');
  const step=j.steps?.filter(s=>s.name===stepName);
  need(step?.length===1&&step[0].status==='completed'&&step[0].conclusion==='success','Actual publish step did not succeed');
- const marker=(first?'NATIVE_PUBLISHED_PROVENANCE_URL=':'NATIVE_SUCCESSOR_PUBLISHED_PROVENANCE_URL=')+receipt.publication.provenance.transparencyLogUrl;
- need(typeof log==='string'&&Buffer.byteLength(log)<=16*1024*1024&&
- log.split(/\r?\n/).map(x=>x.replace(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z /,'')).filter(x=>x===marker).length===1,
- 'Actual original publish log does not bind signed transparency URL');
+ if(!dispatch){
+  const marker=(first?'NATIVE_PUBLISHED_PROVENANCE_URL=':'NATIVE_SUCCESSOR_PUBLISHED_PROVENANCE_URL=')+receipt.publication.provenance.transparencyLogUrl;
+  need(typeof log==='string'&&Buffer.byteLength(log)<=16*1024*1024&&
+   log.split(/\r?\n/).map(x=>x.replace(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z /,'')).filter(x=>x===marker).length===1,
+  'Actual original publish log does not bind signed transparency URL');
+ }
  return j.id;
 }
 export function verifySinglePackageLock({lock,receipt,registry}){
@@ -159,7 +167,8 @@ export async function qualifyPriorProvenance({receipt,registry,archive,times,loc
  const prefix='/repos/mriekki/project-forge-platform/actions/runs/'+identity.runId;
  const run=JSON.parse(api(prefix+'/attempts/'+identity.attempt));
  const jobs=JSON.parse(api(prefix+'/attempts/'+identity.attempt+'/jobs?per_page=100'));
- const name=identity.version==='4.36.0'?'native-publish':'native-successor-publish';
+ const name=receipt.schemaVersion===3?'native-dispatch-publish':
+  identity.version==='4.36.0'?'native-publish':'native-successor-publish';
  const row=jobs.jobs?.filter(j=>j.name===name);
  need(row?.length===1&&positive(row[0].id),'Exact original publication log missing');
  verifyPublicationRun({receipt,identity,run,jobs,log:api('/repos/mriekki/project-forge-platform/actions/jobs/'+row[0].id+'/logs',true)});

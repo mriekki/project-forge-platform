@@ -2,11 +2,11 @@
 
 `@mriekki/project-forge` is the public npm distribution assembled from exact accepted revisions of private canonical Project Forge component sources.
 
-Release preparation and npm publication are automated. A Developer may authorize the release either granularly or with one explicit bounded end-to-end release authorization. Public package metadata records logical component IDs and opaque exact revisions; private source repository locations remain protected configuration.
+The native release path uses the Source-owned assembler, a verified public distribution mirror, existing Platform CI, and npm trusted publishing through GitHub OIDC. After ordinary development acceptance, the repository owner authorizes publication once by dispatching the existing workflow with the exact version and Platform commit. Public package metadata records logical component IDs and opaque exact revisions; private source repository locations are not part of public release evidence.
 
 ## Native release transition (4.36.0 onward)
 
-The first stable native-source release, 4.36.0, is published, verified and stable-aligned. The former multi-repository cloud preparation workflow now refuses execution before credentials or release-branch writes; legacy new publication is disabled. Do not invoke the legacy local preparation script for a new release either. The legacy cloud/local instructions below are retained only as historical reference until the repeatable native release workflow is qualified. The exact 4.36.0 native publisher is version-specific, not authority for subsequent versions. For a new release, report `NATIVE RELEASE QUALIFICATION REQUIRED` and use the reviewed native-source selection, qualification and independent public rebuild process; do not stage a new version with the historical path. Existing publication identity and receipt history remain intact. No consumer update or Production deployment is implied.
+The native path is the current path for new releases. Use the reviewed native-source selection and reproducibly verified public mirror. The historical cloud/local preparation procedures below do not authorize or prepare a new native-source release. Preserve existing publication identity and receipt history. Publishing does not update consumers or authorize Production deployment.
 
 ## Historical operator workflow
 
@@ -60,7 +60,9 @@ A valid receipt supplies the exact published Platform source and historical rele
 
 If a receipt exists but is invalid or conflicts with registry/source facts, fail closed. Do not silently ignore it and reconstruct a different history from Actions.
 
-## Two first-class preparation modes
+## Historical preparation modes
+
+The following cloud/local procedures describe the retired pre-native preparation route. They are retained for historical context only and must not be used to prepare a new native-source release.
 
 Release preparation supports both cloud and local execution. They are alternative ways to supply the same deterministic scripts with exact accepted component sources; neither weakens source or publication verification.
 
@@ -157,7 +159,7 @@ Release receipts are append-only historical publication evidence stored under `r
 
 Receipts do **not** replace mutable current-state authorities. Current package/component selection remains owned by `package.json`, `assets/components.json`, and `chatgpt/current.json`. Receipts must not contain private source-repository names, credentials, secrets, consumer data, environment bindings, or deployment state.
 
-Workflow/run IDs in receipts are traceability references only. The durable facts remain usable after those Actions records expire under retention. Existing valid receipts are not silently rewritten in normal operation; a conflict is a release-evidence defect that must be resolved explicitly.
+New native publications use receipt schema v3. It records public Platform CI and package/publication facts, public component revision IDs, and the predecessor receipt digest; it omits private Source commit, qualification-event, Source workflow/run, and issue identifiers. Existing v1/v2 receipts remain readable and unchanged. Historical run IDs already present in those receipts are traceability references only. Existing valid receipts are not silently rewritten; a conflict is a release-evidence defect that must be resolved explicitly.
 
 ## Privacy-safe component provenance
 
@@ -170,7 +172,9 @@ Workflow/run IDs in receipts are traceability references only. The durable facts
 
 It must not publish private source repository identities. New consumer baselines use schema v2 with the same logical-ID + opaque-revision model. Package runtime remains backward-compatible with schema v1 baselines so an existing Project can upgrade in place; the next successful apply rewrites its package provenance as schema v2 without changing clean managed files solely for the migration.
 
-## Deterministic package-update preparation
+## Historical package-update preparation
+
+The following preparation details describe the retired pre-native package update path. They do not apply to a new native-source release.
 
 Both preparation modes ultimately run `scripts/prepare-package-update.mjs` against exact canonical source checkouts. The script refuses Platform `main`, requires clean exact component `origin/main` checkouts, validates canonical descriptors, and updates only:
 
@@ -193,16 +197,16 @@ Release need is the union of accepted component changes and Platform-owned npm p
 
 The exact published Platform baseline should be taken from the validated receipt for npm latest when one exists. Historical Actions runs are only the legacy fallback for versions without receipts.
 
-## Protected source-repository mappings
+## Historical protected source-repository mappings
 
-Cloud preparation and publication resolve private source locations only from protected Actions secrets on Project Forge Platform:
+The retired cloud preparation and publication workflows resolved private source locations from protected Actions secrets on Project Forge Platform:
 
 ```text
 CORE_SOURCE_REPOSITORY
 DEPLOYMENT_SOURCE_REPOSITORY
 ```
 
-Values are exact `owner/repository` mappings. Do not print them, commit them, place them in public package metadata or durable receipts, or include them in cloud release request issues. Workflows validate their shape, mask resolved values in logs, and use `PROJECT_FORGE_SOURCE_TOKEN` only for read access to exact private sources needed by the release. The source token does not need private Actions API access; live changed-component CI evidence is resolved through the cloud agent's GitHub connection before the request is created.
+These settings are not used by the current native dispatch publication path. Do not change them as part of a routine native release. If a legacy workflow still needs them, preserve their existing least-privilege configuration and never expose their values in logs or public evidence.
 
 ## Trusted Publishing
 
@@ -226,40 +230,11 @@ npm trust list @mriekki/project-forge --json
 
 If npm returns `EOTP`, complete the browser authorization locally. Never paste or store its one-time URL or OTP in chat, repository files, or CI.
 
-## Exact release authorization
+## Exact publication authorization
 
-Project Forge has two operator modes.
+Complete ordinary development acceptance first: merge the reviewed mirror change and verify successful post-merge Platform CI, package tests, confidentiality, compatibility, and exact candidate integrity. The repository owner then personally dispatches the existing workflow with the exact selected package version and exact current Platform `main` commit. This is the single publication authorization; do not create an issue-based publication request, per-release reviewer attestation, or protected-configuration change.
 
-### End-to-end release authorization
-
-One explicit Developer approval to release/publish the full kit end-to-end authorizes the cloud agent to continue through the release-PR merge, exact npm publication, durable receipt, stable-alignment PR, and alignment merge without repeated permission prompts, provided every step remains inside the same reviewed release scope and all required checks are green.
-
-This is an authorization shortcut, not a verification shortcut. Before each consequential transition the cloud agent still re-reads the exact PR head/source state and fails closed on changed evidence.
-
-### Granular authorization
-
-If the Developer authorizes only preparation or one particular action, retain separate merge/publication/alignment gates. Do not broaden a narrow instruction into end-to-end authorization.
-
-## Publication request
-
-After the merged exact Platform `main` commit passes post-merge CI and the target npm version is confirmed unused, the preferred cloud trigger is an owner-authored issue titled exactly:
-
-```text
-[project-forge-publish] <version>
-```
-
-with body:
-
-```json
-{
-  "version": "<version>",
-  "sourceCommit": "<exact-current-platform-main-sha>"
-}
-```
-
-The publication workflow ignores issue-triggered requests not authored by the repository owner and independently verifies the exact request schema/title, current `main`, package version, and successful post-merge CI before publish.
-
-For administrative/manual fallback, the equivalent dispatch is:
+The dispatch is:
 
 ```powershell
 gh workflow run npm-publish.yml --ref main `
@@ -267,30 +242,24 @@ gh workflow run npm-publish.yml --ref main `
   -f source_commit=<exact-main-sha>
 ```
 
-No second `npm-production` Environment reviewer is required after the Developer has already supplied the bounded publication or end-to-end release authorization.
-
 ## Publication workflow behavior
 
 `.github/workflows/npm-publish.yml`:
 
-1. accepts either exact `workflow_dispatch` inputs or an owner-authored `[project-forge-publish] <version>` issue;
-2. validates the request shape and exact semantic version/source SHA;
-3. checks out `main`, verifies the authorized SHA is still current `origin/main`, and verifies package version;
-4. verifies successful exact post-merge Platform CI for that source;
-5. refuses an already-published version;
-6. resolves exact component revisions from schema-v2 `assets/components.json`;
-7. resolves private component source locations from protected source-repository mappings and masks them;
-8. checks out each exact component revision with read-only source credentials;
-9. runs `scripts/prepare-release.mjs` and verifies the release manifest;
-10. publishes the exact tarball with OIDC and signed provenance;
-11. verifies registry version/integrity/shasum with bounded retry;
-12. runs a neutral-directory `npx` smoke check;
-13. records machine-readable publication evidence; and
-14. for issue-triggered publication, persists that evidence on the request and closes it only after successful verification.
+1. accepts only the owner-authorized `workflow_dispatch` on public Platform `main`;
+2. binds the input commit to both the workflow run SHA and current `main`;
+3. validates the exact package version, privacy-safe native selection, candidate archive digest, predecessor receipt, and successful exact post-merge Platform CI;
+4. confirms the target version is unused and npm latest still matches the selected predecessor;
+5. independently repacks and verifies the public distribution mirror before granting OIDC to the isolated publication job;
+6. publishes the exact candidate with existing npm OIDC trusted publishing;
+7. verifies registry package bytes, version, integrity and shasum, signed npm provenance, and a neutral-directory `npx` smoke check; and
+8. generates a strict v3 receipt artifact for ordinary receipt-only PR integration.
 
 If a pre-publication step fails, npm is not published. If publication succeeds but post-publish verification fails, report the published state accurately and never republish the same version.
 
 After successful verification, capture the receipt facts before aligning the stable public package pointer. The receipt is the durable repository-owned evidence; the workflow run/request evidence remains useful operational detail while retained, but future release decisions must not depend on Actions retention.
+
+If publication succeeds but verification or receipt creation fails, do not retry publication. From current public `main`, the owner may dispatch the same workflow with `mode=verify`, the exact same version, the original publication source commit, original successful publisher run ID, and signed Sigstore transparency-log URL. Recovery checks the original commit's immutable selection, mirror and CI; requires the exact package to remain npm latest; validates the registry archive and signed provenance against the original `workflow_dispatch` run; and produces the v3 receipt from that original commit without OIDC permission in the verifier job.
 
 ## Public ChatGPT contract alignment
 

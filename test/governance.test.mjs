@@ -87,11 +87,13 @@ test('npm publication is owner-authorized, exact-source, CI-gated, and OIDC publ
 test('Platform governance documentation keeps admin controls narrow without duplicate publication approval', () => {
   const doc = fs.readFileSync(path.join(ROOT, 'docs', 'GITHUB_GOVERNANCE.md'), 'utf8');
   assert.match(doc, /CI \/ required/);
-  assert.match(doc, /\[project-forge-publish\] <version>/);
-  assert.match(doc, /single explicit end-to-end release authorization/i);
-  assert.match(doc, /independently verifies current `main` plus post-merge CI/i);
+  assert.match(doc, /repository owner personally starts .* with `workflow_dispatch`/i);
+  assert.match(doc, /single publication authorization/i);
+  assert.match(doc, /dispatch run SHA and current `main`/i);
+  assert.match(doc, /Issue-triggered jobs remain limited to verification-only recovery/i);
+  assert.match(doc, /privacy-safe v3 receipt artifact/i);
   assert.match(doc, /use no bypass actor by default/i);
-  assert.match(doc, /Neither trigger authorizes unrelated merges, Project generation, consumer updates/i);
+  assert.match(doc, /Publication does not authorize unrelated merges, stable alignment, consumer updates/i);
   assert.match(doc, /Stable Platform Health/);
   assert.doesNotMatch(doc, /required human reviewer/i);
 });

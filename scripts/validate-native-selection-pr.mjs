@@ -8,6 +8,7 @@ import {isDeepStrictEqual as equal} from 'node:util';
 import fs from 'node:fs';
 import {strictJson} from './strict-json.mjs';
 import {validateSelection,reviewedPublicationRoute} from './native-successor-publication.mjs';
+import {validateNativeReleaseSelection} from './native-dispatch-publication.mjs';
 
 const SHA=/^[0-9a-f]{40}$/;
 const VERSION=/^(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})$/;
@@ -38,11 +39,22 @@ function readPair(cwd,ref,version,{historical=false}={}){
  const policy=readObject(cwd,ref,POLICY+version+'.json');
  let referencePolicy;
  if(policy){
+  const rawSelection=parse(selection.bytes);
+  need(rawSelection.kind==='project-forge-reviewed-native-successor-selection',
+   'A publication policy is not valid for a standard dispatch selection');
   referencePolicy=parse(policy.bytes);
-  const selected=validateSelection(parse(selection.bytes),referencePolicy);
+  const selected=validateSelection(rawSelection,referencePolicy);
   need(selected.source.version===version,'Native selection/policy path/version mismatch');
+ }else if(!historical){
+  const selected=parse(selection.bytes);
+  need(selected.kind==='project-forge-native-release-selection',
+   'New selection requires exact standard dispatch metadata or matching v2 policy');
+  const packageFile=git(['show',ref+':package.json'],cwd);
+  const packageVersion=strictJson(packageFile.toString('utf8')).version;
+  const prior=readObject(cwd,ref,`release/receipts/${selected.previousVersion}.json`);
+  need(prior,'Missing selected predecessor receipt');
+  validateNativeReleaseSelection(selected,{version,packageVersion,previousReceiptBytes:prior.bytes});
  }else{
-  need(historical,'New selection requires exact matching v2 policy');
   reviewedPublicationRoute({event:{issue:{title:'[project-forge-native-successor-publish-verify] '+version}},
    version,selectionBytes:selection.bytes});
  }
@@ -50,7 +62,8 @@ function readPair(cwd,ref,version,{historical=false}={}){
 }
 export function readQualifiedMirror({cwd=process.cwd(),ref,version}){
  const pair=readPair(cwd,ref,version);
- const selected=parse(pair.selection.bytes).source;
+ const record=parse(pair.selection.bytes);
+ const selected=record.kind==='project-forge-native-release-selection' ? record : record.source;
  const prior=readObject(cwd,ref,`release/receipts/${selected.previousVersion}.json`);
  need(prior&&hash(prior.bytes)===selected.previousReceiptSha256,'Mirror predecessor receipt differs from the selection');
  return {version,candidateSha256:selected.candidateSha256};
@@ -76,16 +89,22 @@ export function validateSelectionDelta({cwd=process.cwd(),base,head}){
  for(const file of touched)need(changed.has(file),'Immutable authority history changed: '+file);
  const reports=[];
  for(const version of new Set([...changed.keys()].map(versionOf))){
-  need(changed.has(SELECTION+version+'.json')&&changed.has(POLICY+version+'.json'),'Exact paired v2 addition required');
+  need(changed.has(SELECTION+version+'.json'),'Exact new selection addition required');
   const pair=readPair(cwd,head,version);
-  reports.push({version,sha256:hash(pair.selection.bytes),policySha256:hash(pair.policy.bytes)});
+  if(pair.policy){
+   need(changed.has(POLICY+version+'.json'),'A v2 selection requires its paired policy');
+   reports.push({version,sha256:hash(pair.selection.bytes),policySha256:hash(pair.policy.bytes)});
+  }else{
+   need(!changed.has(POLICY+version+'.json'),'Standard dispatch selection must not add a policy');
+   reports.push({version,sha256:hash(pair.selection.bytes)});
+  }
  }
  return reports;
 }
 export function verifyPublicationAuthority({cwd=process.cwd(),head,approved,request}){
  need(SHA.test(head)&&SHA.test(approved)&&git(['rev-parse','HEAD'],cwd).toString().trim()===head,'Exact current checkout required');
- need(request?.platformCommit===approved&&VERSION.test(request.version)&&['publish','verify'].includes(request.mode),'Exact approved publication commit required');
- need(request.mode==='verify'||head===approved,'Publish must use approved current main');
+ need(request?.platformCommit===approved&&VERSION.test(request.version)&&request.mode==='verify',
+  'Only exact verification-only recovery is accepted here');
  git(['merge-base','--is-ancestor',approved,head],cwd);
  const historical=request.mode==='verify'&&request.referencePolicy===undefined;
  const original=readPair(cwd,approved,request.version,{historical});
@@ -94,7 +113,6 @@ export function verifyPublicationAuthority({cwd=process.cwd(),head,approved,requ
   original.policy?.oid===current.policy?.oid&&original.policy?.introducer===current.policy?.introducer,'Approved authority changed');
  need(hash(current.selection.bytes)===request.selectionSha256&&equal(parse(current.selection.bytes),request.selection)&&
   equal(current.referencePolicy,request.referencePolicy),'Exact request selection/policy differs');
- need(request.mode==='verify'||current.policy!==undefined,'Fresh publication requires v2 policy');
  return true;
 }
 if(process.argv[1]&&import.meta.url===pathToFileURL(process.argv[1]).href){

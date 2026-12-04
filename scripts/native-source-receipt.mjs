@@ -1,10 +1,4 @@
-/**
- * Dormant v2 native-source receipt contract.
- *
- * A structural parser/constructor and comparison of independently observed
- * facts. This module is NOT the existing publication/receipt/descriptor path,
- * does not authenticate claims, access a registry, or authorize writes.
- */
+/** Strict native-source receipt contracts for historical v2 and privacy-safe v3. */
 import { isDeepStrictEqual } from 'node:util';
 const PKG = '@mriekki/project-forge';
 const COMPONENTS = ['authentication', 'core', 'deployment', 'feedback', 'release-notes'];
@@ -14,6 +8,7 @@ const SHA40 = /^[0-9a-f]{40}$/;
 const SHA256 = /^[0-9a-f]{64}$/;
 const SEMVER = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
 const SIGSTORE = /^https:\/\/search\.sigstore\.dev\/\?logIndex=[0-9]+$/;
+const INTEGRITY = /^sha512-[A-Za-z0-9+/]{86}==$/;
 const EVENTS = new Set(['workflow_dispatch', 'issues']);
 const obj = x => x !== null && typeof x === 'object' && !Array.isArray(x);
 function check(x, message) {
@@ -47,10 +42,14 @@ function componentRecords(records) {
     if (cid === 'core') version(x.version);
   }
 }
-function artifact(x) {
-  fields(x, ['releaseCandidateSha256', 'registryShasum'], 'artifact');
+function artifact(x, schemaVersion = 2) {
+  fields(x, schemaVersion === 3
+    ? ['releaseCandidateSha256', 'registryShasum', 'registryIntegrity']
+    : ['releaseCandidateSha256', 'registryShasum'], 'artifact');
   check(exact(x.releaseCandidateSha256, SHA256) && exact(x.registryShasum, SHA40),
     'Invalid artifact identity');
+  if (schemaVersion === 3) check(exact(x.registryIntegrity, INTEGRITY),
+    'Invalid registry integrity');
 }
 function publication(x) {
   fields(x, ['publishedAt', 'workflowRunId', 'publisher', 'registryIdentity',
@@ -93,6 +92,9 @@ function validateReleaseIdentity(receipt, expectedVersion) {
 }
 
 export function validateNativeReceipt(receipt, expectedVersion) {
+  if (receipt?.schemaVersion === 3) {
+    return validateNativeReceiptV3(receipt, expectedVersion);
+  }
   fields(receipt, ['schemaVersion','kind','package','platformSource','source','components',
     'artifact','publication','ci'], 'native receipt');
   check(receipt.schemaVersion === 2 && receipt.kind === 'project-forge-native-source-release',
@@ -101,6 +103,43 @@ export function validateNativeReceipt(receipt, expectedVersion) {
   artifact(receipt.artifact);
   publication(receipt.publication);
   return receipt;
+}
+
+function validateNativeReceiptV3(receipt, expectedVersion) {
+  fields(receipt, ['schemaVersion','kind','package','platformSource','source','components',
+    'artifact','publication','ci'], 'native v3 receipt');
+  check(receipt.schemaVersion === 3 && receipt.kind === 'project-forge-native-source-release',
+    'Unsupported native receipt schema or kind');
+  fields(receipt.package, ['name','version'], 'package');
+  check(receipt.package.name === PKG, 'Wrong package');
+  version(receipt.package.version);
+  check(expectedVersion === undefined || expectedVersion === receipt.package.version,
+    'Receipt version differs from selection');
+  check(exact(receipt.platformSource, SHA40), 'Exact public Platform source required');
+  fields(receipt.source, ['previousVersion','previousReceiptSha256'], 'native v3 source');
+  check(exact(receipt.source.previousReceiptSha256, SHA256) &&
+    advances(receipt.package.version, receipt.source.previousVersion),
+  'Invalid predecessor identity');
+  fields(receipt.components, COMPONENTS, 'component inventory');
+  for (const cid of COMPONENTS) {
+    const component = receipt.components[cid];
+    fields(component, cid === 'core' ? ['revision','version'] : ['revision'], 'component');
+    check(exact(component.revision, SHA40), 'Invalid public component revision');
+    if (cid === 'core') version(component.version);
+  }
+  artifact(receipt.artifact, 3);
+  publication(receipt.publication);
+  fields(receipt.ci, ['platformMain'], 'public CI evidence');
+  ciEvidence(receipt.ci.platformMain);
+  return receipt;
+}
+
+export function constructNativeReceiptV3(facts) {
+  fields(facts, ['package','platformSource','source','components','artifact','publication','ci'],
+    'native v3 fact record');
+  return validateNativeReceipt({
+    schemaVersion: 3, kind: 'project-forge-native-source-release', ...structuredClone(facts)
+  });
 }
 
 // Explicit construction from a complete fact record, not a signing or
@@ -186,7 +225,7 @@ export function classifyNativeRecovery({expectedReceipt, registry, existingRecei
   } else {
     check(registry.status === 'present', 'Unknown registry status');
     fields(registry.package, ['name','version'], 'registry package');
-    artifact(registry.artifact);
+    artifact(registry.artifact, expectedReceipt.schemaVersion);
     if (!isDeepStrictEqual(registry.package, expectedReceipt.package) ||
         !isDeepStrictEqual(registry.artifact, expectedReceipt.artifact)) {
       decision = 'BLOCKED_REGISTRY_CONFLICT';

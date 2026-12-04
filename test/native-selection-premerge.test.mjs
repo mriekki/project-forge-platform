@@ -15,6 +15,9 @@ const selection=()=>({schemaVersion:2,kind:'project-forge-reviewed-native-succes
  source:{schemaVersion:2,sourceCommit:sha,workflowRunId:10,runAttempt:1,previousVersion:'4.36.7',
  previousReceiptSha256:digest,version:VERSION,manifestSha256:digest,candidateSha256:digest,runnableEvidenceSha256:digest},
  preview:{platformCommit:sha,workflowId:40,runId:41,runAttempt:1,previewEvidenceSha256:digest},authorization:{issueNumber:42,issueId:43}});
+const standardSelection=(previousReceiptSha256=digest)=>({schemaVersion:2,
+ kind:'project-forge-native-release-selection',version:VERSION,previousVersion:'4.36.7',
+ previousReceiptSha256,candidateSha256:'d'.repeat(64)});
 function fixture(t){
  const cwd=fs.mkdtempSync(path.join(tmpdir(),'pf-selection-'));
  t.after(()=>fs.rmSync(cwd,{recursive:true,force:true}));
@@ -28,14 +31,15 @@ function fixture(t){
  const run=(head)=>spawnSync(process.execPath,[cli],{cwd,env:{...process.env,PR_BASE_SHA:base,PR_HEAD_SHA:head},encoding:'utf8'});
  return {cwd,git,base,write,commit,pair,run};
 }
-test('actual exact Git premerge CLI and publication gate accept matching v2 pair',t=>{
+test('actual exact Git premerge CLI and verification gate accept matching v2 pair',t=>{
  const f=fixture(t);f.pair();const head=f.commit();
  assert.equal(f.run(head).status,0);
  assert.equal(validateSelectionDelta({...f,head}).length,1);
  const bytes=fs.readFileSync(path.join(f.cwd,FILE));
- const request={mode:'publish',version:VERSION,platformCommit:head,selection:selection(),
+ const request={mode:'verify',version:VERSION,platformCommit:head,selection:selection(),
  referencePolicy:{schemaVersion:2,selection:selection()},selectionSha256:createHash('sha256').update(bytes).digest('hex')};
  assert.equal(verifyPublicationAuthority({cwd:f.cwd,head,approved:head,request}),true);
+ assert.throws(()=>verifyPublicationAuthority({cwd:f.cwd,head,approved:head,request:{...request,mode:'publish'}}));
  const scratch=path.join(f.cwd,'scratch');fs.mkdirSync(scratch);
  fs.writeFileSync(path.join(scratch,'pf-successor-publish-request.json'),JSON.stringify(request));
  const run=()=>spawnSync(process.execPath,[cli,'publication'],{cwd:f.cwd,env:{...process.env,RUNNER_TEMP:scratch,GITHUB_SHA:head},encoding:'utf8'});
@@ -44,7 +48,6 @@ test('actual exact Git premerge CLI and publication gate accept matching v2 pair
  assert.notEqual(run().status,0);
  fs.rmSync(scratch,{recursive:true});f.write('other.txt','advance');const newer=f.commit();
  assert.equal(verifyPublicationAuthority({cwd:f.cwd,head:newer,approved:head,request:{...request,mode:'verify'}}),true);
- assert.throws(()=>verifyPublicationAuthority({cwd:f.cwd,head:newer,approved:head,request}));
  f.write(POLICY,{schemaVersion:2,selection:{...selection(),authorization:{issueNumber:99,issueId:43}}});
  const changed=f.commit();
  assert.throws(()=>verifyPublicationAuthority({cwd:f.cwd,head:changed,approved:head,request:{...request,mode:'verify'}}));
@@ -81,15 +84,35 @@ test('fresh mirror uses its exact v2 pair and predecessor bytes, not a hard-code
  f.write(priorPath,prior+' ');const changed=f.commit();
  assert.throws(()=>readQualifiedMirror({cwd:f.cwd,ref:changed,version:VERSION}),/Authority file|predecessor receipt/);
 });
-test('actual publication request CLI resolves v2 policy then exact Git gate admits only that request',t=>{
+test('standard dispatch selection binds only public package bytes and predecessor receipt',t=>{
+ const f=fixture(t),s=standardSelection(),prior='{"fixture":true}\n';
+ s.previousReceiptSha256=createHash('sha256').update(prior).digest('hex');
+ f.write(FILE,s);f.write('package.json',{version:VERSION});
+ f.write('release/receipts/4.36.7.json',prior);
+ const head=f.commit();
+ assert.equal(f.run(head).status,0);
+ assert.deepEqual(readQualifiedMirror({cwd:f.cwd,ref:head,version:VERSION}),
+  {version:VERSION,candidateSha256:s.candidateSha256});
+ for(const mutate of [
+  x=>x.workflowRunId=123,
+  x=>x.issueNumber=456,
+  x=>x.sourceCommit=sha,
+  x=>x.previousReceiptSha256='0'.repeat(64)
+ ]){
+  const invalid=standardSelection();mutate(invalid);f.write(FILE,invalid);
+  assert.notEqual(f.run(f.commit()).status,0);
+ }
+});
+test('historical verification request resolves v2 policy but issue publication is refused',t=>{
  const f=fixture(t);f.pair();f.write('package.json',{version:VERSION});const head=f.commit();
  const scratch=fs.mkdtempSync(path.join(tmpdir(),'pf-request-'));t.after(()=>fs.rmSync(scratch,{recursive:true,force:true}));
  const requestCli=fileURLToPath(new URL('../scripts/native-successor-publication.mjs',import.meta.url));
  const bytes=fs.readFileSync(path.join(f.cwd,FILE));
- const body={version:VERSION,platformCommit:head,selectionSha256:createHash('sha256').update(bytes).digest('hex')};
+ const body={version:VERSION,platformCommit:head,selectionSha256:createHash('sha256').update(bytes).digest('hex'),
+  publicationRunId:456,publicationRunAttempt:1,provenanceUrl:'https://search.sigstore.dev/?logIndex=789'};
  const owner={id:12054121,login:'owner'};
  const event={action:'opened',repository:{id:1420848802,owner},sender:owner,issue:{id:100,number:101,
-  state:'open',user:owner,title:'[project-forge-native-successor-publish] '+VERSION,body:JSON.stringify(body)}};
+  state:'open',user:owner,title:'[project-forge-native-successor-publish-verify] '+VERSION,body:JSON.stringify(body)}};
  const eventPath=path.join(scratch,'event.json'),output=path.join(scratch,'output');
  const env={...process.env,RUNNER_TEMP:scratch,GITHUB_EVENT_PATH:eventPath,GITHUB_OUTPUT:output,
   GITHUB_SHA:head,GITHUB_RUN_ID:'123',GITHUB_RUN_ATTEMPT:'1',REPOSITORY_OWNER:'owner'};
@@ -100,8 +123,13 @@ test('actual publication request CLI resolves v2 policy then exact Git gate admi
  assert.equal(spawnSync(process.execPath,[cli,'publication'],{cwd:f.cwd,env,encoding:'utf8'}).status,0);
  const r=JSON.parse(fs.readFileSync(path.join(scratch,'pf-successor-publish-request.json'),'utf8'));
  assert.deepEqual(r.referencePolicy,{schemaVersion:2,selection:selection()});
- assert.equal(r.mode,'publish');
+ assert.equal(r.mode,'verify');
  fs.unlinkSync(path.join(scratch,'pf-successor-publish-request.json'));
+ const publish=structuredClone(event);
+ publish.issue.title='[project-forge-native-successor-publish] '+VERSION;
+ publish.issue.body=JSON.stringify({version:VERSION,platformCommit:head,
+  selectionSha256:createHash('sha256').update(bytes).digest('hex')});
+ assert.notEqual(invoke(publish).status,0);
  const spoof=structuredClone(event);spoof.sender.id=99;assert.notEqual(invoke(spoof).status,0);
  const wrong=structuredClone(event);wrong.issue.body=JSON.stringify({...body,selectionSha256:'0'.repeat(64)});
  assert.notEqual(invoke(wrong).status,0);
@@ -109,12 +137,14 @@ test('actual publication request CLI resolves v2 policy then exact Git gate admi
 });
 test('actual workflows enforce authority before consumption and preflight',()=>{
  const workflow=fs.readFileSync(new URL('../.github/workflows/npm-publish.yml',import.meta.url),'utf8');
- const claim=workflow.slice(workflow.indexOf('\n  native-successor-claim:'),workflow.indexOf('\n  native-successor-preflight:'));
- const pre=workflow.slice(workflow.indexOf('\n  native-successor-preflight:'),workflow.indexOf('\n  native-successor-publish:'));
- assert.ok(claim.indexOf('validate-native-selection-pr.mjs publication')>=0);
- assert.ok(claim.indexOf('validate-native-selection-pr.mjs publication')<claim.indexOf('native-successor-authorization.mjs'));
- assert.ok(pre.indexOf('validate-native-selection-pr.mjs publication')>=0);
- assert.ok(pre.indexOf('validate-native-selection-pr.mjs publication')<pre.indexOf('native-successor-publication.mjs code-paths'));
+ const pre=workflow.slice(workflow.indexOf('\n  native-successor-preflight:'),workflow.indexOf('\n  native-successor-verify:'));
+ const publish=workflow.slice(workflow.indexOf('\n  native-dispatch-publish:'),workflow.indexOf('\n  native-dispatch-verify:'));
+ assert.doesNotMatch(workflow,/native-successor-claim:|native-successor-publish:/);
+ assert.match(pre,/publish-verify/);
+ assert.doesNotMatch(pre,/native-successor-publish\] |mode == 'publish'/);
+ assert.match(publish,/id-token: write/);
+ assert.match(workflow,/native-dispatch-preflight[\s\S]*github\.actor == github\.repository_owner[\s\S]*refs\/heads\/main/);
+ assert.match(workflow,/native-dispatch-preflight[\s\S]*check-qualified-native-mirror\.mjs/);
 });
 test('exact admitted historical selection remains verification-only',t=>{
  const f=fixture(t),version='4.36.7',file='release/native-selections/'+version+'.json';

@@ -126,6 +126,7 @@ export function resolveSuccessorPublication({event,owner,platformSha,currentRunI
  const mode=title==='[project-forge-native-successor-publish] '+version?'publish':
  title==='[project-forge-native-successor-publish-verify] '+version?'verify':null;
  need(mode,'Unknown successor publication request');
+ need(mode==='verify','Issue-based new publication is retired; use owner workflow_dispatch');
  need(mode==='verify'||currentRunAttempt===1,'Publish requests cannot be rerun');
  const r=parse(event.issue.body);
  fields(r,['version','platformCommit','selectionSha256',...(mode==='verify'?['publicationRunId','publicationRunAttempt','provenanceUrl']:[])],
@@ -233,8 +234,8 @@ export function verifyRecoveryRun({request,run,jobs,log}){
  return true;
 }
 export function requireRegistryState({mode,targetStatus,latest,previousVersion,version}){
- need(mode==='publish'?targetStatus===404&&latest===previousVersion:
- mode==='verify'&&targetStatus===200&&latest===version,'Registry state does not match explicit publication/recovery mode');
+ need(mode==='verify'&&targetStatus===200&&latest===version,
+  'Historical recovery requires the exact published registry version');
 }
 export function prepareSuccessor({request,witness,priorReceiptBytes,priorArchive,priorRegistry,mirrorArchive,platformRuns}){
  const s=request.selection.source;

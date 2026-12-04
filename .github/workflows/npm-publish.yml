@@ -3,13 +3,29 @@ name: Publish npm Package
 on:
   workflow_dispatch:
     inputs:
+      mode:
+        description: Publish a new version or verify a publication that already succeeded
+        required: true
+        type: choice
+        options:
+          - publish
+          - verify
+        default: publish
       version:
         description: Exact @mriekki/project-forge version to publish
         required: true
         type: string
       source_commit:
-        description: Exact Project Forge Platform main commit authorized for publication
+        description: Exact candidate source commit (current main for publish; original publication commit for verify)
         required: true
+        type: string
+      publication_run_id:
+        description: Original successful npm publish job run ID (verify mode only)
+        required: false
+        type: string
+      provenance_url:
+        description: Original signed Sigstore transparency-log URL (verify mode only)
+        required: false
         type: string
   issues:
     types: [opened]
@@ -673,22 +689,28 @@ jobs:
           gh api --method POST "/repos/${REPOSITORY}/issues/${ISSUE_NUMBER}/comments" -F body=@"${RUNNER_TEMP}/publication-comment.md" >/dev/null
           gh api --method PATCH "/repos/${REPOSITORY}/issues/${ISSUE_NUMBER}" -f state=closed -f state_reason=completed >/dev/null
 
-  # Default-disabled repeatable successor. Only the publish job receives OIDC;
-  # verification is a separate owner request after the original run completes.
-  native-successor-claim:
+  # Standard owner-authorized publication. The selected public mirror and
+  # exact Platform main commit are checked before the isolated OIDC job.
+  native-dispatch-preflight:
     if: >-
+      github.event_name == 'workflow_dispatch' &&
       github.repository == 'mriekki/project-forge-platform' &&
-      github.ref == 'refs/heads/main' && github.event_name == 'issues' &&
-      github.event.action == 'opened' && github.run_attempt == 1 &&
-      github.event.issue.user.login == github.repository_owner &&
-      github.event.sender.login == github.repository_owner &&
-      vars.PF_NATIVE_SUCCESSOR_PUBLISH_ENABLED == 'true' &&
-      startsWith(github.event.issue.title, '[project-forge-native-successor-publish] ')
+      github.actor == github.repository_owner &&
+      github.ref == 'refs/heads/main' &&
+      github.run_attempt == 1
     permissions:
+      actions: read
       contents: read
-      issues: write
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
+    outputs:
+      mode: ${{ steps.request.outputs.mode }}
+      version: ${{ steps.request.outputs.version }}
+      previousVersion: ${{ steps.request.outputs.previous_version }}
+      candidateSha256: ${{ steps.request.outputs.candidate_sha256 }}
+      sourceCommit: ${{ steps.request.outputs.source_commit }}
+      platformCiRunId: ${{ steps.platform_ci.outputs.run_id }}
+      platformCiRunAttempt: ${{ steps.platform_ci.outputs.run_attempt }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -699,35 +721,305 @@ jobs:
         with:
           node-version: '22.23.5'
           package-manager-cache: false
-      - name: Resolve exact first-attempt owner request and immutable one-use selection
-        id: claim_request
-        env:
-          REPOSITORY_OWNER: ${{ github.repository_owner }}
-        run: node scripts/native-successor-publication.mjs request
-      - name: Consume durable authorization exactly once before any publish preflight
+      - name: Validate owner dispatch, exact main and immutable release selection
+        id: request
         env:
           GH_TOKEN: ${{ github.token }}
-          VERSION: ${{ steps.claim_request.outputs.version }}
+          EVENT_NAME: ${{ github.event_name }}
+          ACTOR: ${{ github.actor }}
+          OWNER: ${{ github.repository_owner }}
+          REF: ${{ github.ref }}
+          RUN_SHA: ${{ github.sha }}
+          DISPATCH_MODE: ${{ inputs.mode }}
+          DISPATCH_VERSION: ${{ inputs.version }}
+          DISPATCH_SOURCE_COMMIT: ${{ inputs.source_commit }}
+          PUBLICATION_RUN_ID: ${{ inputs.publication_run_id }}
+          PROVENANCE_URL: ${{ inputs.provenance_url }}
         run: |
           set -euo pipefail
-          test "$GITHUB_RUN_ATTEMPT" = 1
+          [[ "$DISPATCH_SOURCE_COMMIT" =~ ^[0-9a-f]{40}$ ]]
+          current_main="$(gh api "/repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq '.object.sha')"
+          git fetch --no-tags origin "$DISPATCH_SOURCE_COMMIT"
+          git worktree add --detach "$RUNNER_TEMP/pf-release-source" "$DISPATCH_SOURCE_COMMIT"
+          cd "$RUNNER_TEMP/pf-release-source"
+          CURRENT_MAIN="$current_main" node "$GITHUB_WORKSPACE/scripts/native-dispatch-publication.mjs" dispatch
+      - name: Verify successful exact post-merge Platform CI
+        id: platform_ci
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EXPECTED_COMMIT: ${{ inputs.source_commit }}
+        run: |
+          set -euo pipefail
+          gh api "/repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?branch=main&event=push&head_sha=$EXPECTED_COMMIT&per_page=20" > "$RUNNER_TEMP/platform-ci.json"
+          node <<'NODE'
+          const fs = require('node:fs');
+          const data = JSON.parse(fs.readFileSync(`${process.env.RUNNER_TEMP}/platform-ci.json`, 'utf8'));
+          const run = (data.workflow_runs ?? [])
+            .filter(candidate => candidate.head_sha === process.env.EXPECTED_COMMIT &&
+              candidate.head_branch === 'main' && candidate.event === 'push' &&
+              candidate.status === 'completed' && candidate.conclusion === 'success')
+            .sort((a, b) => b.run_number - a.run_number || b.run_attempt - a.run_attempt)[0];
+          if (!run) throw new Error(`No successful exact main CI run for ${process.env.EXPECTED_COMMIT}`);
+          fs.appendFileSync(process.env.GITHUB_OUTPUT,
+            `run_id=${run.id}\nrun_attempt=${run.run_attempt}\n`);
+          NODE
+      - name: Validate selected predecessor receipt
+        env:
+          PREVIOUS_VERSION: ${{ steps.request.outputs.previous_version }}
+        run: node "$RUNNER_TEMP/pf-release-source/scripts/release-receipt.mjs" --version "$PREVIOUS_VERSION"
+      - name: Verify exact candidate archive against the public mirror
+        env:
+          MIRROR_SELECTION_SHA: ${{ inputs.source_commit }}
+        working-directory: ${{ runner.temp }}/pf-release-source
+        run: |
+          set -euo pipefail
+          test "$(npm --version)" = 10.9.9
+          test ! -e .npmrc
+          node "$GITHUB_WORKSPACE/scripts/check-qualified-native-mirror.mjs"
+      - name: Require unused target and unchanged npm latest predecessor
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.request.outputs.version }}
+          PREVIOUS_VERSION: ${{ steps.request.outputs.previous_version }}
+          DISPATCH_MODE: ${{ inputs.mode }}
+        run: |
+          set -euo pipefail
+          status="$(curl --silent --show-error --max-time 45 --output /dev/null --write-out '%{http_code}' \
+            "https://registry.npmjs.org/@mriekki%2fproject-forge/$VERSION")"
+          curl --fail --silent --show-error --max-time 45 \
+            'https://registry.npmjs.org/@mriekki%2fproject-forge/latest' > "$RUNNER_TEMP/latest.json"
+          latest="$(node -p "require('$RUNNER_TEMP/latest.json').version")"
+          TARGET_STATUS="$status" LATEST_VERSION="$latest" PREVIOUS_VERSION="$PREVIOUS_VERSION" \
+            DISPATCH_MODE="$DISPATCH_MODE" VERSION="$VERSION" \
+            node scripts/native-dispatch-publication.mjs registry
           test "$(gh api "/repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq '.object.sha')" = "$GITHUB_SHA"
-          node scripts/validate-native-selection-pr.mjs publication
-          node scripts/native-successor-authorization.mjs
 
-  native-successor-preflight:
-    needs: native-successor-claim
+  native-dispatch-publish:
+    needs: native-dispatch-preflight
+    if: inputs.mode == 'publish' && github.run_attempt == 1 && needs.native-dispatch-preflight.result == 'success'
+    permissions:
+      contents: read
+      id-token: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      provenanceUrl: ${{ steps.provenance.outputs.provenance_url }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '22.23.5'
+          package-manager-cache: false
+      - name: Repack exact selected archive without package code execution
+        env:
+          VERSION: ${{ needs.native-dispatch-preflight.outputs.version }}
+          CANDIDATE_SHA: ${{ needs.native-dispatch-preflight.outputs.candidateSha256 }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(npm --version)" = 10.9.9
+          test ! -e .npmrc
+          test "$(node -p "require('./package.json').version")" = "$VERSION"
+          [[ "$CANDIDATE_SHA" =~ ^[0-9a-f]{64}$ ]]
+          umask 077
+          user_config="$RUNNER_TEMP/pf-native-user.npmrc"
+          global_config="$RUNNER_TEMP/pf-native-global.npmrc"
+          : > "$user_config"
+          : > "$global_config"
+          npm pack --ignore-scripts --offline --userconfig "$user_config" --globalconfig "$global_config" \
+            --json --pack-destination "$RUNNER_TEMP" > "$RUNNER_TEMP/pack.json"
+          printf '%s  %s\n' "$CANDIDATE_SHA" "$RUNNER_TEMP/mriekki-project-forge-$VERSION.tgz" | sha256sum -c -
+      - name: Install exact integrity-pinned npm trusted publisher
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir "$RUNNER_TEMP/pf-npm-client" "$RUNNER_TEMP/pf-publisher"
+          cd "$RUNNER_TEMP/pf-npm-client"
+          curl --fail --silent --show-error --max-time 60 --retry 2 --proto '=https' \
+            https://registry.npmjs.org/npm/-/npm-11.21.0.tgz > npm-11.21.0.tgz
+          node -e 'const fs=require("fs"),c=require("crypto");const b=fs.readFileSync("npm-11.21.0.tgz");if("sha512-"+c.createHash("sha512").update(b).digest("base64")!=="sha512-Zov8KhamNneiLdELtj5YALtNmJW4L4fCLTzjfpzXG2w6MSHcf0UxgdlK5uloCuksWT+7mGUU7wi79cO6RqivPg==")process.exit(2)'
+          tar -xzf npm-11.21.0.tgz -C "$RUNNER_TEMP/pf-publisher" --no-same-owner --no-same-permissions
+          test "$(node "$RUNNER_TEMP/pf-publisher/package/bin/npm-cli.js" --version)" = 11.21.0
+      - name: Publish exact mirror through existing npm OIDC trusted publisher
+        id: publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.native-dispatch-preflight.outputs.version }}
+          PREVIOUS_VERSION: ${{ needs.native-dispatch-preflight.outputs.previousVersion }}
+          CANDIDATE_SHA: ${{ needs.native-dispatch-preflight.outputs.candidateSha256 }}
+        run: |
+          set -euo pipefail
+          test "$(gh api "/repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq '.object.sha')" = "$GITHUB_SHA"
+          status="$(curl --silent --show-error --max-time 45 --output /dev/null --write-out '%{http_code}' \
+            "https://registry.npmjs.org/@mriekki%2fproject-forge/$VERSION")"
+          curl --fail --silent --show-error --max-time 45 \
+            'https://registry.npmjs.org/@mriekki%2fproject-forge/latest' > "$RUNNER_TEMP/latest.json"
+          latest="$(node -p "require('$RUNNER_TEMP/latest.json').version")"
+          TARGET_STATUS="$status" LATEST_VERSION="$latest" PREVIOUS_VERSION="$PREVIOUS_VERSION" \
+            DISPATCH_MODE=publish VERSION="$VERSION" \
+            node scripts/native-dispatch-publication.mjs registry
+          archive="$RUNNER_TEMP/mriekki-project-forge-$VERSION.tgz"
+          printf '%s  %s\n' "$CANDIDATE_SHA" "$archive" | sha256sum -c -
+          cd "$RUNNER_TEMP/pf-npm-client"
+          unset GH_TOKEN NODE_AUTH_TOKEN NPM_TOKEN NPM_CONFIG_USERCONFIG npm_config_userconfig \
+            NPM_CONFIG_GLOBALCONFIG npm_config_globalconfig
+          umask 077
+          user_config="$RUNNER_TEMP/pf-dispatch-publish-user.npmrc"
+          global_config="$RUNNER_TEMP/pf-dispatch-publish-global.npmrc"
+          : > "$user_config"
+          : > "$global_config"
+          export npm_config_userconfig="$user_config" npm_config_globalconfig="$global_config"
+          test "$user_config" != "$global_config"
+          node "$RUNNER_TEMP/pf-publisher/package/bin/npm-cli.js" publish "$archive" \
+            --access public --provenance --ignore-scripts --registry=https://registry.npmjs.org/ 2>&1 | tee "$RUNNER_TEMP/publish.log"
+      - name: Resolve signed provenance evidence
+        id: provenance
+        run: |
+          set -euo pipefail
+          url="$(grep -Eo 'https://search\.sigstore\.dev/\?logIndex=[0-9]+' "$RUNNER_TEMP/publish.log" | tail -n 1)"
+          [[ "$url" =~ ^https://search\.sigstore\.dev/\?logIndex=[0-9]+$ ]]
+          echo "provenance_url=$url" >> "$GITHUB_OUTPUT"
+
+  native-dispatch-verify:
+    needs:
+      - native-dispatch-preflight
+      - native-dispatch-publish
     if: >-
       always() &&
-      ((startsWith(github.event.issue.title, '[project-forge-native-successor-publish] ') && needs.native-successor-claim.result == 'success' && github.run_attempt == 1) ||
-       (startsWith(github.event.issue.title, '[project-forge-native-successor-publish-verify] ') && needs.native-successor-claim.result == 'skipped')) &&
+      !cancelled() &&
+      needs.native-dispatch-preflight.result == 'success' &&
+      (inputs.mode == 'verify' || needs.native-dispatch-publish.result == 'success')
+    permissions:
+      actions: read
+      contents: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '22.23.5'
+          package-manager-cache: false
+      - name: Check out the exact selected public source commit
+        env:
+          SOURCE_COMMIT: ${{ needs.native-dispatch-preflight.outputs.sourceCommit }}
+        run: |
+          set -euo pipefail
+          git fetch --no-tags origin "$SOURCE_COMMIT"
+          git worktree add --detach "$RUNNER_TEMP/pf-release-source" "$SOURCE_COMMIT"
+      - name: Verify registry bytes, integrity, signature and neutral smoke
+        env:
+          VERSION: ${{ needs.native-dispatch-preflight.outputs.version }}
+          CANDIDATE_SHA: ${{ needs.native-dispatch-preflight.outputs.candidateSha256 }}
+          PROVENANCE_URL: ${{ inputs.mode == 'verify' && inputs.provenance_url || needs.native-dispatch-publish.outputs.provenanceUrl }}
+        run: |
+          set -euo pipefail
+          test "$(npm --version)" = 10.9.9
+          umask 077
+          user_config="$RUNNER_TEMP/pf-native-user.npmrc"
+          global_config="$RUNNER_TEMP/pf-native-global.npmrc"
+          : > "$user_config"
+          : > "$global_config"
+          (
+            cd "$RUNNER_TEMP/pf-release-source"
+            npm pack --ignore-scripts --offline --userconfig "$user_config" --globalconfig "$global_config" \
+              --json --pack-destination "$RUNNER_TEMP" > "$RUNNER_TEMP/mirror-pack.json"
+          )
+          mirror="$RUNNER_TEMP/mriekki-project-forge-$VERSION.tgz"
+          printf '%s  %s\n' "$CANDIDATE_SHA" "$mirror" | sha256sum -c -
+          npm install --prefix "$RUNNER_TEMP/pf-signature-client" npm@11.21.0 \
+            --ignore-scripts --no-audit --no-fund --registry=https://registry.npmjs.org/
+          mkdir "$RUNNER_TEMP/pf-registry" "$RUNNER_TEMP/pf-neutral-smoke"
+          (
+            cd "$RUNNER_TEMP/pf-registry"
+            npm view "@mriekki/project-forge@$VERSION" --json --registry=https://registry.npmjs.org/ \
+              > "$RUNNER_TEMP/registry-metadata.json"
+            npm view @mriekki/project-forge time --json --registry=https://registry.npmjs.org/ \
+              > "$RUNNER_TEMP/registry-times.json"
+            npm view @mriekki/project-forge dist-tags --json --registry=https://registry.npmjs.org/ \
+              > "$RUNNER_TEMP/registry-tags.json"
+            node -e 'if(require(process.argv[1]).latest!==process.env.VERSION)process.exit(2)' \
+              "$RUNNER_TEMP/registry-tags.json"
+            npm pack "@mriekki/project-forge@$VERSION" --ignore-scripts --json \
+              --registry=https://registry.npmjs.org/ > "$RUNNER_TEMP/registry-pack.json"
+            registry_archive="$PWD/mriekki-project-forge-$VERSION.tgz"
+            cmp "$mirror" "$registry_archive"
+            node -e 'const fs=require("fs"),c=require("crypto"),m=require(process.argv[1]),b=fs.readFileSync(process.argv[2]);if(m.name!=="@mriekki/project-forge"||m.version!==process.env.VERSION||"sha1:"+c.createHash("sha1").update(b).digest("hex")!=="sha1:"+m.dist.shasum||"sha512-"+c.createHash("sha512").update(b).digest("base64")!==m.dist.integrity)process.exit(2)' \
+              "$RUNNER_TEMP/registry-metadata.json" "$registry_archive"
+            npm init -y >/dev/null
+            npm install --ignore-scripts --no-audit --no-fund --save-exact \
+              "@mriekki/project-forge@$VERSION" --registry=https://registry.npmjs.org/
+            node "$RUNNER_TEMP/pf-signature-client/node_modules/npm/bin/npm-cli.js" \
+              audit signatures --registry=https://registry.npmjs.org/ > "$RUNNER_TEMP/signature-audit.log"
+            grep -Ei 'verified attestations?' "$RUNNER_TEMP/signature-audit.log" >/dev/null
+          )
+          (
+            cd "$RUNNER_TEMP/pf-neutral-smoke"
+            npm_config_ignore_scripts=true npx --yes --package="@mriekki/project-forge@$VERSION" \
+              project-forge version
+          )
+          test -n "$PROVENANCE_URL"
+      - name: Create privacy-safe v3 receipt for ordinary receipt integration
+        env:
+          VERSION: ${{ needs.native-dispatch-preflight.outputs.version }}
+          PLATFORM_CI_RUN_ID: ${{ needs.native-dispatch-preflight.outputs.platformCiRunId }}
+          PLATFORM_CI_RUN_ATTEMPT: ${{ needs.native-dispatch-preflight.outputs.platformCiRunAttempt }}
+          PLATFORM_SOURCE_COMMIT: ${{ needs.native-dispatch-preflight.outputs.sourceCommit }}
+          PROVENANCE_URL: ${{ inputs.mode == 'verify' && inputs.provenance_url || needs.native-dispatch-publish.outputs.provenanceUrl }}
+          PUBLICATION_RUN_ID: ${{ inputs.mode == 'verify' && inputs.publication_run_id || github.run_id }}
+          REGISTRY_METADATA_PATH: ${{ runner.temp }}/registry-metadata.json
+          REGISTRY_TIMES_PATH: ${{ runner.temp }}/registry-times.json
+          OUTPUT_PATH: ${{ runner.temp }}/native-release-receipt.json
+        working-directory: ${{ runner.temp }}/pf-release-source
+        run: node "$GITHUB_WORKSPACE/scripts/create-native-dispatch-receipt.mjs"
+      - name: Verify original signed provenance and publication run
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.native-dispatch-preflight.outputs.version }}
+        run: |
+          node scripts/verify-native-publication-provenance.mjs \
+            "$RUNNER_TEMP/native-release-receipt.json" \
+            "$RUNNER_TEMP/registry-metadata.json" \
+            "$RUNNER_TEMP/pf-registry/mriekki-project-forge-$VERSION.tgz" \
+            "$RUNNER_TEMP/registry-times.json" \
+            "$RUNNER_TEMP/pf-registry/package-lock.json" \
+            "$RUNNER_TEMP/pf-signature-client/node_modules/npm"
+      - name: Upload receipt for normal repository integration
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: native-release-receipt-${{ needs.native-dispatch-preflight.outputs.version }}
+          path: ${{ runner.temp }}/native-release-receipt.json
+          if-no-files-found: error
+          retention-days: 90
+      - name: Summarize verified publication
+        env:
+          VERSION: ${{ needs.native-dispatch-preflight.outputs.version }}
+          CANDIDATE_SHA: ${{ needs.native-dispatch-preflight.outputs.candidateSha256 }}
+          SOURCE_COMMIT: ${{ needs.native-dispatch-preflight.outputs.sourceCommit }}
+        run: |
+          {
+            echo "Verified @mriekki/project-forge@$VERSION from exact public Platform commit $SOURCE_COMMIT."
+            echo "Candidate SHA-256: $CANDIDATE_SHA"
+            echo 'Registry bytes, integrity, signed provenance and neutral npx smoke passed.'
+            echo 'The privacy-safe v3 receipt is available as a workflow artifact for ordinary receipt integration.'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  native-successor-preflight:
+    if: >-
+      github.event_name == 'issues' &&
+      github.event.action == 'opened' &&
       github.repository == 'mriekki/project-forge-platform' &&
-      github.ref == 'refs/heads/main' && github.event_name == 'issues' &&
+      github.ref == 'refs/heads/main' &&
       github.event.issue.user.login == github.repository_owner &&
       github.event.sender.login == github.repository_owner &&
       vars.PF_NATIVE_SUCCESSOR_PUBLISH_ENABLED == 'true' &&
-      (startsWith(github.event.issue.title, '[project-forge-native-successor-publish] ') ||
-       startsWith(github.event.issue.title, '[project-forge-native-successor-publish-verify] '))
+      startsWith(github.event.issue.title, '[project-forge-native-successor-publish-verify] ')
     permissions:
       contents: read
       actions: read
@@ -769,18 +1061,14 @@ jobs:
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           test "$(gh api "/repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq '.object.sha')" = "$GITHUB_SHA"
+          test "$REQUEST_MODE" = 'verify'
           git merge-base --is-ancestor "$PREVIEW_COMMIT" HEAD
           [[ "$ORIGINAL_PLATFORM_SHA" =~ ^[0-9a-f]{40}$ ]]
-          if [ "$REQUEST_MODE" = 'verify' ]; then
-            # Signed original publication remains source of truth after a
-            # reviewed workflow-only recovery fix advances current main.
-            git merge-base --is-ancestor "$ORIGINAL_PLATFORM_SHA" HEAD
-            node scripts/check-package-release-drift.mjs --baseline "$ORIGINAL_PLATFORM_SHA" --json > "$RUNNER_TEMP/pf-successor-recovery-drift.json"
-            node -e 'const fs=require("node:fs");const x=JSON.parse(fs.readFileSync(process.argv[1],"utf8"));if(x.baseline!==process.env.ORIGINAL_PLATFORM_SHA||x.head!==process.env.GITHUB_SHA||x.releaseNeeded||(x.payloadChanges??[]).length)process.exit(2)' "$RUNNER_TEMP/pf-successor-recovery-drift.json"
-          else
-            test "$REQUEST_MODE" = 'publish'
-            test "$ORIGINAL_PLATFORM_SHA" = "$GITHUB_SHA"
-          fi
+          # Signed original publication remains source of truth after a
+          # reviewed workflow-only recovery fix advances current main.
+          git merge-base --is-ancestor "$ORIGINAL_PLATFORM_SHA" HEAD
+          node scripts/check-package-release-drift.mjs --baseline "$ORIGINAL_PLATFORM_SHA" --json > "$RUNNER_TEMP/pf-successor-recovery-drift.json"
+          node -e 'const fs=require("node:fs");const x=JSON.parse(fs.readFileSync(process.argv[1],"utf8"));if(x.baseline!==process.env.ORIGINAL_PLATFORM_SHA||x.head!==process.env.GITHUB_SHA||x.releaseNeeded||(x.payloadChanges??[]).length)process.exit(2)' "$RUNNER_TEMP/pf-successor-recovery-drift.json"
           node scripts/validate-native-selection-pr.mjs publication
           node scripts/native-successor-publication.mjs code-paths > "$RUNNER_TEMP/code-paths"
           mapfile -t paths < "$RUNNER_TEMP/code-paths"
@@ -859,111 +1147,10 @@ jobs:
           export TARGET_HTTP_STATUS="$(curl --silent --show-error --max-time 45 --output /dev/null --write-out '%{http_code}' "https://registry.npmjs.org/@mriekki%2fproject-forge/$TARGET_VERSION")"
           curl --fail --silent --show-error --max-time 45 'https://registry.npmjs.org/@mriekki%2fproject-forge/latest' > "$RUNNER_TEMP/pf-successor-latest.json"
           node scripts/native-successor-publication.mjs prepare
-      - name: Recheck frozen private main using isolated read credential
-        if: steps.request.outputs.mode == 'publish'
-        env:
-          SOURCE_REPOSITORY: ${{ secrets.PF_MONOREPO_SOURCE_REPOSITORY }}
-          SOURCE_ID: ${{ secrets.PF_MONOREPO_SOURCE_REPOSITORY_ID }}
-          GH_TOKEN: ${{ secrets.PF_MONOREPO_SOURCE_READ_TOKEN }}
-          SOURCE_SHA: ${{ steps.request.outputs.sourceCommit }}
-        run: |
-          set -euo pipefail
-          [[ "$SOURCE_REPOSITORY" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]
-          [[ "$SOURCE_ID" =~ ^[1-9][0-9]*$ ]]
-          repo="$(gh api "/repos/$SOURCE_REPOSITORY" --jq '[.id,.private,.archived]|@tsv' 2>/dev/null)" || exit 2
-          expected="$(printf '%s\ttrue\tfalse' "$SOURCE_ID")"
-          test "$repo" = "$expected"
-          live="$(gh api "/repos/$SOURCE_REPOSITORY/git/ref/heads/main" --jq '.object.sha' 2>/dev/null)" || exit 2
-          test "$live" = "$SOURCE_SHA"
       - name: Check current authorized public main
         env:
           GH_TOKEN: ${{ github.token }}
         run: test "$(gh api "/repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq '.object.sha')" = "$GITHUB_SHA"
-
-  native-successor-publish:
-    needs: native-successor-preflight
-    if: github.run_attempt == 1 && needs.native-successor-preflight.outputs.mode == 'publish'
-    permissions:
-      contents: read
-      id-token: write
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          ref: ${{ github.sha }}
-          persist-credentials: false
-      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
-        with:
-          node-version: '22.23.5'
-          package-manager-cache: false
-      - name: Repack admitted archive without package code execution
-        env:
-          VERSION: ${{ needs.native-successor-preflight.outputs.version }}
-          CANDIDATE_SHA: ${{ needs.native-successor-preflight.outputs.candidateSha256 }}
-        run: |
-          set -euo pipefail
-          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          test "$(npm --version)" = 10.9.9
-          test ! -e .npmrc
-          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
-          [[ "$CANDIDATE_SHA" =~ ^[0-9a-f]{64}$ ]]
-          # npm 10 refuses a duplicate user/global config file. Keep both
-          # scopes empty, distinct, private and outside the npm candidate.
-          umask 077
-          user_config="$RUNNER_TEMP/pf-native-user.npmrc"
-          global_config="$RUNNER_TEMP/pf-native-global.npmrc"
-          : > "$user_config"
-          : > "$global_config"
-          npm pack --ignore-scripts --offline --userconfig "$user_config" --globalconfig "$global_config" --json --pack-destination "$RUNNER_TEMP" > "$RUNNER_TEMP/pack.json"
-          printf '%s  %s\n' "$CANDIDATE_SHA" "$RUNNER_TEMP/mriekki-project-forge-$VERSION.tgz" | sha256sum -c -
-      - name: Install exact integrity-pinned existing trusted npm publisher
-        shell: bash
-        run: |
-          set -euo pipefail
-          # Pin observed public npm@11.21.0 archive integrity; do not install
-          # floating dependencies or execute lifecycle scripts in this OIDC job.
-          mkdir "$RUNNER_TEMP/pf-npm-client" "$RUNNER_TEMP/pf-publisher"
-          cd "$RUNNER_TEMP/pf-npm-client"
-          curl --fail --silent --show-error --max-time 60 --retry 2 --proto '=https' \
-            https://registry.npmjs.org/npm/-/npm-11.21.0.tgz > npm-11.21.0.tgz
-          node -e 'const fs=require("fs"),c=require("crypto");const b=fs.readFileSync("npm-11.21.0.tgz");if("sha512-"+c.createHash("sha512").update(b).digest("base64")!=="sha512-Zov8KhamNneiLdELtj5YALtNmJW4L4fCLTzjfpzXG2w6MSHcf0UxgdlK5uloCuksWT+7mGUU7wi79cO6RqivPg==")process.exit(2)'
-          tar -xzf npm-11.21.0.tgz -C "$RUNNER_TEMP/pf-publisher" --no-same-owner --no-same-permissions
-          test "$(node "$RUNNER_TEMP/pf-publisher/package/bin/npm-cli.js" --version)" = 11.21.0
-      - name: Publish exact successor archive through existing trusted publisher
-        env:
-          GH_TOKEN: ${{ github.token }}
-          VERSION: ${{ needs.native-successor-preflight.outputs.version }}
-          PRIOR_VERSION: ${{ needs.native-successor-preflight.outputs.previousVersion }}
-          CANDIDATE_SHA: ${{ needs.native-successor-preflight.outputs.candidateSha256 }}
-        run: |
-          set -euo pipefail
-          test "$(gh api "/repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq '.object.sha')" = "$GITHUB_SHA"
-          unset GH_TOKEN
-          status="$(curl --silent --show-error --max-time 45 --output /dev/null --write-out '%{http_code}' "https://registry.npmjs.org/@mriekki%2fproject-forge/$VERSION")"
-          test "$status" = 404
-          curl --fail --silent --show-error --max-time 45 'https://registry.npmjs.org/@mriekki%2fproject-forge/latest' > "$RUNNER_TEMP/latest.json"
-          node -e 'if(require(process.argv[1]).version!==process.env.PRIOR_VERSION)process.exit(2)' "$RUNNER_TEMP/latest.json"
-          archive="$RUNNER_TEMP/mriekki-project-forge-$VERSION.tgz"
-          printf '%s  %s\n' "$CANDIDATE_SHA" "$archive" | sha256sum -c -
-          cd "$RUNNER_TEMP/pf-npm-client"
-          unset NODE_AUTH_TOKEN NPM_TOKEN NPM_CONFIG_USERCONFIG npm_config_userconfig NPM_CONFIG_GLOBALCONFIG npm_config_globalconfig
-          # The pinned npm 11 publisher also refuses user/global config aliasing.
-          # Do not consume a one-use authorization on a known-invalid CLI setup.
-          # Keep scopes distinct, private, outside the package and free of tokens.
-          umask 077
-          user_config="$RUNNER_TEMP/pf-successor-publish-user.npmrc"
-          global_config="$RUNNER_TEMP/pf-successor-publish-global.npmrc"
-          : > "$user_config"
-          : > "$global_config"
-          test "$user_config" != "$global_config"
-          export npm_config_userconfig="$user_config" npm_config_globalconfig="$global_config"
-          test "$(node "$RUNNER_TEMP/pf-publisher/package/bin/npm-cli.js" --version)" = 11.21.0
-          node "$RUNNER_TEMP/pf-publisher/package/bin/npm-cli.js" publish "$archive" --access public --provenance --ignore-scripts --registry=https://registry.npmjs.org/ 2>&1 | tee "$RUNNER_TEMP/publish.log"
-          url="$(grep -Eo 'https://search\.sigstore\.dev/\?logIndex=[0-9]+' "$RUNNER_TEMP/publish.log" | tail -n1)"
-          [[ "$url" =~ ^https://search\.sigstore\.dev/\?logIndex=[0-9]+$ ]]
-          echo "NATIVE_SUCCESSOR_PUBLISHED_PROVENANCE_URL=$url"
-          echo 'Separate verification-only owner request required for receipt.'
 
   native-successor-verify:
     needs: native-successor-preflight

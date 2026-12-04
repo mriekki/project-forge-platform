@@ -7,7 +7,8 @@ import { validateReleaseReceipt, loadReleaseReceipt, resolvePublishedPlatformSou
 import os from 'node:os';
 import {validateNativeReceipt,constructNativeReceipt,verifyNativeProjection,
   classifyNativeRecovery,constructNativeIntent,validateNativeIntent,verifyNativeIntent,
-  constructNativeReceiptFromIntent,verifyReceiptMatchesIntent,classifyNativeIntentRecovery} from '../scripts/native-source-receipt.mjs';
+  constructNativeReceiptFromIntent,verifyReceiptMatchesIntent,classifyNativeIntentRecovery,
+  constructNativeReceiptV3} from '../scripts/native-source-receipt.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const old = JSON.parse(fs.readFileSync(path.join(root,'release/receipts/4.35.0.json'),'utf8'));
@@ -297,5 +298,76 @@ test('durable receipt loader dispatches strict schemas and binds exact native pr
     fs.writeFileSync(nativeFile,JSON.stringify({...record,source:{...record.source,
       previousReceiptSha256:digestBytes(wrongBytes)}}));
     await assert.rejects(loadReleaseReceipt('4.36.0',directory),/neutralNpxSmoke/);
+  } finally {fs.rmSync(directory,{recursive:true,force:true});}
+});
+
+test('privacy-safe v3 receipt omits private Source run and issue identifiers',()=>{
+  const priorPath=path.join(root,'release/receipts/4.36.7.json');
+  const priorBytes=fs.readFileSync(priorPath);
+  const prior=JSON.parse(priorBytes);
+  const sourceRevision='4cd6adf5fe320c1fd44d25cf09f551d3fd4f6694';
+  const receipt=constructNativeReceiptV3({
+    package:{name:'@mriekki/project-forge',version:'4.37.0'},
+    platformSource:'a'.repeat(40),
+    source:{previousVersion:'4.36.7',previousReceiptSha256:digestBytes(priorBytes)},
+    components:Object.fromEntries(COMPONENTS.map(id=>[id,id==='core'
+      ? {revision:sourceRevision,version:prior.components.core.version}
+      : {revision:prior.components[id].revision}])),
+    artifact:{releaseCandidateSha256:'b'.repeat(64),registryShasum:'c'.repeat(40),
+      registryIntegrity:'sha512-'+Buffer.alloc(64).toString('base64')},
+    publication:{publishedAt:'2026-12-03T00:00:00Z',workflowRunId:123,publisher:'github-oidc',
+      registryIdentity:'verified',neutralNpxSmoke:'verified',
+      provenance:{signed:true,transparencyLogUrl:'https://search.sigstore.dev/?logIndex=42'}},
+    ci:{platformMain:{result:'success',workflowRunId:124,runAttempt:1}}
+  });
+  assert.equal(validateNativeReceipt(receipt,'4.37.0').schemaVersion,3);
+  assert.equal(receipt.components.core.revision,sourceRevision);
+  for(const mutate of [
+    x=>x.source.commit=sourceRevision,
+    x=>x.source.workflowRunId=987,
+    x=>x.source.issueNumber=23,
+    x=>x.ci.nativeSourceMain={result:'success',workflowRunId:987,runAttempt:1},
+    x=>x.publication.issueId=23,
+    x=>x.components.core.sourceRepository='private/repository'
+  ]) {
+    const invalid=structuredClone(receipt);mutate(invalid);
+    assert.throws(()=>validateNativeReceipt(invalid));
+  }
+});
+
+test('receipt loader preserves v1/v2 history and validates v3 predecessor byte chain',async()=>{
+  const v1Bytes=fs.readFileSync(path.join(root,'release/receipts/4.35.0.json'));
+  const v2Bytes=fs.readFileSync(path.join(root,'release/receipts/4.36.7.json'));
+  const v2PreviousBytes=fs.readFileSync(path.join(root,'release/receipts/4.36.6.json'));
+  const v1=JSON.parse(v1Bytes),v2=JSON.parse(v2Bytes);
+  const receipt=constructNativeReceiptV3({
+    package:{name:'@mriekki/project-forge',version:'4.37.0'},
+    platformSource:'a'.repeat(40),
+    source:{previousVersion:'4.36.7',previousReceiptSha256:digestBytes(v2Bytes)},
+    components:Object.fromEntries(COMPONENTS.map(id=>[id,id==='core'
+      ? {revision:v2.components[id].revision,version:v2.components[id].version}
+      : {revision:v2.components[id].revision}])),
+    artifact:{releaseCandidateSha256:'b'.repeat(64),registryShasum:'c'.repeat(40),
+      registryIntegrity:'sha512-'+Buffer.alloc(64).toString('base64')},
+    publication:{publishedAt:'2026-12-03T00:00:00Z',workflowRunId:123,publisher:'github-oidc',
+      registryIdentity:'verified',neutralNpxSmoke:'verified',
+      provenance:{signed:true,transparencyLogUrl:'https://search.sigstore.dev/?logIndex=42'}},
+    ci:{platformMain:{result:'success',workflowRunId:124,runAttempt:1}}
+  });
+  const directory=fs.mkdtempSync(path.join(os.tmpdir(),'pf-native-v3-receipt-'));
+  try {
+    const receipts=path.join(directory,'release','receipts');
+    fs.mkdirSync(receipts,{recursive:true});
+    fs.writeFileSync(path.join(receipts,'4.35.0.json'),v1Bytes);
+    fs.writeFileSync(path.join(receipts,'4.36.6.json'),v2PreviousBytes);
+    fs.writeFileSync(path.join(receipts,'4.36.7.json'),v2Bytes);
+    fs.writeFileSync(path.join(receipts,'4.37.0.json'),JSON.stringify(receipt));
+    assert.deepEqual(await loadReleaseReceipt('4.35.0',directory),v1);
+    assert.deepEqual(await loadReleaseReceipt('4.36.7',directory),v2);
+    assert.deepEqual(await loadReleaseReceipt('4.37.0',directory),receipt);
+    assert.equal(await resolvePublishedPlatformSource('4.37.0',directory),receipt.platformSource);
+    fs.writeFileSync(path.join(receipts,'4.36.7.json'),Buffer.concat([v2Bytes,Buffer.from('\n')]));
+    await assert.rejects(loadReleaseReceipt('4.37.0',directory),/previous durable release receipt digest/i);
+    await assert.rejects(loadReleaseReceipt('4.37.1',directory),/Missing durable release receipt/);
   } finally {fs.rmSync(directory,{recursive:true,force:true});}
 });
