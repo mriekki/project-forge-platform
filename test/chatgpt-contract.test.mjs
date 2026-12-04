@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { readFile, readdir } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { test } from 'node:test';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { loadReleaseReceipt } from '../scripts/release-receipt.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const predecessorUpper = ['P', 'OC'].join('');
@@ -43,6 +45,31 @@ function contractPath(value, name) {
 
 function escapeRegex(value) {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function semver(version) {
+  const match = /^(\d+)\.(\d+)\.(\d+)$/.exec(version);
+  assert.ok(match, `invalid package SemVer: ${version}`);
+  return match.slice(1).map(Number);
+}
+
+async function verifyGenerationReceipts(generation, mirrorVersion, repositoryRoot = root) {
+  const advertised = await loadReleaseReceipt(generation.packageVersion, repositoryRoot);
+  assert.equal(advertised.package.name, generation.package);
+  const versions = (await readdir(path.join(repositoryRoot, 'release/receipts')))
+    .map((name) => /^(\d+)\.(\d+)\.(\d+)\.json$/.exec(name))
+    .filter(Boolean)
+    .sort((a, b) => Number(a[1]) - Number(b[1])
+      || Number(a[2]) - Number(b[2])
+      || Number(a[3]) - Number(b[3]));
+  assert.ok(versions.length > 0, 'expected a verified published package receipt');
+  // The separate receipt suite validates every version and predecessor link.
+  const published = versions.at(-1).slice(1).map(Number);
+  const mirror = semver(mirrorVersion);
+  assert.ok(mirror[0] > published[0] ||
+    (mirror[0] === published[0] && mirror[1] > published[1]) ||
+    (mirror[0] === published[0] && mirror[1] === published[1] && mirror[2] >= published[2]),
+    'candidate package must not be older than the last verified published receipt');
 }
 
 test('public ChatGPT descriptor resolves immutable Project Forge contract v20', async () => {
@@ -91,38 +118,36 @@ test('generation aligns the published package with the accepted Bootstrap revisi
   assert.equal(value.generation.bootstrap.catalogVersion, 13);
   assert.equal(value.generation.bootstrap.portableRequirements.bootstrapRevision, value.generation.bootstrap.revision);
   assert.equal(value.generation.package, '@mriekki/project-forge');
-  // The public stable descriptor advertises the last *published* npm
-  // package, not an unpublished candidate assembled on a release branch.
-  // After publication, the contract-alignment workflow advances it with
-  // the verified registry/receipt evidence. Never pre-advertise a candidate.
-  const receiptVersions = (await readdir(path.join(root, 'release/receipts')))
-    .map((name) => /^(\d+)\.(\d+)\.(\d+)\.json$/.exec(name))
-    .filter(Boolean)
-    .sort((a, b) => Number(a[1]) - Number(b[1])
-      || Number(a[2]) - Number(b[2])
-      || Number(a[3]) - Number(b[3]));
-  assert.ok(receiptVersions.length > 0, 'expected a verified published package receipt');
-  const latestReceiptVersion = receiptVersions.at(-1)[0].replace(/\.json$/, '');
-  const latestReceipt = JSON.parse(await text(`release/receipts/${latestReceiptVersion}.json`));
-  assert.equal(latestReceipt.package.name, value.generation.package);
-  assert.equal(latestReceipt.package.version, latestReceiptVersion);
-  assert.equal(value.generation.packageVersion, latestReceiptVersion);
   const pkg = JSON.parse(await text('package.json'));
-  const semantic = (version) => {
-    const match = /^(\d+)\.(\d+)\.(\d+)$/.exec(version);
-    assert.ok(match, `invalid package SemVer: ${version}`);
-    return match.slice(1).map(Number);
-  };
-  const current = semantic(pkg.version);
-  const published = semantic(value.generation.packageVersion);
-  assert.ok(current[0] > published[0] ||
-    (current[0] === published[0] && current[1] > published[1]) ||
-    (current[0] === published[0] && current[1] === published[1] &&
-      current[2] >= published[2]),
-    'candidate package must not be older than the last verified published receipt');
+  await verifyGenerationReceipts(value.generation, pkg.version);
   assert.equal(value.generation.profile, 'greenfield-project');
   assert.equal(value.generation.bootstrapProtocolVersion, 12);
   assert.equal(value.bootstrapUrl, 'https://raw.githubusercontent.com/mriekki/project-forge-platform/main/chatgpt/current.json');
+});
+
+test('a verified newer native receipt can land while stable keeps its prior selection', async (t) => {
+  const fixture = await mkdtemp(path.join(tmpdir(), 'pf-contract-receipt-'));
+  t.after(() => rm(fixture, { recursive: true }));
+  const receipts = path.join(fixture, 'release', 'receipts');
+  await mkdir(receipts, { recursive: true });
+  const stable = '4.36.7';
+  const successor = '4.37.0';
+  const predecessorBytes = await text(`release/receipts/${stable}.json`);
+  const newer = JSON.parse(predecessorBytes);
+  await writeFile(path.join(receipts, `${newer.source.previousVersion}.json`),
+    await text(`release/receipts/${newer.source.previousVersion}.json`));
+  await writeFile(path.join(receipts, `${stable}.json`), predecessorBytes);
+  newer.package.version = successor;
+  newer.source.previousVersion = stable;
+  newer.source.previousReceiptSha256 = createHash('sha256').update(predecessorBytes).digest('hex');
+  await writeFile(path.join(receipts, `${successor}.json`), JSON.stringify(newer));
+
+  const generation = { package: newer.package.name, packageVersion: stable };
+  await verifyGenerationReceipts(generation, successor, fixture);
+  assert.equal((await loadReleaseReceipt(successor, fixture)).source.previousVersion, stable);
+  await assert.rejects(verifyGenerationReceipts(generation, stable, fixture), /candidate package must not be older/);
+  await assert.rejects(verifyGenerationReceipts({ ...generation, packageVersion: '4.37.1' }, successor, fixture),
+    /Missing durable release receipt/);
 });
 
 test('optional generation availability is explicit and bounded to the qualified stable release', async () => {
