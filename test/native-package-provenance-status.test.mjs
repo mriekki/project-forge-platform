@@ -58,7 +58,7 @@ test('actual verification job guard requires owner original actor and rerun init
   const workflow=fs.readFileSync(new URL('../.github/workflows/native-package-provenance-status.yml',import.meta.url),'utf8');
   // Read the real folded job predicate. Pin its complete supported expression
   // before evaluating the common JS/Actions boolean subset on exact-case fixtures.
-  const match=workflow.match(/^    if: >-\n((?: {6}[^\n]+\n)+)/m);
+  const match=workflow.match(/^  verify:\n(?:(?:    [^\n]*|\n)\n)*?    if: >-\n((?: {6}[^\n]+\n)+)/m);
   assert.ok(match,'verification job predicate must be present');
   const guard=match[1].trim().split('\n').map(line=>line.trim()).join(' ');
   assert.equal(guard,
@@ -83,4 +83,24 @@ test('actual verification job guard requires owner original actor and rerun init
   assert.equal(permits({...dispatch,ref:'refs/heads/work'}),false);
   assert.equal(permits({...dispatch,event_name:'push'}),false);
   assert.equal(permits({...preview,event:{pull_request:{head:{repo:{full_name:'other/fork'}}}}}),false);
+});
+
+test('private-read probe only runs on owner dispatch of its dedicated branch',()=>{
+  const workflow=fs.readFileSync(new URL('../.github/workflows/native-package-provenance-status.yml',import.meta.url),'utf8');
+  const match=workflow.match(/^  private-read-probe:\n    if: >-\n((?: {6}[^\n]+\n)+)/m);
+  assert.ok(match,'probe job predicate must be present');
+  const guard=match[1].trim().split('\n').map(line=>line.trim()).join(' ');
+  const permits=new Function('github','inputs','return ('+guard+');');
+  const owner='mriekki';
+  const github={repository:owner+'/project-forge-platform',repository_owner:owner,actor:owner,
+    triggering_actor:owner,event_name:'workflow_dispatch',ref:'refs/heads/work/read-access-probe',
+    sha:'a'.repeat(40)};
+  const inputs={version:github.sha};
+  assert.equal(permits(github,inputs),true);
+  for(const change of [{actor:'collaborator'},{triggering_actor:'collaborator'},
+    {repository:'other/project-forge-platform'},{event_name:'pull_request'},{ref:'refs/heads/main'}]){
+    assert.equal(permits({...github,...change},inputs),false);
+  }
+  assert.equal(permits(github,{version:'4.36.4'}),false);
+  assert.equal(permits({...github,sha:'b'.repeat(40)},inputs),false);
 });

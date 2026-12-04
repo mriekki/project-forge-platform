@@ -18,6 +18,218 @@ permissions:
   actions: read
 
 jobs:
+  private-read-probe:
+    if: >-
+      github.repository == 'mriekki/project-forge-platform' &&
+      github.actor == github.repository_owner &&
+      github.triggering_actor == github.repository_owner &&
+      github.event_name == 'workflow_dispatch' &&
+      github.ref == 'refs/heads/work/read-access-probe' &&
+      inputs.version == github.sha
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check protected principal read capabilities without disclosing private data
+        env:
+          SOURCE_REPOSITORY: ${{ secrets.PF_MONOREPO_SOURCE_REPOSITORY }}
+          SOURCE_ID: ${{ secrets.PF_MONOREPO_SOURCE_REPOSITORY_ID }}
+          GH_TOKEN: ${{ secrets.PF_MONOREPO_SOURCE_READ_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import sys
+          import urllib.error
+          import urllib.request
+
+          stage = "configuration"
+          try:
+              repository = os.environ["SOURCE_REPOSITORY"]
+              owner, name = repository.split("/")
+              repository_id = int(os.environ["SOURCE_ID"])
+              token = os.environ["GH_TOKEN"]
+              if not token or repository_id <= 0 or not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository):
+                  raise ValueError()
+
+              class NoRedirect(urllib.request.HTTPRedirectHandler):
+                  def redirect_request(self, req, fp, code, msg, headers, newurl):
+                      return None
+
+              opener = urllib.request.build_opener(NoRedirect())
+
+              def request(path, data=None):
+                  payload = None if data is None else json.dumps(data).encode()
+                  req = urllib.request.Request(
+                      "https://api.github.com" + path, data=payload,
+                      headers={"Authorization": "Bearer " + token,
+                               "Accept": "application/vnd.github+json",
+                               "Content-Type": "application/json",
+                               "User-Agent": "project-forge-read-probe",
+                               "X-GitHub-Api-Version": "2022-11-28"},
+                  )
+                  with opener.open(req, timeout=20) as response:
+                      body = response.read(4 * 1024 * 1024 + 1)
+                  if len(body) > 4 * 1024 * 1024:
+                      raise ValueError()
+                  result = json.loads(body)
+                  if not isinstance(result, dict) or result.get("errors"):
+                      raise ValueError()
+                  return result
+
+              def graphql(query, cursor=None, number=None):
+                  result = request("/graphql", {"query": query, "variables": {
+                      "owner": owner, "name": name, "cursor": cursor, "number": number,
+                  }})
+                  repo = result["data"]["repository"]
+                  if repo["databaseId"] != repository_id or not repo["isPrivate"]:
+                      raise ValueError()
+                  return repo
+
+              stage = "issue-inventory"
+              query = """query($owner:String!,$name:String!,$cursor:String) {
+                repository(owner:$owner,name:$name) {
+                  databaseId isPrivate
+                  owner { login ... on User { databaseId } }
+                  defaultBranchRef { name target { oid ... on Commit { tree { oid } } } }
+                  issues(first:100,after:$cursor,orderBy:{field:CREATED_AT,direction:DESC}) {
+                    totalCount nodes { id number title author { login } } pageInfo { hasNextPage endCursor }
+                  }
+                }
+              }"""
+              cursor = None
+              cursors = set()
+              seen = set()
+              total = None
+              identity = None
+              issue_number = None
+              for _ in range(100):
+                  repo = graphql(query, cursor)
+                  current = (repo["owner"], repo["defaultBranchRef"])
+                  if identity is not None and current != identity:
+                      raise ValueError()
+                  identity = current
+                  if (repo["owner"]["login"] != owner or not repo["owner"]["databaseId"]
+                          or repo["defaultBranchRef"]["name"] != "main"
+                          or not repo["defaultBranchRef"]["target"]["tree"]["oid"]):
+                      raise ValueError()
+                  listing = repo["issues"]
+                  if total is not None and total != listing["totalCount"]:
+                      raise ValueError()
+                  total = listing["totalCount"]
+                  for item in listing["nodes"]:
+                      if item["number"] in seen or not item["id"] or not isinstance(item["title"], str):
+                          raise ValueError()
+                      seen.add(item["number"])
+                      if issue_number is None and item["author"] and item["author"]["login"] == owner:
+                          issue_number = item["number"]
+                  page = listing["pageInfo"]
+                  if not page["hasNextPage"]:
+                      break
+                  cursor = page["endCursor"]
+                  if not cursor or cursor in cursors:
+                      raise ValueError()
+                  cursors.add(cursor)
+              else:
+                  raise ValueError()
+              if len(seen) != total or issue_number is None:
+                  raise ValueError()
+              print("PASS complete issue inventory, owner and main/tree")
+
+              stage = "issue-history"
+              query = """query($owner:String!,$name:String!,$cursor:String,$number:Int!) {
+                repository(owner:$owner,name:$name) {
+                  databaseId isPrivate issue(number:$number) {
+                    id databaseId number title state body createdAt lastEditedAt
+                    authorAssociation author { login ... on User { databaseId } }
+                    timelineItems(itemTypes:[CLOSED_EVENT,REOPENED_EVENT,TRANSFERRED_EVENT,RENAMED_TITLE_EVENT],
+                                  first:100,after:$cursor) {
+                      totalCount nodes { __typename } pageInfo { hasNextPage endCursor }
+                    }
+                  }
+                }
+              }"""
+              cursor = None
+              cursors = set()
+              count = 0
+              total = None
+              issue_identity = None
+              for _ in range(100):
+                  issue = graphql(query, cursor, issue_number)["issue"]
+                  current = {key: value for key, value in issue.items() if key != "timelineItems"}
+                  if issue_identity is not None and current != issue_identity:
+                      raise ValueError()
+                  issue_identity = current
+                  if (issue["number"] != issue_number or not issue["id"] or not issue["databaseId"]
+                          or issue["author"]["login"] != owner or not issue["author"]["databaseId"]
+                          or "lastEditedAt" not in issue or not isinstance(issue["body"], str)):
+                      raise ValueError()
+                  timeline = issue["timelineItems"]
+                  if total is not None and total != timeline["totalCount"]:
+                      raise ValueError()
+                  total = timeline["totalCount"]
+                  count += len(timeline["nodes"])
+                  if not all(item["__typename"] for item in timeline["nodes"]):
+                      raise ValueError()
+                  page = timeline["pageInfo"]
+                  if not page["hasNextPage"]:
+                      break
+                  cursor = page["endCursor"]
+                  if not cursor or cursor in cursors:
+                      raise ValueError()
+                  cursors.add(cursor)
+              else:
+                  raise ValueError()
+              if count != total:
+                  raise ValueError()
+              print("PASS issue edit metadata and paginated state/title event types")
+
+              stage = "run-attempt"
+              runs = request(f"/repos/{repository}/actions/runs?status=success&per_page=30")
+              candidates = [run for run in runs["workflow_runs"]
+                            if run["status"] == "completed" and run["conclusion"] == "success"]
+              if not candidates:
+                  raise ValueError()
+              run_id = candidates[0]["id"]
+              attempt = candidates[0]["run_attempt"]
+              if type(run_id) is not int or run_id <= 0 or type(attempt) is not int or attempt <= 0:
+                  raise ValueError()
+              run = request(f"/repos/{repository}/actions/runs/{run_id}")
+              if run["id"] != run_id or run["run_attempt"] != attempt or run["status"] != "completed":
+                  raise ValueError()
+              print("PASS exact workflow run and attempt")
+
+              stage = "attempt-jobs"
+              count = 0
+              total = None
+              for page in range(1, 101):
+                  jobs = request(f"/repos/{repository}/actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100&page={page}")
+                  if total is not None and total != jobs["total_count"]:
+                      raise ValueError()
+                  total = jobs["total_count"]
+                  for job in jobs["jobs"]:
+                      if not job["id"] or not isinstance(job["steps"], list):
+                          raise ValueError()
+                  count += len(jobs["jobs"])
+                  if count == total:
+                      break
+                  if not jobs["jobs"] or count > total:
+                      raise ValueError()
+              else:
+                  raise ValueError()
+              if not count:
+                  raise ValueError()
+              print("PASS complete attempt job and step metadata")
+          except urllib.error.HTTPError as error:
+              print(f"FAIL {stage}: HTTP {error.code}", file=sys.stderr)
+              sys.exit(1)
+          except Exception as error:
+              print(f"FAIL {stage}: {type(error).__name__}", file=sys.stderr)
+              sys.exit(1)
+          PY
+
   verify:
     name: Verify exact already-published native package
     # Only owner-controlled source and the existing public verifier. PR results
