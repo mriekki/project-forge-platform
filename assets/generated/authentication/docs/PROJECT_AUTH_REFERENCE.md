@@ -164,6 +164,53 @@ before admitting the Project account. Email-only matching never grants
 access. Sign-in creates an opaque seven-day Project session, not a
 Registry session.
 
+### Optional application-owned membership in invitation redemption
+
+Use the existing two-argument `AddProjectForgeProjectAuth(services, configuration)`
+(or local equivalent) for unchanged account-only behavior. An application that
+needs atomic membership admission can explicitly pass a
+`ProjectInvitationParticipant` delegate as the third argument to
+`AddProjectForgeProjectAuth` or `AddProjectForgeLocalProjectAuth`. The store
+also exposes a corresponding explicit `RedeemInvitation` overload.
+
+The synchronous trusted server callback receives the validated invitation ID,
+inviter account ID, verified Google identity and Project account, plus the
+borrowed SQLite connection and transaction. Return true only after the
+application's membership rules and writes succeed. Use explicitly provisioned
+consumer-owned `app_` tables in the **same physical database**, with all SQL
+commands enlisted in the supplied transaction. Do not create or migrate
+schema during redemption, open another database/connection, commit/rollback
+or dispose the borrowed handles, retain them, perform external side effects
+or use asynchronous work. Auth owns the transaction and session issuance;
+the callback is trusted application code, not a sandbox.
+
+Denial, callback failure or failed commit does not return a successful
+redemption or session cookie. An exact already-bound, enabled, email-verified
+Google account whose stored normalized email matches the invitation may be
+reused only in the opted-in path. No email-only linking, role changes or
+first-administrator promotion. A committed invitation cannot be replayed,
+even if the HTTP response was lost; retry after actual rollback is permitted.
+Ordinary sign-in is unchanged. The consuming application must enforce current
+membership on its protected routes; a Project session alone does not grant
+household membership.
+
+The existing server-side creation result exposes an opaque `Id` alongside
+the original token and expiry. Trusted application code can call
+`RevokeInvitation(administratorSession, invitationId, now)` to invalidate
+an unused pending invitation; administrator authority and the terminal
+transition are checked in the same transaction. No new public endpoint or
+UI is provided. A non-null `consumed_utc` now means terminal unavailable
+(redeemed **or** invalidated), never proof of successful admission. The row
+continues to count towards existing quotas; invalidation does not remove
+already admitted accounts or sessions.
+
+Membership tables share the Auth database's consistency and recovery
+boundary. See AUTH_RECOVERY_RETENTION.md for the explicit extra-table
+declaration. Do not bypass the existing local setup or recovery HOLD and
+quiescence requirements when creating or accessing these tables. This
+extension does not qualify new recovery, passkey or provider combinations,
+or a physically separate membership database.
+
 ## Disposable container deployment (review-only templates)
 
 The Auth Kit now includes

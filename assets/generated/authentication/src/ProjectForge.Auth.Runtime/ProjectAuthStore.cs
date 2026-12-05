@@ -16,7 +16,27 @@ public sealed record ProjectAuthSession(
     string Token, string AccountId, DateTimeOffset ExpiresAt);
 public sealed record VerifiedGoogleIdentity(
     string Issuer, string Subject, string Email, bool EmailVerified);
-public sealed record ProjectInvitation(string Token, DateTimeOffset ExpiresAt);
+public sealed record ProjectInvitation(string Token, DateTimeOffset ExpiresAt)
+{
+    // Server-side opaque identifier, not a bearer credential. Preserve the
+    // original positional construction and deconstruction contract.
+    public string Id { get; init; } = string.Empty;
+}
+
+public sealed record ProjectInvitationRedemption(
+    string InvitationId, string InvitedByAccountId,
+    VerifiedGoogleIdentity Identity, ProjectAccount Account);
+
+/// <summary>
+/// Optional trusted application code. Write only consumer-owned tables in the
+/// supplied transaction on the same database. Return false to deny admission.
+/// The connection and transaction are borrowed: do not commit, roll back,
+/// dispose, retain, open another store, perform external effects or run async
+/// work. Auth owns commit and session issuance. This is not a sandbox.
+/// </summary>
+public delegate bool ProjectInvitationParticipant(
+    ProjectInvitationRedemption redemption, SqliteConnection connection,
+    SqliteTransaction transaction);
 public sealed record ProjectAuthResult(
     bool Succeeded, string ReasonCode, ProjectAuthSession? Session, ProjectAccount? Account);
 
@@ -523,56 +543,144 @@ public sealed partial class ProjectAuthStore
         }
         var token = NewToken();
         var expiry = now.AddHours(48);
+        var inviteId = Id();
         using var cmd = Sql(db, tx, """
             INSERT INTO invitations(id,recipient_email,recipient_normalized,
                                     token_hash,expires_utc,created_by,created_utc)
             VALUES($id,$email,$norm,$hash,$expires,$actor,$created)
-            """, ("$id", Id()), ("$email", email.Trim()), ("$norm", normalized),
+            """, ("$id", inviteId), ("$email", email.Trim()), ("$norm", normalized),
                 ("$hash", Hash(token)), ("$expires", Utc(expiry)),
                 ("$actor", actorId), ("$created", Utc(now)));
         cmd.ExecuteNonQuery();
         tx.Commit();
-        return new ProjectInvitation(token, expiry);
+        return new ProjectInvitation(token, expiry) { Id = inviteId };
+    }
+
+    /// <summary>
+    /// Invalidate an unused invitation by opaque ID using an active Project
+    /// administrator session. consumed_utc is a terminal unavailable marker
+    /// (redemption OR invalidation), not proof of successful membership.
+    /// Keep the row for existing quotas; this does not revoke admitted users.
+    /// </summary>
+    public bool RevokeInvitation(string administratorSession, string invitationId, DateTimeOffset now)
+    {
+        if (administratorSession is null || !TokenPattern.IsMatch(administratorSession) ||
+            !Guid.TryParseExact(invitationId, "N", out var id) ||
+            !string.Equals(id.ToString("N"), invitationId, StringComparison.Ordinal))
+            return false;
+        using var db = Open();
+        using var tx = db.BeginTransaction(deferred: false);
+        using (var admin = Sql(db, tx, """
+            SELECT COUNT(*) FROM sessions s JOIN accounts a ON a.id=s.account_id
+            WHERE s.token_hash=$hash AND s.revoked_utc IS NULL AND s.expires_utc>$now
+              AND a.is_admin=1 AND a.disabled=0 AND a.email_verified=1
+            """, ("$hash", Hash(administratorSession)), ("$now", Utc(now))))
+        {
+            if (Convert.ToInt32(admin.ExecuteScalar(), CultureInfo.InvariantCulture) != 1)
+                return false;
+        }
+        using var revoke = Sql(db, tx, """
+            UPDATE invitations SET consumed_utc=$now
+            WHERE id=$id AND consumed_utc IS NULL AND expires_utc>$now
+            """, ("$id", invitationId), ("$now", Utc(now)));
+        if (revoke.ExecuteNonQuery() != 1) return false;
+        tx.Commit();
+        return true;
     }
 
     public ProjectAuthResult RedeemInvitation(
-        VerifiedGoogleIdentity principal, string token, DateTimeOffset now)
+        VerifiedGoogleIdentity principal, string token, DateTimeOffset now) =>
+        RedeemInvitationCore(principal, token, now, null);
+
+    public ProjectAuthResult RedeemInvitation(
+        VerifiedGoogleIdentity principal, string token, DateTimeOffset now,
+        ProjectInvitationParticipant participant)
+    {
+        // Explicit opt-in never falls back to the legacy admission path.
+        if (participant is null)
+            return new(false, "invitation-unavailable", null, null);
+        try { return RedeemInvitationCore(principal, token, now, participant); }
+        catch (Exception ex) when (ex is SqliteException or InvalidOperationException
+            or IOException or UnauthorizedAccessException or ArgumentException)
+        {
+            // Includes open/admission, transaction and commit failure.
+            // Never retry an uncertain commit or disclose DB diagnostics.
+            return new(false, "invitation-unavailable", null, null);
+        }
+    }
+
+    private ProjectAuthResult RedeemInvitationCore(
+        VerifiedGoogleIdentity principal, string token, DateTimeOffset now,
+        ProjectInvitationParticipant? participant)
     {
         if (!ValidIdentity(principal) || token is null || !TokenPattern.IsMatch(token))
             return new(false, "invitation-unavailable", null, null);
         var normalized = NormalizeEmail(principal.Email);
         using var db = Open();
         using var tx = db.BeginTransaction(deferred: false);
-        string inviteId, recipient, expiry;
+        string inviteId, recipient, expiry, inviter;
         using (var cmd = Sql(db, tx, """
-            SELECT id,recipient_normalized,expires_utc
+            SELECT id,recipient_normalized,expires_utc,created_by
             FROM invitations WHERE token_hash=$hash AND consumed_utc IS NULL
-            """, ("$hash", Hash(token)))
-        )
+            """, ("$hash", Hash(token))))
         using (var r = cmd.ExecuteReader())
         {
             if (!r.Read()) return new(false, "invitation-unavailable", null, null);
             inviteId = r.GetString(0);
             recipient = r.GetString(1);
             expiry = r.GetString(2);
+            inviter = r.GetString(3);
         }
         if (recipient != normalized || now >= ReadUtc(expiry))
             return new(false, "invitation-unavailable", null, null);
-        var accountId = Id();
         try
         {
-            using (var cmd = Sql(db, tx, """
-                INSERT INTO accounts (id,email,normalized_email,email_verified,is_admin,disabled,created_utc)
-                VALUES($id,$email,$norm,1,0,0,$created)
-                """, ("$id", accountId), ("$email", principal.Email.Trim()),
-                    ("$norm", normalized), ("$created", Utc(now))))
-                cmd.ExecuteNonQuery();
-            using (var identity = Sql(db, tx, """
-                INSERT INTO external_identities(account_id,issuer,subject)
-                VALUES($id,$iss,$sub)
-                """, ("$id", accountId), ("$iss", principal.Issuer),
-                    ("$sub", principal.Subject)))
+            string? accountId = null;
+            if (participant is not null)
+            {
+                using var linked = Sql(db, tx, """
+                    SELECT account_id FROM external_identities
+                    WHERE issuer=$iss AND subject=$sub
+                    """, ("$iss", principal.Issuer), ("$sub", principal.Subject));
+                accountId = linked.ExecuteScalar() as string;
+            }
+            var created = accountId is null;
+            if (accountId is null)
+            {
+                accountId = Id();
+                using (var cmd = Sql(db, tx, """
+                    INSERT INTO accounts (id,email,normalized_email,email_verified,is_admin,disabled,created_utc)
+                    VALUES($id,$email,$norm,1,0,0,$created)
+                    """, ("$id", accountId), ("$email", principal.Email.Trim()),
+                        ("$norm", normalized), ("$created", Utc(now))))
+                    cmd.ExecuteNonQuery();
+                using var identity = Sql(db, tx, """
+                    INSERT INTO external_identities(account_id,issuer,subject)
+                    VALUES($id,$iss,$sub)
+                    """, ("$id", accountId), ("$iss", principal.Issuer),
+                        ("$sub", principal.Subject));
                 identity.ExecuteNonQuery();
+            }
+            var account = AccountById(db, tx, accountId);
+            // Existing account reuse is only by the exact bound provider key,
+            // never by email, and cannot promote or change its stored identity.
+            if (account is not { Disabled: false, EmailVerified: true } ||
+                account.NormalizedEmail != normalized)
+                return new(false, "invitation-unavailable", null, null);
+            if (participant is not null)
+            {
+                try
+                {
+                    if (!participant(new(inviteId, inviter, principal, account), db, tx))
+                        return new(false, "invitation-unavailable", null, null);
+                }
+                catch (Exception)
+                {
+                    // Trusted application failure: dispose the uncommitted
+                    // transaction and return only a generic admission denial.
+                    return new(false, "invitation-unavailable", null, null);
+                }
+            }
             using (var consume = Sql(db, tx, """
                 UPDATE invitations SET consumed_utc=$time
                 WHERE id=$id AND consumed_utc IS NULL
@@ -582,9 +690,8 @@ public sealed partial class ProjectAuthStore
                     return new(false, "invitation-unavailable", null, null);
             }
             var session = IssueWithin(db, tx, accountId, now);
-            var account = AccountById(db, tx, accountId);
             tx.Commit();
-            return new(true, "invited-account-created", session, account);
+            return new(true, created ? "invited-account-created" : "invited-account-reused", session, account);
         }
         catch (SqliteException ex) when (ex.SqliteErrorCode == 19)
         {

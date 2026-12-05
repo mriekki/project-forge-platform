@@ -62,9 +62,20 @@ def validate_declaration(value: object) -> dict:
         raise RecoveryError("Invalid Project identity")
     if type(row["authenticationPolicy"]) is not str or row["authenticationPolicy"] not in ALLOWED_POLICIES:
         raise RecoveryError("Explicit authentication recovery policy required")
-    database = _object(row["database"], {"artifact", "format"}, "database")
-    if database != {"artifact": "auth.sqlite", "format": "sqlite3"}:
+    database = row["database"]
+    if (type(database) is not dict or set(database) not in (
+            {"artifact", "format"}, {"artifact", "format", "consumerTables"}) or
+            database.get("artifact") != "auth.sqlite" or
+            database.get("format") != "sqlite3"):
         raise RecoveryError("Unsupported database artifact")
+    # Explicit Project-owned names only; never learn permissions from the
+    # database. The app_ namespace is separate from Auth/SQLite/recovery tables.
+    consumer_tables = database.get("consumerTables", [])
+    if (type(consumer_tables) is not list or
+            any(type(name) is not str or not re.fullmatch(
+                r"app_[a-z][a-z0-9_]{0,62}", name) for name in consumer_tables) or
+            len(set(consumer_tables)) != len(consumer_tables)):
+        raise RecoveryError("Invalid consumer-owned table declaration")
     ring = _object(row["keyRing"], {"directory", "required"}, "keyRing")
     if ring != {"directory": "keys", "required": True}:
         raise RecoveryError("Persistent DataProtection key ring is required")
@@ -182,7 +193,8 @@ def inspect_isolated_set(root: Path, declaration: dict, receipt: object) -> dict
             },
         }
         if (integrity != ("ok",) or fk is not None or version != (1,) or
-                tables != set(expected_columns)):
+                tables != set(expected_columns) | set(
+                    declaration["database"].get("consumerTables", []))):
             raise RecoveryError("Auth Kit schema or SQLite integrity invalid")
         for name, columns in expected_columns.items():
             found = {
