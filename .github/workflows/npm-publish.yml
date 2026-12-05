@@ -918,6 +918,8 @@ jobs:
           VERSION: ${{ needs.native-dispatch-preflight.outputs.version }}
           CANDIDATE_SHA: ${{ needs.native-dispatch-preflight.outputs.candidateSha256 }}
           PROVENANCE_URL: ${{ inputs.mode == 'verify' && inputs.provenance_url || needs.native-dispatch-publish.outputs.provenanceUrl }}
+          PUBLICATION_RUN_ID: ${{ inputs.mode == 'verify' && inputs.publication_run_id || github.run_id }}
+          SOURCE_COMMIT: ${{ needs.native-dispatch-preflight.outputs.sourceCommit }}
         run: |
           set -euo pipefail
           test "$(npm --version)" = 10.9.9
@@ -938,8 +940,8 @@ jobs:
           mkdir "$RUNNER_TEMP/pf-registry" "$RUNNER_TEMP/pf-neutral-smoke"
           (
             cd "$RUNNER_TEMP/pf-registry"
-            npm view "@mriekki/project-forge@$VERSION" --json --registry=https://registry.npmjs.org/ \
-              > "$RUNNER_TEMP/registry-metadata.json"
+            node "$GITHUB_WORKSPACE/scripts/wait-registry-visibility.mjs" "$VERSION" \
+              "$RUNNER_TEMP/registry-metadata.json" "$user_config" "$global_config"
             npm view @mriekki/project-forge time --json --registry=https://registry.npmjs.org/ \
               > "$RUNNER_TEMP/registry-times.json"
             npm view @mriekki/project-forge dist-tags --json --registry=https://registry.npmjs.org/ \
