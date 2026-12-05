@@ -1,10 +1,10 @@
 {
   "schemaVersion": 2,
   "package": "@mriekki/project-forge",
-  "version": "4.37.0",
+  "version": "4.37.1",
   "components": {
     "core": {
-      "revision": "2bf89a1963d6cfd95c03b9aceb2867561c9fcce0",
+      "revision": "ee9c30ba8e7420c5331f88cfb2f7ea449fe4e59c",
       "distribution": "greenfield-workspace",
       "files": [
         {
@@ -65,7 +65,7 @@
         {
           "source": "core/skills/start-work/SKILL.md",
           "destination": ".github/skills/start-work/SKILL.md",
-          "sha256": "193758e8e893cafb159e9f4a70e843d37e301bb78cc919c01e53d55806dd466d"
+          "sha256": "0cc4203b948fb4a9d44487ef3f60f701f3b2db46af78d781a8d4e9f4986e2488"
         },
         {
           "source": "core/skills/setup/SKILL.md",
@@ -105,7 +105,7 @@
         {
           "source": "core/skills/deliver/SKILL.md",
           "destination": ".github/skills/deliver/SKILL.md",
-          "sha256": "c8a48bc63a88f7c5e09d382a098d596021e04817d419f49af535bf59acc31481"
+          "sha256": "0e84bc5d22ff057fcda8d37c0366d47371f9d1cd9d57f4c8e1a7e1f6414e67d5"
         },
         {
           "source": "core/skills/work-item-status/SKILL.md",
@@ -390,12 +390,12 @@
         {
           "source": "core/process/ENGINEERING_BACKLOG.md",
           "destination": "docs/process/ENGINEERING_BACKLOG.md",
-          "sha256": "ebbd85087a1281becd389be42d14a621967676eee9ca8c1eb60cca2026ef34e3"
+          "sha256": "3b160fcf3c48c37db9a457e08f560701a2a07fe5ee8a8efe5b5487da04ce1c8f"
         },
         {
           "source": "core/skills/manage-backlog/SKILL.md",
           "destination": ".github/skills/manage-backlog/SKILL.md",
-          "sha256": "9713817cc95c7ef18317830c1f80d83eaf41a2045bba6693388285fc0ee61832"
+          "sha256": "7ed5ea87bb17a01ed439e4508146e51229af0a6300652f91a7ba5eb03c1439fc"
         },
         {
           "source": "core/skills/brainstorm/SKILL.md",
@@ -450,7 +450,7 @@
         {
           "source": "core/skills/start-work/SKILL.md",
           "destination": ".agents/skills/start-work/SKILL.md",
-          "sha256": "193758e8e893cafb159e9f4a70e843d37e301bb78cc919c01e53d55806dd466d"
+          "sha256": "0cc4203b948fb4a9d44487ef3f60f701f3b2db46af78d781a8d4e9f4986e2488"
         },
         {
           "source": "core/codex/explicit-only.openai.yaml",
@@ -530,7 +530,7 @@
         {
           "source": "core/skills/deliver/SKILL.md",
           "destination": ".agents/skills/deliver/SKILL.md",
-          "sha256": "c8a48bc63a88f7c5e09d382a098d596021e04817d419f49af535bf59acc31481"
+          "sha256": "0e84bc5d22ff057fcda8d37c0366d47371f9d1cd9d57f4c8e1a7e1f6414e67d5"
         },
         {
           "source": "core/codex/explicit-only.openai.yaml",
@@ -715,7 +715,7 @@
         {
           "source": "core/skills/manage-backlog/SKILL.md",
           "destination": ".agents/skills/manage-backlog/SKILL.md",
-          "sha256": "9713817cc95c7ef18317830c1f80d83eaf41a2045bba6693388285fc0ee61832"
+          "sha256": "7ed5ea87bb17a01ed439e4508146e51229af0a6300652f91a7ba5eb03c1439fc"
         },
         {
           "source": "core/codex/explicit-only.openai.yaml",
@@ -763,7 +763,7 @@
       }
     },
     "deployment": {
-      "revision": "2bf89a1963d6cfd95c03b9aceb2867561c9fcce0",
+      "revision": "ee9c30ba8e7420c5331f88cfb2f7ea449fe4e59c",
       "distribution": "greenfield-project",
       "files": [
         {
@@ -909,7 +909,7 @@
         {
           "source": "src/project_forge_deployment/evidence_records.py",
           "destination": "tools/project-forge-deployment/project_forge_deployment/evidence_records.py",
-          "sha256": "b827716ed1a5ba7daa65e41b9a2812c0ac4dd804a4d9321a3c8aec26831b5d0c"
+          "sha256": "e7a2d1b77bad10fe83069fc3a9895871023ff1f970302f8fe8d6afb146764adc"
         },
         {
           "source": "src/project_forge_deployment/application_publication_status.py",
@@ -919,7 +919,7 @@
         {
           "source": "src/project_forge_deployment/deployment_evidence_handoff.py",
           "destination": "tools/project-forge-deployment/project_forge_deployment/deployment_evidence_handoff.py",
-          "sha256": "f1829bf286197f4be2f778dccfa8442e21a8e7b7a40020e2a41685d36b1261ec"
+          "sha256": "72ef7ee1cdc55680773e51a3f9b2bded923a1735e56d3ae83024f159f07996ff"
         },
         {
           "source": "src/project_forge_deployment/release_reconciliation.py",

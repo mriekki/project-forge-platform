@@ -175,5 +175,3 @@ def load_inventory(path):
     if len(data) > MAX_INPUT:
         raise ValueError("inventory exceeds size limit")
     return data
-
-

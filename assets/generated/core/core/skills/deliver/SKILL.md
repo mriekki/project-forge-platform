@@ -321,6 +321,8 @@ Never use force deletion merely to bypass uncertainty.
 
 If any safety condition fails, preserve the branch and report `BRANCH CLEANUP PENDING` with the exact reason instead of asking repetitive yes/no questions.
 
+Reconcile any temporary worktree you created for this delivered work. Within authorized delivery scope, remove only that exact worktree after verifying that no other session is using it and that its commits, tracked and untracked changes, ignored files, and evidence are no longer needed. Never force-remove a dirty worktree or delete session history. If safety or authorization is uncertain, preserve it and report the reason; unrelated or accumulated worktrees require separate scoped authorization.
+
 ## 11. Delivery completion and optional learning handoff
 
 First report the observed engineering outcome:

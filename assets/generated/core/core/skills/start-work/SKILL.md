@@ -28,6 +28,8 @@ Never blur these states:
 
 ## 1. Resolve the requested work
 
+Use the primary development workspace by default. Verify the actual working directory, repository, branch, base commit, HEAD, and working-tree state before implementation. Create another worktree or clone only for necessary isolation, parallel work, or validation; reuse a suitable existing workspace when safe.
+
 Read `.github/project-forge-workspace.json` when present.
 
 Resolve only the context needed:

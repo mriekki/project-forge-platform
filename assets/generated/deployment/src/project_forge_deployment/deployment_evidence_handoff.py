@@ -388,5 +388,3 @@ def write_export(bundle, output):
             handle.write(text)
     else:
         print(text, end="")
-
-
