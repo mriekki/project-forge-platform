@@ -4,13 +4,13 @@ After:
 
 ```text
 implementation complete
-→ relevant local checks satisfactory
+→ relevant checks satisfactory (reuse equivalent observed CI/native evidence)
 → appropriate review satisfactory
-→ human meaningful local-diff approval (STANDARD/ELEVATED or stricter policy)
-   OR eligible LIGHT combined acceptance: explicit scoped PR preparation authorization
+→ human meaningful local-diff approval (ELEVATED or when combined acceptance is not authorized/permitted)
+   OR eligible LIGHT/STANDARD combined acceptance: explicit scoped PR preparation authorization
 ```
 
-run `/deliver`.
+continue directly into the `/deliver` workflow in the capable current session.
 
 Normal delivery is intentionally streamlined:
 
@@ -30,7 +30,7 @@ Normal delivery is intentionally streamlined:
 → delivery complete
 ```
 
-Invoking `/deliver` is the bounded authorization for the routine mechanics through PR creation/update and PR-CI inspection.
+Explicit bounded human delivery authorization covers routine mechanics through PR creation/update and PR-CI inspection; invoking `/deliver` is not a separate mandatory action or a grant of authority by itself.
 
 In a live capable host, **one bounded check watch** (for example, `gh pr checks <PR> --watch --interval 20`, subject to real host timeout/cancellation) should continue straight to the existing single Merge and finalize gate as soon as checks succeed. There is no need to invoke /deliver a second time when the same interactive session and exact evidence remain available. Never auto-merge or wait invisibly in the background. When a watch cannot complete, preserve the exact PR/head SHA/run ID and offer an accurate resume checkpoint; resume /deliver without redoing commits, PRs, approval or CI dispatches. After authorized merge, observe post-merge CI similarly, and distinguish the separate PR and main CI **events** from /deliver invocations.
 
@@ -42,9 +42,9 @@ Key rules:
 - inability to read branch-protection/ruleset admin settings alone is not a human gate and must not be converted into a Settings-page questionnaire; ask only when missing policy data creates a concrete block to merge/release,
 - `/start-work` should establish the short-lived work branch when implementation begins; `/deliver` may recover safely if reviewed work is still on the default branch,
 - PR templates are internal scaffolding and do not require a separate validation ceremony,
-- when the PR head/diff matches accepted local implementation, no duplicate final PR acceptance is needed; for eligible LIGHT work only, follow HUMAN_GATES.md's combined acceptance path and present the actual exact-head PR diff at the single acceptance + merge gate,
+- when the PR head/diff matches accepted local implementation, no duplicate final PR acceptance is needed; for eligible bounded LIGHT/STANDARD work, follow HUMAN_GATES.md's combined acceptance path and present the actual exact-head PR diff at the single acceptance + merge gate,
 - green PR CI is necessary evidence but never merge authorization by itself,
-- the explicit `Merge and finalize delivery` choice is both final acceptance of the observed PR and merge authorization,
+- the explicit `Merge and finalize delivery` choice or unambiguous conversational approval of that exact pending decision is both final acceptance of the observed PR and merge authorization,
 - if new commits/material diff changes/conflicts/regressed checks appear, final PR review is required before merge,
 - merge authorization is not production-deployment authorization,
 - for a normal short-lived delivered branch, `Merge and finalize delivery` also authorizes safe local/remote cleanup after applicable post-merge default-branch CI/policy evidence is satisfied,

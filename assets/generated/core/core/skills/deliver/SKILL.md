@@ -8,23 +8,23 @@ disable-model-invocation: true
 
 # Deliver
 
-Native Codex invocation is `$deliver` from `.agents/skills/deliver/SKILL.md`; Copilot uses `/deliver`. This is the same Core contract, not a new permission source. Verify real local `git` / `gh` capabilities and require human meaningful-diff acceptance and the single merge/finalize gate regardless of editor/agent; only the eligible LIGHT path in HUMAN_GATES.md combines those at the exact PR. Use a textual fallback when a Copilot-only UI/agent tool is missing; do not claim it ran. See `docs/project-forge/CODEX_EXECUTION_SURFACE.md`.
+Native Codex invocation is `$deliver` from `.agents/skills/deliver/SKILL.md`; Copilot uses `/deliver`. This is the same Core contract, not a new permission source. Verify actual repository tools (native `git` / `gh` or authenticated equivalent) and require human meaningful-diff acceptance and the single merge/finalize gate regardless of editor/agent; only the eligible LIGHT/STANDARD path in HUMAN_GATES.md combines those at the exact PR. Use a textual fallback when a Copilot-only UI/agent tool is missing; do not claim it ran. See `docs/project-forge/CODEX_EXECUTION_SURFACE.md`.
 
 `/deliver` is the clear handoff after:
 
 ```text
 implementation complete
-→ relevant local checks satisfactory
+→ relevant checks satisfactory (reuse valid observed CI/native evidence; no redundant local run)
 → appropriate review satisfactory
-→ human meaningful-diff approval (STANDARD/ELEVATED or stricter policy)
-   OR eligible LIGHT combined acceptance: explicit scoped PR preparation authorization
+→ human meaningful-diff approval (ELEVATED or when combined acceptance is not authorized/permitted)
+   OR eligible LIGHT/STANDARD combined acceptance: explicit scoped PR preparation authorization
 ```
 
 Existing repository conventions outrank Project Forge defaults. Preserve branch rules, PR template, CI, merge strategy, required reviews, long-lived branch policy, and other repository policy.
 
 ## 1. Authorization model
 
-Because `/deliver` is manually invoked, invoking it is one bounded authorization for the routine delivery mechanics of the reviewed, human-authorized work item. Eligible LIGHT work may prepare an exact scoped PR before human acceptance only under HUMAN_GATES.md's explicit LIGHT combined acceptance and merge contract. Never mark the implementation accepted until the human accepts its exact review subject. Keep a delivery started in VS Code Copilot Chat in that interface when host tools can run the deterministic repository commands; a separate Copilot CLI session is not required for automation:
+Continue directly into delivery in the capable current session when already authorized; `/deliver` invokes the same bounded workflow, not a mandatory separate invocation. Eligible LIGHT/STANDARD work may prepare an exact scoped PR before human acceptance only under HUMAN_GATES.md's explicit LIGHT/STANDARD combined acceptance and merge contract. Never mark the implementation accepted until the human accepts its exact review subject. Keep delivery in the current capable session, including ChatGPT with authenticated repository tools. Use native commands when supported, and hand off only for real missing capability:
 
 ```text
 establish/recover the short-lived work branch when needed
@@ -44,7 +44,7 @@ Invocation does **not** authorize merge, production deployment, force push, unre
 
 ### Linked GitHub Issue and local-document traceability
 
-When the configured source is `github-issues`, resolve the **exact canonical Issue** first and include its verified URL in the PR/work-item traceability. A prior stable `FB-...`/`EN-...` ID is not a GitHub Issue number; use only verified Issue/document mapping. Preserve any existing version-controlled approved `docs/work-items/` requirements and plan links. Do not paste a duplicate Issue body into local Markdown, reset approved requirements, silently change acceptance scope, or close a work item solely because code merged. Distinguish engineering delivery from verified Production release. Missing Issue access or conflicting mappings block Issue-state updates and must be reported without altering the human review and merge gates.
+When the configured source is `github-issues`, resolve the **exact canonical Issue** first and include its verified URL in the PR/work-item traceability. A prior stable `FB-...`/`EN-...` ID is not a GitHub Issue number; use only verified Issue/document mapping. Preserve any existing version-controlled approved `docs/work-items/` requirements and plan links. Do not paste a duplicate Issue body into local Markdown, reset approved requirements, silently change acceptance scope, or close a work item solely because code merged. Distinguish engineering delivery from published availability, verified consumer adoption and Production release. Close ordinary work on actual accepted engineering delivery when its requirements are met; ordinary unexercised consumer usage is not a separate mandatory gate. Track unmet material acceptance explicitly and route real regressions upstream. Missing Issue access or conflicting mappings block Issue-state updates and must be reported without altering the human review and merge gates.
 
 ## 2. Phases
 
@@ -63,7 +63,7 @@ Phase H never changes whether engineering delivery is complete.
 
 ## 3. Resume-aware initial inspection
 
-Inspect only what is needed to determine the furthest safe delivery state, such as:
+Inspect only what is needed to determine the furthest safe delivery state. Use the native commands below or authenticated equivalent repository/PR operations; do not require a local clone merely to repeat observable remote evidence. When editing a local workspace, verify its actual state rather than infer cleanliness from remote refs. For example:
 
 ```text
 git branch --show-current
@@ -82,9 +82,9 @@ gh auth status
 gh pr status
 ```
 
-Resolve current work-item/review evidence and detect already-completed delivery steps.
+Resolve current work-item/review evidence and detect already-completed delivery steps. Apply the material residual acceptance check below before scoped PR preparation or implementation acceptance, whichever comes first, and again before merge.
 
-If implementation, required local checks, appropriate review, or human meaningful-diff approval are not ready, route back to the missing gate. The sole exception to pre-PR human diff acceptance is the explicitly authorized eligible LIGHT combined acceptance path in HUMAN_GATES.md. Reassess scope/risk on resume; uncertainty or escalation requires the normal gates. Do not perform delivery writes merely because `/deliver` was invoked too early.
+If implementation, applicable pre-PR checks, appropriate review, or required pre-PR human acceptance are not ready, route back to the missing gate. A required check configured to run at PR time is evaluated at the final PR gate, not duplicated locally merely to prepare the PR. The sole exception to pre-PR human diff acceptance is the explicitly authorized eligible LIGHT/STANDARD combined acceptance path in HUMAN_GATES.md. Reassess scope/risk on resume; uncertainty or escalation requires the normal gates. Do not perform delivery writes merely because `/deliver` was invoked too early.
 
 If `/deliver` is rerun after interruption/tool unavailability, continue from the observed safe state. Do not repeat already-completed branch/commit/push/PR operations and do not ask the human to re-authorize the same routine mechanics.
 
@@ -94,6 +94,22 @@ Examples:
 - branch pushed + no PR → create PR and continue;
 - PR exists + CI pending → inspect/recheck CI;
 - PR merged + post-merge CI pending → resume observation/finalization rather than starting over.
+
+### Material residual acceptance
+
+Compare the authoritative work item's accepted criteria (including approved requirements/plan changes) with the actual diff, review findings, observed checks and dependencies. Identify material residual acceptance gaps: unmet accepted outcomes or evidence that matters to accepting the work. Do not invent requirements or perform exhaustive consumer feature exercises. Accepted non-scope, optional improvements, ordinary unexercised consumer usage, and checks not yet due at their applicable gate are not gaps by themselves. Report unverified behavior truthfully. If no newly unresolved material gap exists, continue without an additional question. Reuse an explicitly recorded disposition only while its scope, risk, evidence and obligations remain applicable.
+
+For newly unresolved material gaps, show the criterion, observed shortfall, impact, and proposed owner and evidence/follow-up trigger. Within the existing meaningful acceptance flow, offer one bounded decision (using the same host-native single-select or concise textual fallback as other decisions):
+
+- **Resolve now** — recommended for most ordinary recoverable gaps; continue authorized work within the accepted scope.
+- **Defer explicitly** — only for an eligible gap, with an authorized linked follow-up work item or an explicitly retained obligation on the owning work item.
+- **Stop and reconcile scope** — when the accepted outcome or safe disposition is unclear.
+
+Record the actual human disposition, accepted scope, supporting evidence, owner and remaining obligation/trigger in the authoritative work item or linked PR (use the configured work-item authority and existing write authorization). Obtain exact follow-up write authorization where needed; do not claim a follow-up exists until verified. If a necessary disposition cannot be recorded durably, preserve the gap and stop affected delivery. Silence, READY, green CI, or merge approval alone cannot imply deferral. Do not ask again about an unchanged applicable disposition.
+
+Resolve-now is not authority to expand scope. Material changes to approved requirements, architecture, security, schema/data handling, externally visible behavior, dependencies, verification strategy or risk reopen the applicable requirements/plan/review/authorization gates under HUMAN_GATES.md before affected writes. Apply risk-appropriate review to changed evidence; do not add independent review merely because a gap was discovered.
+
+A blocking defect, missing or failed mandatory delivery proof, required review, or protected authorization cannot be made acceptable by deferral. Required security, release, provider, recovery and Production safeguards remain mandatory at their applicable gates. Do not present an ineligible deferral as a permitted choice. If only part of the work can safely be delivered, identify the separately acceptable slice and remaining accepted obligations; obtain the required review, scope-specific meaningful acceptance and explicit merge approval for that slice under existing policy. A partial-scope READY is not READY for the complete work item. Keep unmet original acceptance open/tracked unless actual authorized scope reconciliation supports truthful closure. Never use automatic closing keywords for incomplete work.
 
 ## 4. Short-lived branch handling
 
@@ -121,13 +137,13 @@ Stop instead when:
 
 Proceed automatically within `/deliver` authorization:
 
-1. Selectively stage only the accepted delivery scope (or the explicitly authorized and reviewed LIGHT scope awaiting exact PR acceptance). Do not use blind `git add .` when unrelated changes exist.
-2. Inspect staged diff/stat and verify it still matches the human-accepted implementation scope or explicitly authorized LIGHT scope; stop for unrelated changes.
+1. Selectively stage only the accepted delivery scope (or the explicitly authorized and reviewed LIGHT/STANDARD scope awaiting exact PR acceptance). Do not use blind `git add .` when unrelated changes exist.
+2. Inspect staged diff/stat and verify it still matches the human-accepted implementation scope or explicitly authorized LIGHT/STANDARD scope; stop for unrelated changes.
 3. Generate a concise repository-appropriate commit message; do not create a separate commit-message approval ceremony unless ambiguity is material.
 4. Commit.
 5. Push normally without force.
 6. Create a normal PR when none exists, or update/use the existing branch PR when appropriate.
-7. Use Draft PR only when repository policy/convention requires it or meaningful work is still intentionally incomplete. A normal ready PR is the default for completed, reviewed work; a LIGHT PR prepared for combined acceptance is not yet human-accepted.
+7. Use Draft PR only when repository policy/convention requires it or meaningful work is still intentionally incomplete. A normal ready PR is the default for completed, reviewed work; an eligible LIGHT/STANDARD PR prepared for combined acceptance is not yet human-accepted.
 8. Populate the PR body from actual evidence only.
 9. Inspect PR CI.
 
@@ -137,8 +153,8 @@ PR evidence may include:
 - work item,
 - change summary,
 - approved requirements/acceptance criteria,
-- local checks actually observed,
-- Reviewer verdict,
+- checks actually observed and unverified behavior,
+- actual review type and findings (self-review or independent verdict as applicable),
 - known limitations/follow-up,
 - CI status when observed.
 
@@ -160,8 +176,8 @@ Stop before/during routine writes for:
 - unrelated/unexpected files,
 - possible secrets,
 - unclear work-item boundary,
-- known failing required local checks,
-- Reviewer `CHANGES REQUIRED`,
+- known failing required checks,
+- unresolved blocking self-review or independent Reviewer `CHANGES REQUIRED`,
 - conflicts,
 - Git/GitHub authentication/permission failure,
 - unexpected generated/tracked files,
@@ -218,24 +234,24 @@ Any code fix returns through the review/meaningful-diff gate as warranted before
 Before the merge gate, verify:
 - PR head branch/head SHA are the expected delivered branch/commit,
 - no unexpected commits appeared,
-- PR diff still represents the locally reviewed/accepted implementation or the exact reviewed and authorized LIGHT scope,
+- PR diff still represents the locally reviewed/accepted implementation or the exact reviewed and authorized LIGHT/STANDARD scope,
 - appropriate review/policy/check state is still satisfactory,
 - PR is mergeable under observed repository rules.
 
-If the final PR differs materially from the accepted local implementation, require final diff review before merge. Do not silently treat changed evidence as accepted.
+If the final PR differs materially from the accepted local implementation, require final diff review before merge. Do not silently treat changed evidence as accepted. Recheck material residual acceptance before MERGE READY, including newly discovered gaps or materially changed scope, risk, criteria, checks or dependencies on resume. Apply the material residual acceptance decision above to unresolved gaps; preserve mandatory checks and invalidate stale dispositions. Do not offer merge for an unresolved blocking gap or undisposed material acceptance gap.
 
 If a Draft PR was required earlier and all readiness conditions are now satisfied, mark it ready as routine delivery mechanics unless repository policy requires a different human/reviewer action.
 
 ## 8. Single merge + finalize gate
 
-When PR evidence still matches the accepted implementation (or the eligible LIGHT authorized scope and actual reviewed diff), and CI/policy are satisfactory, combine final PR acceptance and merge authorization into one meaningful gate. For eligible LIGHT this is the first human implementation acceptance; present the exact PR diff as PRIMARY, exact base/head, scope/risk, actual review type, and current CI. Do not fabricate Reviewer READY for self-review. First show:
+When PR evidence still matches the accepted implementation (or the eligible LIGHT/STANDARD authorized scope and actual reviewed diff), and CI/policy are satisfactory, combine final PR acceptance and merge authorization into one meaningful gate. For eligible LIGHT/STANDARD this is the first human implementation acceptance; present the exact PR diff as PRIMARY, exact base/head, scope/risk, actual review type, and current CI. Do not fabricate Reviewer READY for self-review. First show:
 
 ```text
 MERGE READY
 
 PR CI: GREEN
-Review: actual applicable review verdict (or LIGHT self-review if permitted)
-PR diff: matches accepted or authorized LIGHT delivery scope
+Review: actual applicable review verdict (or structured self-review if permitted)
+PR diff: matches accepted or authorized LIGHT/STANDARD delivery scope
 Mergeable/policy: <observed state>
 ```
 
@@ -253,7 +269,7 @@ Selecting `Merge and finalize delivery` means:
 - applicable post-merge default-branch CI/policy may be observed/rechecked automatically,
 - after that CI/policy evidence is satisfied, the delivered normal short-lived branch may be finalized automatically locally/remotely under the safety rules below.
 
-Do not present a second `Accept PR?` prompt immediately followed by `Merge?` when the evidence has not changed.
+Do not present a second `Accept PR?` prompt immediately followed by `Merge?` when the evidence has not changed. Unambiguous conversational approval of the exact pending merge/finalization decision suffices. Record it and continue; do not ask the human to paste a prompt back into the same session.
 
 If the human chooses to review the final PR diff, return to this same merge gate after the review if no new issues appear.
 
@@ -344,7 +360,7 @@ DELIVERY COMPLETE — BRANCH CLEANUP PENDING
 
 and preserve the branch.
 
-After engineering delivery is complete, use the accepted PR/work-item diff to classify optional learning relevance. This classification is read-only and does not create another delivery state.
+Report engineering completion of the delivered slice separately from work-item completion. If accepted material obligations remain, identify them and their recorded disposition/owner/trigger; the owning work item remains open unless its authorized acceptance contract has actually been satisfied or reconciled under ENGINEERING_BACKLOG.md. A merged PR does not itself complete a work item. After engineering delivery is complete, use the accepted PR/work-item diff to classify optional learning relevance. This classification is read-only and does not create another delivery state.
 
 Database relevance can include observed changes to entities/models, migrations, DDL/schema, SQL/query/repository/persistence code, indexes/constraints, ORM mappings, or transaction/concurrency behavior.
 

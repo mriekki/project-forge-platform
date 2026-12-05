@@ -251,4 +251,4 @@ Then offer review, more grilling/refinement, approval when applicable, or stop u
 
 Do not create implementation plans or production code.
 
-When requirements are ready, recommend `/start-work <ID-or-key>`. That command may prepare the implementation plan, but STANDARD/ELEVATED implementation still requires the distinct plan-approval gate defined by `/start-work`.
+When requirements are ready, recommend `/start-work <ID-or-key>`. That command may prepare the implementation plan, but implementation still requires explicit bounded authority under `/start-work`; resolve material STANDARD decisions before affected writes and obtain explicit ELEVATED final plan approval.

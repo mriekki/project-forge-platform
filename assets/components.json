@@ -1,7 +1,7 @@
 {
   "schemaVersion": 2,
   "package": "@mriekki/project-forge",
-  "version": "4.37.1",
+  "version": "4.37.2",
   "defaultProfile": "greenfield-project",
   "profiles": {
     "greenfield-project": {
@@ -67,7 +67,7 @@
   },
   "components": {
     "core": {
-      "revision": "ee9c30ba8e7420c5331f88cfb2f7ea449fe4e59c",
+      "revision": "a66aa601d4dc1ecb7b20eb5a99bdc5dc6d5dabcf",
       "version": "4.5.1",
       "distribution": "greenfield-workspace",
       "descriptor": "assets/core/distribution.json",
