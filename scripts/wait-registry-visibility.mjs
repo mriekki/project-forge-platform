@@ -10,8 +10,9 @@ import {strictJson} from './strict-json.mjs';
 const PKG = '@mriekki/project-forge';
 const VERSION = /^(0|[1-9]\d{0,5})\.(0|[1-9]\d{0,5})\.(0|[1-9]\d{0,5})$/;
 const REGISTRY = 'https://registry.npmjs.org/';
-const MAX_MS = 120_000;
-const MAX_ATTEMPTS = 10;
+// Permit ordinary registry propagation to finish within the existing 15-minute verifier job.
+const MAX_MS = 480_000;
+const MAX_ATTEMPTS = 36;
 
 export class VisibilityTimeout extends Error {}
 

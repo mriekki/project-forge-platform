@@ -230,6 +230,20 @@ npm trust list @mriekki/project-forge --json
 
 If npm returns `EOTP`, complete the browser authorization locally. Never paste or store its one-time URL or OTP in chat, repository files, or CI.
 
+## Ordinary mechanical release integration
+
+For the single-owner platform, routine releases of already accepted engineering should require one human publication decision, not approvals of mechanically verified artifacts. The owner's explicit invocation of the current canonical release workflow, under the adopted matching owner policy, scopes the ordinary integrations to publish-and-align by default (npm-only is an explicit opt-out). This exception takes effect only after the matching reviewed canonical release policy and deterministic integration guard are active. Public skill discovery, status inquiries, green CI or a generated evidence record do not authorize merges or publication. Record the actual owner scope and exact evidence in the existing release record; keep nonpublic evidence private.
+
+Only the following unchanged mechanical PR subjects are eligible:
+
+- the exact generated public distribution payload from accepted component inputs, version-only lockfile update and new immutable native selection matching the verified candidate and predecessor;
+- one new strict v3 receipt identical to the artifact of the successful existing verifier, bound to its original successful publisher run and exact registry identity;
+- separately scoped publish-and-align: one descriptor-only PR changing only generation.packageVersion, after receipt integration and existing exact live optional-profile qualification and required CI.
+
+Use the canonical deterministic integration guard to compare the complete exact byte delta, owner, PR base/head and applicable checks. The guard is evidence, not authority. With the recorded bounded owner scope, the agent can merge those verified PRs via normal head-guarded GitHub PR integration without fresh human acceptance or new independent review. Recheck current base/head immediately before merge; verify the actual merged parent/tree and applicable post-main checks. A single active release and no concurrent main writer are assumed; a head guard is not an atomic base lease. No direct push, force, admin bypass, auto-merge, new credential or new publisher. Existing enforced rules win. If anything differs, stop the affected transition for ordinary review/authorization; never blindly retry or roll back.
+
+Any new authored implementation, dependency/lock mechanism, trust/credential/publisher/workflow change, extra path, protected policy, qualification write, profile/Bootstrap/contract change, unrelated or consumer PR retains its existing gates. Do not infer new Control Plane qualification tuples from the package version. If qualification is missing, verified package-only completion remains valid and stable alignment awaits its existing qualification gate. This exception does not authorize publication or Production. The owner personally dispatches the exact publisher once; successful verification, receipt and already-qualified stable integration are covered routine mechanics when in scope.
+
 ## Exact publication authorization
 
 Complete ordinary development acceptance first: merge the reviewed mirror change and verify successful post-merge Platform CI, package tests, confidentiality, compatibility, and exact candidate integrity. The repository owner then personally dispatches the existing workflow with the exact selected package version and exact current Platform `main` commit. This is the single publication authorization; do not create an issue-based publication request, per-release reviewer attestation, or protected-configuration change.
@@ -265,11 +279,11 @@ If publication succeeds but verification or receipt creation fails, do not retry
 
 After registry verification, compare live `chatgpt/current.json` with the exact published package. Never point stable to an unpublished version.
 
-For every newly published package, require and validate `release/receipts/<version>.json`. If the receipt is missing, add it in the same smallest follow-up PR that advances the stable package pointer. If only the mutable package/revision pointer is stale and the immutable operating contract is unchanged, that PR contains the pointer change, its matching assertion, and any missing receipt; otherwise create a new immutable snapshot as required by the live contract rules.
+For every newly published package, require and validate `release/receipts/<version>.json`. Integrate the exact verified receipt first, including for npm-only completion. For the ordinary mechanical alignment exception, use a separate packageVersion-only descriptor PR after existing qualification and receipt validation; the immutable contract, Bootstrap/Adoption revision and profile advertisements remain unchanged. Other alignment or immutable snapshot changes require their existing reviewed procedure.
 
 The stable alignment guard requires a valid receipt for the package version selected by `chatgpt/current.json`. A receipt that already exists and validates is not rewritten merely because historical Actions records later expire.
 
-Under end-to-end release authorization, once the alignment PR's exact diff is reviewed and required CI is green, merge its unchanged reviewed head and verify both post-merge CI and `Public ChatGPT Contract Alignment` without another prompt. Under granular authorization, retain the normal alignment merge/finalize gate.
+Under the active ordinary mechanical release exception, when stable alignment is explicitly in the authorized outcome and the exact descriptor-only guard, receipt, qualifications and CI pass, merge its unchanged verified head and verify both post-merge CI and `Public ChatGPT Contract Alignment` without another prompt. Otherwise retain the applicable granular alignment merge/finalize gate.
 
 ## Actions retention boundary
 

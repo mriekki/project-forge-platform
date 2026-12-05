@@ -7,7 +7,7 @@ disable-model-invocation: true
 
 # Release Project Forge
 
-The public Platform repository owns the npm distribution mirror, OIDC publisher, and durable publication receipts. Source owns canonical component behavior and native package assembly. Follow the current [release process](../../../docs/RELEASE_PROCESS.md); this skill does not authorize merge, stable alignment, consumer updates, or Production activity.
+The public Platform repository owns the npm distribution mirror, OIDC publisher, and durable publication receipts. Source owns canonical component behavior and native package assembly. Follow the current [release process](../../../docs/RELEASE_PROCESS.md); this skill does not authorize merge, stable alignment, consumer updates, or Production activity. The separate [ordinary mechanical release integration exception](../../../docs/RELEASE_PROCESS.md#ordinary-mechanical-release-integration) may cover the exact generated mirror, verifier receipt and already-qualified descriptor-only PRs only under the adopted matching canonical policy and actual recorded owner outcome. Do not infer authority from this skill or green CI.
 
 ## Determine release need
 
@@ -32,7 +32,7 @@ Use the default `mode=publish` for the one authorized publication. If publishing
 
 ## Verify and record
 
-Verify that registry package bytes, shasum and integrity match the selected candidate; verify signed npm provenance and a neutral `npx` smoke check. Create a strict v3 receipt containing only public publication facts and public component revisions. Keep v1/v2 receipt bytes unchanged and readable. Integrate the generated receipt through the ordinary receipt-only PR; this records the verified publication and is not another authorization.
+Verify that registry package bytes, shasum and integrity match the selected candidate; verify signed npm provenance and a neutral `npx` smoke check. Create a strict v3 receipt containing only public publication facts and public component revisions. Keep v1/v2 receipt bytes unchanged and readable. Integrate the generated receipt through the ordinary receipt-only PR; this records the verified publication and is not another authorization. Use the bounded mechanical exception only with exact verifier artifact and recorded owner scope; otherwise use the normal PR gate.
 
 If publication may have succeeded but verification is incomplete, inspect the exact registry package and original run, then use the bounded verification-only dispatch above. Keep stable package pointers, Control Plane policy, consumers, and Production workloads unchanged unless separately authorized.
 

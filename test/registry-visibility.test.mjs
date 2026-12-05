@@ -36,10 +36,17 @@ test('attempt and total request-inclusive time budgets are bounded', async () =>
   for (const requestMs of [0, 15000]) {
     const f = fixture([missing], requestMs);
     await assert.rejects(waitForMetadata(version, f.opts), VisibilityTimeout);
-    assert.ok(f.calls.length <= 10);
-    assert.ok(f.elapsed() <= 120000);
+    assert.ok(f.calls.length <= 36);
+    assert.ok(f.elapsed() <= 480000);
   }
 });
+test('ordinary propagation beyond two minutes can finish without another dispatch', async () => {
+  const f = fixture([...Array(12).fill(missing), ok]);
+  assert.equal(await waitForMetadata(version, f.opts), raw);
+  assert.equal(f.calls.length, 13);
+  assert.ok(f.elapsed() > 120000 && f.elapsed() < 480000);
+});
+
 test('nonvisibility, malformed, wrong version/name, and timeout fail immediately', async () => {
   for (const response of [
     {status:1, stderr:'npm error code E403'},

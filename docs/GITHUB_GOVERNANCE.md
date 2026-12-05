@@ -38,6 +38,10 @@ The health audit verifies:
 
 If the audit fails, the workflow opens or updates one issue titled `[project-forge-health] Stable platform audit failing`. A later successful health run closes the managed incident automatically. The issue is an alert/recovery surface only; it does not authorize package publication, contract advancement, consumer updates, Project generation, or Production changes.
 
+## Ordinary release integration
+
+For this single-owner platform, use conventional GitHub PR and npm controls, focused deterministic evidence and practical recovery. Add security controls only for concrete material risks worth their cost. The narrow [ordinary mechanical release integration](RELEASE_PROCESS.md#ordinary-mechanical-release-integration) exception covers exactly verified mirror, receipt-only and explicitly scoped, already-qualified packageVersion-only stable PRs after the coordinated owner policy is active. It is not blanket merge permission or a ruleset change. Retain ordinary implementation review, protected controls, exact CI and PR-only integration; no bypass or new credentials. Publication authorization is separate and unchanged.
+
 ## npm publication authorization
 
 After normal development acceptance, the repository owner personally starts `.github/workflows/npm-publish.yml` with `workflow_dispatch` on public Platform `main`, supplying the exact selected package version and exact Platform commit. This is the single publication authorization. The workflow fails closed unless the actor is the repository owner and the input commit matches the dispatch run SHA and current `main`; preflight also verifies exact successful Platform CI, the immutable selection and predecessor receipt, candidate archive bytes, registry absence, and unchanged npm latest predecessor before the isolated OIDC job can publish.
