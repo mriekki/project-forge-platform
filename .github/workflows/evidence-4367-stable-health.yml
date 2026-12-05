@@ -1,0 +1,123 @@
+name: Exact 4.36.7 stable health evidence (NO MERGE)
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/evidence-4367-stable-health.yml'
+permissions:
+  contents: read
+jobs:
+  exact-main-health:
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - name: Checkout exact merged Platform main
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: 013f07bc09cdee6858eb977d27b7313ad8cf35b0
+          persist-credentials: false
+      - name: Assert exact stable inputs
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = '013f07bc09cdee6858eb977d27b7313ad8cf35b0'
+          echo '93a95934ab2d109232f3c999bdf8be8d38767d459b9f02d0bef5a2a6d5896754  chatgpt/current.json' | sha256sum -c -
+          echo '47112b41885a94894bab6f84acfc616eb854ef009db79616a1ff781eef1f36fa  release/receipts/4.36.7.json' | sha256sum -c -
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: '24'
+          cache: npm
+      - run: npm ci
+      - name: Run unchanged exact-main stable audit body (no incident mutations)
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          npm test
+          node scripts/check-chatgpt-contract-alignment.mjs
+
+          node --input-type=module <<'NODE'
+          import { createHash } from 'node:crypto';
+          import { readFileSync } from 'node:fs';
+
+          const descriptorUrl = 'https://raw.githubusercontent.com/mriekki/project-forge-platform/main/chatgpt/current.json';
+          const platformBaseUrl = 'https://raw.githubusercontent.com/mriekki/project-forge-platform/main/';
+
+          async function fetchBytes(url) {
+            const response = await fetch(url, {
+              headers: {
+                'cache-control': 'no-cache',
+                'user-agent': 'project-forge-stable-health'
+              }
+            });
+            if (!response.ok) {
+              throw new Error(`HTTP ${response.status} fetching ${url}`);
+            }
+            return Buffer.from(await response.arrayBuffer());
+          }
+
+          const localDescriptor = readFileSync('chatgpt/current.json');
+          const liveDescriptorBytes = await fetchBytes(descriptorUrl);
+          if (!liveDescriptorBytes.equals(localDescriptor)) {
+            throw new Error('Live stable descriptor does not match checked-out main');
+          }
+
+          const descriptor = JSON.parse(liveDescriptorBytes.toString('utf8'));
+          if (descriptor.schemaVersion !== 1 || descriptor.channel !== 'stable') {
+            throw new Error('Live stable descriptor identity is invalid');
+          }
+          if (descriptor.controlPlane?.repository !== 'mriekki/project-forge-control-plane') {
+            throw new Error('Live stable descriptor points at an unexpected Control Plane');
+          }
+          if (descriptor.bootstrapUrl !== descriptorUrl) {
+            throw new Error('Live stable descriptor bootstrapUrl is not canonical');
+          }
+          if (!Array.isArray(descriptor.documents) || descriptor.documents.length === 0) {
+            throw new Error('Live stable descriptor has no immutable document set');
+          }
+
+          for (const document of descriptor.documents) {
+            if (typeof document?.path !== 'string' || !/^[0-9a-f]{64}$/.test(document?.sha256 ?? '')) {
+              throw new Error('Live stable descriptor contains an invalid document pin');
+            }
+            const bytes = await fetchBytes(platformBaseUrl + document.path);
+            const digest = createHash('sha256').update(bytes).digest('hex');
+            if (digest !== document.sha256) {
+              throw new Error(`Live immutable contract hash mismatch: ${document.path}`);
+            }
+          }
+
+          const policyUrl = descriptor.controlPlane?.invitationPolicyUrl;
+          if (typeof policyUrl !== 'string' || !policyUrl.startsWith('https://')) {
+            throw new Error('Live stable descriptor has no HTTPS invitation policy URL');
+          }
+          const policy = JSON.parse((await fetchBytes(policyUrl)).toString('utf8'));
+          if (policy.schemaVersion !== 1 || !Number.isInteger(policy.expiryDays) || policy.expiryDays < 1) {
+            throw new Error('Live invitation policy is unavailable or invalid');
+          }
+
+          console.log(`Live stable contract v${descriptor.contractVersion}: verified`);
+          console.log(`Live invitation policy: verified (${policy.expiryDays} days)`);
+          NODE
+
+          PACKAGE="$(node -p "require('./chatgpt/current.json').generation.package")"
+          VERSION="$(node -p "require('./chatgpt/current.json').generation.packageVersion")"
+          ACTUAL_VERSION="$(npm view "${PACKAGE}@${VERSION}" version)"
+          test "$ACTUAL_VERSION" = "$VERSION"
+
+          SMOKE_ROOT="$(mktemp -d)"
+          trap 'rm -rf "$SMOKE_ROOT"' EXIT
+          cd "$SMOKE_ROOT"
+          ACTUAL_CLI="$(npx --yes "${PACKAGE}@${VERSION}" version)"
+          test "$ACTUAL_CLI" = "${PACKAGE} ${VERSION}"
+
+          echo "Stable package ${PACKAGE}@${VERSION}: registry and neutral CLI smoke verified"
+      - name: Verify registry latest and exact published archive identity
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(npm view @mriekki/project-forge@latest version)" = '4.36.7'
+          test "$(npm view @mriekki/project-forge@4.36.7 dist.shasum)" = 'bcfb46ced737fe0539cbab9e147df9e50acc3d03'
+          mkdir "$RUNNER_TEMP/exact-registry"
+          npm pack @mriekki/project-forge@4.36.7 --ignore-scripts --pack-destination "$RUNNER_TEMP/exact-registry"
+          echo "8b7f3b1051581299220538931094ed23038cc873e1a450b107f7b079dfb17576  $RUNNER_TEMP/exact-registry/mriekki-project-forge-4.36.7.tgz" | sha256sum -c -
+          echo 'REGISTRY_LATEST_AND_ARCHIVE_PASS version=4.36.7 NO_PUBLISH=true'
