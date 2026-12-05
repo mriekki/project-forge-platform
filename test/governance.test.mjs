@@ -97,3 +97,10 @@ test('Platform governance documentation keeps admin controls narrow without dupl
   assert.match(doc, /Stable Platform Health/);
   assert.doesNotMatch(doc, /required human reviewer/i);
 });
+
+test('ordinary release integration preserves branch rules and protected authority', () => {
+  const doc = fs.readFileSync(path.join(ROOT, 'docs', 'GITHUB_GOVERNANCE.md'), 'utf8');
+  assert.match(doc, /single-owner platform/);
+  assert.match(doc, /not blanket merge permission or a ruleset change/);
+  assert.match(doc, /Publication authorization is separate and unchanged/);
+});
