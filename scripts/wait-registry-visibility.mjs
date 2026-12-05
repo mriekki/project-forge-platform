@@ -34,7 +34,8 @@ function isExactVisibilityError(result, version) {
       typeof result.stderr !== 'string') return false;
   const lines = result.stderr.split(/\r?\n/).map(line => line.trim());
   // Match the observed npm 10 exact-version propagation error, not generic 404s.
-  return lines.includes('npm error code E404') &&
+  return lines.filter(line => line.startsWith('npm error code ')).length === 1 &&
+    lines.includes('npm error code E404') &&
     lines.includes('npm error 404 No match found for version ' + version) &&
     lines.includes("npm error 404  '" + PKG + '@' + version + "' is not in this registry.");
 }
@@ -53,9 +54,12 @@ export async function waitForMetadata(version, {query, now = () => performance.n
     if (result.status === 0 && !result.error && !result.signal) {
       const metadata = strictJson(result.stdout);
       if (metadata?.name !== PKG || metadata?.version !== version ||
-          !/^[0-9a-f]{40}$/.test(metadata?.dist?.shasum ?? '') ||
-          !/^sha512-[A-Za-z0-9+/]{86}==$/.test(metadata?.dist?.integrity ?? ''))
+          typeof metadata?.dist?.shasum !== 'string' ||
+          typeof metadata?.dist?.integrity !== 'string' ||
+          !/^[0-9a-f]{40}$/.test(metadata.dist.shasum) ||
+          !/^sha512-[A-Za-z0-9+/]{86}==$/.test(metadata.dist.integrity))
         throw new Error('Registry metadata identity or integrity fields differ');
+      if (now() >= deadline) break;
       return result.stdout;
     }
     if (!isExactVisibilityError(result, version))
