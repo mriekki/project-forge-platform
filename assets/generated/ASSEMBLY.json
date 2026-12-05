@@ -1,7 +1,7 @@
 {
   "schemaVersion": 2,
   "package": "@mriekki/project-forge",
-  "version": "4.37.2",
+  "version": "4.37.3",
   "components": {
     "core": {
       "revision": "a66aa601d4dc1ecb7b20eb5a99bdc5dc6d5dabcf",
@@ -1204,7 +1204,7 @@
       ]
     },
     "authentication": {
-      "revision": "2bf89a1963d6cfd95c03b9aceb2867561c9fcce0",
+      "revision": "4fba8998c07c45470ecd27b15a1157f6e2285511",
       "distribution": "greenfield-project",
       "files": [
         {
@@ -1230,7 +1230,7 @@
         {
           "source": "src/ProjectForge.Auth.Runtime/ProjectAuthStore.cs",
           "destination": "tools/project-forge-auth-kit/src/ProjectForge.Auth.Runtime/ProjectAuthStore.cs",
-          "sha256": "e4ceaebe24c3811d39e27bedd4fdf60964a3e2585ea89186f1c12b3be6acfab4"
+          "sha256": "da64addfc0e82914f70c3ea93112e79432a7d7c2a76f4b45fa33034866e2e3ce"
         },
         {
           "source": "src/ProjectForge.Auth.Runtime/PasskeyVisibility.cs",
@@ -1265,7 +1265,7 @@
         {
           "source": "src/ProjectForge.Auth.Runtime/ProjectForgeAuthRuntimeExtensions.cs",
           "destination": "tools/project-forge-auth-kit/src/ProjectForge.Auth.Runtime/ProjectForgeAuthRuntimeExtensions.cs",
-          "sha256": "8c6cebad4efd56438ccd956dce98289ddfd6cff8c9d0041bc04fb4825dc4e754"
+          "sha256": "40041a4256c9d68e2f7dc520a0aa320030c9a740e7d4c2cee0ed3a1eecaea43e"
         },
         {
           "source": "src/ProjectForge.Auth.Runtime/ProjectAuthLocalAdministrator.cs",
@@ -1345,17 +1345,17 @@
         {
           "source": "docs/PROJECT_AUTH_REFERENCE.md",
           "destination": "tools/project-forge-auth-kit/docs/PROJECT_AUTH_REFERENCE.md",
-          "sha256": "c5f5173420a287f4d4b431a75f8fef474738dbde2e5d8e5f72e7077037bec704"
+          "sha256": "6984d49560068e428f3542a3c6ae84a9cf2f007c2dc33a3893a4f9bda0dec58d"
         },
         {
           "source": "tools/project_auth_recovery.py",
           "destination": "tools/project-forge-auth-kit/project_auth_recovery.py",
-          "sha256": "4f7864e33a1bc8bbb577a3459e06ed2fcf7e65a8349513c17510917680e68c9e"
+          "sha256": "a84744a3ee553429ad0f2763fe6aa8510979c2ab7257fcb1ac65ba9fb3abfed8"
         },
         {
           "source": "docs/AUTH_RECOVERY_RETENTION.md",
           "destination": "tools/project-forge-auth-kit/docs/AUTH_RECOVERY_RETENTION.md",
-          "sha256": "7b72e7412da094a4b199e7eb08b140882a56a3b08663a8135ec3330e479c2da8"
+          "sha256": "5904c767240082905583d24149e0ca472dda53ed748fcdac3c7c381e46165499"
         },
         {
           "source": "docs/PASSKEY_SUPPORT.json",

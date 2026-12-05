@@ -68,6 +68,40 @@ driver coordinating the backup/recovery lifecycle lock, durable status and
 receipts, persistent scheduling, recovery-point verification, escalation and
 notification before automatic retention is permissible.
 
+### Explicit application-owned tables in the same Auth database
+
+The default remains the exact existing four Auth v1 tables. A Project using
+the optional atomic invitation participant may explicitly declare its
+additional tables under the existing recovery declaration's database object:
+
+```json
+{
+  "artifact": "auth.sqlite",
+  "format": "sqlite3",
+  "consumerTables": ["app_memberships"]
+}
+```
+
+Names must be unique lower-case `app_`-prefixed identifiers
+(`app_[a-z][a-z0-9_]{0,62}`). This is an exact inventory, not a wildcard:
+missing, undeclared or reserved tables fail closed. Use consumer-owned
+tables without implicit extra SQLite tables (such as `sqlite_sequence`).
+Do not change Auth's `PRAGMA user_version`; store any application schema
+metadata in its own declared table. Provision consumer schema explicitly,
+not during login or ordinary startup.
+
+The existing whole-file capture/materialization/inspection copies and
+checks the same database, including declared application rows, with
+unchanged Auth columns, integrity, foreign keys, hashes, keyring, placement
+and quiescence requirements. Deployment passes the reviewed declaration
+unchanged to the pinned Auth helper. This verifies an inert consistent
+artifact, not application recovery readiness or live traffic authorization.
+It does not enable local identity-marker, passkey or protected-recovery
+schema combinations previously rejected by this validator. Application
+access, setup and maintenance must respect existing Auth HOLD boundaries.
+Older helper versions reject the opt-in rather than silently accepting
+unverified tables.
+
 ## Restore is isolated and not readiness
 
 `materialize_disposable_restore` creates only a new separate directory

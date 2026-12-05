@@ -66,18 +66,43 @@ public static class ProjectForgeAuthRuntimeExtensions
     // explicitly, independently of the presence of environment settings.
     // Loss of both settings must never fall through to legacy creation.
     public static IServiceCollection AddProjectForgeLocalProjectAuth(
-        this IServiceCollection services, IConfiguration configuration)
+        this IServiceCollection services, IConfiguration configuration) =>
+        AddLocalProjectAuth(services, configuration, null);
+
+    public static IServiceCollection AddProjectForgeLocalProjectAuth(
+        this IServiceCollection services, IConfiguration configuration,
+        ProjectInvitationParticipant participant)
+    {
+        ArgumentNullException.ThrowIfNull(participant);
+        return AddLocalProjectAuth(services, configuration, participant);
+    }
+
+    private static IServiceCollection AddLocalProjectAuth(
+        IServiceCollection services, IConfiguration configuration,
+        ProjectInvitationParticipant? participant)
     {
         if (string.IsNullOrWhiteSpace(configuration["ProjectForge:Authentication:LocalStoreId"]) ||
             string.IsNullOrWhiteSpace(configuration["ProjectForge:Authentication:LocalKeyRingProofFile"]) ||
             configuration["ProjectForge:Authentication:LocalKeyRingProof"] is not null)
             throw new InvalidOperationException("Local Auth requires exact store identity and independent proof file.");
-        return services.AddProjectForgeProjectAuth(configuration);
+        return AddProjectAuth(services, configuration, participant);
     }
 
     public static IServiceCollection AddProjectForgeProjectAuth(
-        this IServiceCollection services,
-        IConfiguration configuration)
+        this IServiceCollection services, IConfiguration configuration) =>
+        AddProjectAuth(services, configuration, null);
+
+    public static IServiceCollection AddProjectForgeProjectAuth(
+        this IServiceCollection services, IConfiguration configuration,
+        ProjectInvitationParticipant participant)
+    {
+        ArgumentNullException.ThrowIfNull(participant);
+        return AddProjectAuth(services, configuration, participant);
+    }
+
+    private static IServiceCollection AddProjectAuth(
+        IServiceCollection services, IConfiguration configuration,
+        ProjectInvitationParticipant? participant)
     {
         var path = configuration["ProjectForge:Authentication:DbPath"];
         var clientId = configuration["ProjectForge:Authentication:Google:ClientId"];
@@ -324,7 +349,9 @@ public static class ProjectForgeAuthRuntimeExtensions
                         context.Properties?.Items.TryGetValue(InviteStateKey, out invitation);
                         var result = string.IsNullOrWhiteSpace(invitation)
                             ? store.SignIn(google, time)
-                            : store.RedeemInvitation(google, invitation, time);
+                            : participant is null
+                                ? store.RedeemInvitation(google, invitation, time)
+                                : store.RedeemInvitation(google, invitation, time, participant);
 
                         // Same generic response for no account, bad invitation,
                         // disabled account and other unapproved principals.
