@@ -135,7 +135,7 @@ Continuous conversation never implies permission for unrelated file, Git, extern
 
 For modifying sessions such as `/grill-me` decision reconciliation, requirement refinement, or deployment-readiness documentation, one explicit session-level authorization may cover focused updates within the defined scope; do not re-ask after every answer.
 
-Compound action skills may also define their own bounded authorization. In particular, manually invoking `/deliver` after its prerequisites are satisfied authorizes routine branch/stage/commit/push/PR/CI mechanics within the accepted delivery scope. Do not interrupt that compound action with repeated ceremonial permission prompts. `/deliver` still stops for changed evidence, ambiguity/risk, and the explicit merge/finalize decision.
+Follow HUMAN_GATES.md: after appropriate review and required pre-PR acceptance or explicitly authorized eligible LIGHT/STANDARD PR preparation, continue scoped delivery in the capable current session when already authorized. A clear human request to deliver may authorize bounded routine delivery mechanics; a bare or agent-invoked skill is not independent authority. Preserve the explicit exact PR merge/finalize decision. Do not interrupt authorized routine branch/stage/commit/push/PR/CI mechanics with repeated permission prompts. Stop for changed evidence or material ambiguity/risk.
 
 If a tool/channel interruption leaves a compound workflow partially complete, a later invocation should inspect current state and resume from the furthest safe point rather than assuming nothing happened or requiring the same routine authorization again.
 

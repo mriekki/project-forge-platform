@@ -156,13 +156,15 @@ Safe generated projections may be prepared automatically. Do not silently rewrit
 
 ## 6. Delivery handoff
 
+Before recommending delivery or MERGE_READY, inspect the current accepted criteria, review, observed evidence and recorded dispositions for material residual acceptance gaps. Route newly unresolved material gaps to the existing material residual acceptance decision in `/deliver`: resolve now, eligible explicit deferral, or reconcile scope. If a mandatory gate is unsatisfied, recommend resolving that gate instead of merging. Do not ask again about an unchanged applicable disposition. This is read-only guidance, not authorization to create follow-ups, change scope, accept or merge.
+
 When all are ready:
 
 ```text
 implementation complete
-local verification satisfactory
+applicable verification satisfactory (reuse valid CI/native evidence)
 appropriate review satisfactory
-human meaningful-diff approval complete OR explicitly authorized eligible LIGHT PR preparation
+human meaningful-diff approval complete OR explicitly authorized eligible LIGHT/STANDARD PR preparation
 ```
 
 recommend `/deliver` rather than separate branch/commit/push/create-PR confirmations.
@@ -183,11 +185,11 @@ short-lived branch setup/recovery when needed
 → safe delivered-branch finalization
 ```
 
-Because `/deliver` is manually invoked, do not insert another permission menu merely to begin those routine mechanics. It will stop itself for changed evidence, ambiguity/risk, CI failure requiring code changes, or the merge/finalize decision.
+Follow HUMAN_GATES.md: after appropriate review and required pre-PR acceptance or explicitly authorized eligible LIGHT/STANDARD PR preparation, continue scoped delivery in the capable current session when already authorized. A clear human request to deliver may authorize bounded routine delivery mechanics; a bare or agent-invoked skill is not independent authority. Preserve the explicit exact PR merge/finalize decision. This skill remains read-only: recommend continuing the delivery workflow, not performing writes from `/next-step`. Delivery stops for changed evidence, ambiguity/risk, CI failure requiring code changes, or the merge/finalize decision.
 
-If PR CI failed, recommend inspect/diagnose/targeted fix. Do not silently change code. If PR CI is green and evidence still matches the accepted implementation or the exact reviewed, authorized eligible LIGHT scope, return to `/deliver` for the single merge/finalize gate. Never merge from `/next-step` merely because CI is green.
+If PR CI failed, recommend inspect/diagnose/targeted fix. Do not silently change code. If PR CI is green and evidence still matches the accepted implementation or the exact reviewed, authorized eligible LIGHT/STANDARD scope, return to `/deliver` for the single merge/finalize gate. Never merge from `/next-step` merely because CI is green.
 
-After merge, return to `/deliver` while required default-branch CI/finalization is incomplete; otherwise report delivery complete and only optional relevant documentation/learning follow-ups.
+After merge, return to `/deliver` while required default-branch CI/finalization is incomplete; otherwise report engineering delivery complete for the delivered scope, separately identify any remaining material work-item obligations and their disposition, and offer only optional relevant documentation/learning follow-ups. Do not infer work-item completion from merge.
 
 ## 7. Deployment handoff
 

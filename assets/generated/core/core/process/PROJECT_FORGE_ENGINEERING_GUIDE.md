@@ -170,15 +170,15 @@ The Project Forge workflow removes ceremonial prompts while preserving explicit 
 ```mermaid
 flowchart LR
   WORK[Work Item<br/>requirements + plan] --> IMPLEMENT[Implement<br/>AI-assisted bounded change]
-  IMPLEMENT --> REVIEW[Review<br/>Reviewer + meaningful diff]
+  IMPLEMENT --> REVIEW[Review<br/>Risk-appropriate review + meaningful diff]
   REVIEW --> DELIVER[Deliver<br/>commit + push + PR + CI]
   DELIVER --> LEARN[Learn<br/>walkthrough + review + coach]
   LEARN --> WORK
 ```
 
-- **`/start-work <ID>`** loads approved work-item context, refines requirements/plan when warranted, then authorizes bounded implementation and routine branch setup.
-- **Implement + Review** is AI-assisted bounded change with tests and Reviewer evidence, followed by human meaningful-diff acceptance (at the final PR merge gate for eligible LIGHT work under HUMAN_GATES.md; otherwise locally before delivery).
-- **`/deliver`** performs selective stage, staged-diff verification, commit, push, PR creation/update, and CI inspection after delivery is invoked.
+- **`/start-work <ID>`** loads approved work-item context and refines requirements/plan when warranted; explicit bounded human authorization permits implementation and routine branch setup.
+- **Implement + Review** is AI-assisted bounded change with relevant tests and structured self-review or genuine independent review as required by risk, followed by human meaningful-diff acceptance (at the final PR merge gate for eligible LIGHT/STANDARD work under HUMAN_GATES.md; otherwise before delivery).
+- **`/deliver`** performs selective stage, staged-diff verification, commit, push, PR creation/update, and CI inspection within existing bounded delivery authorization, continuing in the capable session.
 - **Merge gate** remains one explicit “Merge and finalize delivery?” decision. If evidence materially changes, review re-opens.
 - **Post-merge** verifies default-branch CI and safely cleans up only the delivered short-lived branch.
 - **`/wait-what`** is read-only communication repair: explain what just happened without silently doing work or authorizing the pending action.

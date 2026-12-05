@@ -288,7 +288,9 @@ Confirm:
 
 If generated CI still embeds a different package version/integrity after the update, report `GENERATED PROJECT FORGE VERIFICATION DRIFT` and stop before delivery.
 
-Present the meaningful diff for human review. After acceptance, recommend `/deliver` for normal commit/push/PR/CI mechanics.
+Inspect available release/change-impact evidence for the exact installed and target versions/profile. Use the affected Project's normal focused build/test/smoke checks where useful; reuse applicable CI and prior evidence. No exhaustive feature checklist or standalone disposable Project is required merely for ordinary consumer usage. Distinguish verified baseline adoption and checks actually run from unexercised behavior; do not defer or waive required security, compatibility, recovery, provider or other material acceptance. If an actual regression appears, preserve the affected versions/profile, reproduction, observed evidence and prior delivery reference; use the existing Issue and `/upstream-fix` routing without assuming private platform access. Obtain applicable authorization for Issue writes and keep sensitive evidence private.
+
+Present the meaningful diff for human review. Continue normal delivery in the capable current session when authorized; use `/deliver` and the current repository's acceptance/merge policy.
 
 ### Resume a consumer dependency after accepted adoption
 

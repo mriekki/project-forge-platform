@@ -119,9 +119,7 @@ For a Project that has explicitly selected and **qualified** GitHub-first feedba
 ## 5. Start, deliver and finish
 
 When implementation is requested, open the exact Issue and repository state,
-check requirements readiness and scope, and follow `/start-work`. Use normal
-review/CI/human-acceptance/`/deliver` gates. Close GitHub Issues with exact
-acceptance evidence or an explicit `not planned` rationale; a board's `Done`
+check requirements readiness and scope, and follow `/start-work`. Use applicable risk-based review/CI/human-acceptance/`/deliver` gates in the capable current session. Close ordinary engineering work with exact accepted delivery evidence when its requirements are met, or with an explicit `not planned` rationale. Do not hold closure solely for routine unexercised consumer usage. Keep required material proof explicitly tracked; route actual regressions through the existing owning Issue or linked upstream regression Issue. Distinguish engineering completion, published availability, consumer adoption and Production verification; a board's `Done`
 is derived from documented Issue/PR evidence.
 
 **Never describe feedback as Released solely because its GitHub Issue closed.**

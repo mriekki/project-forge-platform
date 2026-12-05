@@ -8,13 +8,13 @@ disable-model-invocation: true
 
 # Start Work
 
-Native Codex invocation is `$start-work` through `.agents/skills/start-work/SKILL.md`; GitHub Copilot uses `/start-work`. Both use this same Core contract. If native plan surfaces or `vscode_askQuestions` are unavailable, show the full proposed plan and explicit human approval gate in conversation; **never** treat Codex invocation itself as plan or implementation approval. See `docs/project-forge/CODEX_EXECUTION_SURFACE.md`.
+Native Codex invocation is `$start-work` through `.agents/skills/start-work/SKILL.md`; GitHub Copilot uses `/start-work`. Both use this same Core contract. If native plan surfaces or `vscode_askQuestions` are unavailable, show the proportionate plan and any required human approval gate in conversation; **never** treat Codex invocation itself as plan or implementation approval. See `docs/project-forge/CODEX_EXECUTION_SURFACE.md`.
 
 ## 0. Invocation and implementation boundary
 
 `/start-work` is the orchestration entry point for preparing a work item to be implemented. Its invocation authorizes read-only context resolution, requirement-readiness assessment, risk classification, and implementation planning.
 
-For **STANDARD** and **ELEVATED** work, invoking `/start-work` does **not** by itself authorize substantive implementation, code writes, or implementation branch setup. Those begin only after the human explicitly approves the final proposed implementation plan at the plan gate defined below.
+Invoking `/start-work` does **not** by itself authorize substantive implementation, code writes, or implementation branch setup. For **STANDARD**, a clear bounded human implementation request can authorize work once material choices are resolved, where repository policy permits; otherwise obtain approval before affected writes. **ELEVATED** requires explicit final plan/code-write approval.
 
 For **LIGHT** work, there is no mandatory formal plan. The human-selected implementation action may authorize bounded implementation directly when the scope is tiny, obvious, and low-risk.
 
@@ -50,7 +50,7 @@ When `workItemSource` is `github-issues`, fetch the **exact canonical Issue** in
 
 If that Issue links an existing `docs/work-items/<ID>-.../` folder, load only its matching Product/Feature/Enabler brief, previously approved `requirements.md`, implementation plan and ADR context. GitHub Issue is **PRIMARY for engineering tracking**; repository Markdown is the approved **SUPPLEMENTAL specification**. Preserve previous human approval without automatic reapproval, reset, deletion, copied Issue body or reinterpretation of `Status: APPROVED` as delivered. If Issue acceptance contradicts an approved detailed requirement, require reviewed reconciliation through `/refine-requirements` before implementation.
 
-A LIGHT bug does not need local `docs/work-items/` files if its Issue and code/tests suffice. STANDARD/ELEVATED work may reuse an existing exact work-item-specific plan path when durable planning is useful; otherwise use the editor's native plan surface or the established Project docs convention. Include the real Issue URL and exact plan path in the implementation-approval review surface, without skipping normal Reviewer/human gates.
+A LIGHT bug does not need local `docs/work-items/` files if its Issue and code/tests suffice. STANDARD/ELEVATED work may reuse an existing exact work-item-specific plan path when durable planning is useful; otherwise use the current host's plan surface or the established Project docs convention. Include the real Issue URL and exact plan path in the implementation-approval review surface, without skipping normal Reviewer/human gates.
 
 ## 2. Check requirement readiness before planning
 
@@ -99,64 +99,23 @@ When material, identify the exact dependency, owner evidence, affected work, ind
 
 ## 3. Classify risk
 
+Classify consequences, detectability, reversibility, uncertainty and cost of recovery, not file count, package mapping or number of components. Follow current repository policy and escalate unresolved material risk; a stricter policy takes precedence.
+
 ### LIGHT
 
-Tiny, obvious, low-risk; no meaningful schema/security/concurrency/deployment/major-UX implications.
-
-```text
-human selects bounded implementation action
-→ short-lived branch setup when appropriate
-→ Agent
-→ relevant checks
-→ review appropriate to repository policy
-→ authorized PR preparation + exact-head CI
-→ one human meaningful-diff acceptance + merge decision (eligible LIGHT only)
-```
-
-No formal plan or detailed requirements are required. Follow HUMAN_GATES.md's LIGHT combined acceptance and merge contract only when the human explicitly authorizes the bounded implementation and PR preparation and the repository permits it. Otherwise use the existing local acceptance path. No merge authorization is implied.
+Routine bounded, low-risk changes. No formal plan; explicit bounded authorization, focused checks and self-review.
 
 ### STANDARD
 
-Meaningful multi-file work.
+Ordinary features, tooling, skills, UX, compatible refactoring or moderate complexity. Use a brief substantive plan with material choices resolved, explicit bounded implementation authorization, suitable checks and structured self-review by default. Independently review only when the human requests it or a specific material unresolved risk/complexity justifies another perspective; escalate serious risk to ELEVATED.
 
-```text
-requirements ready as needed
-→ native plan
-→ plan review surface foregrounded
-→ HUMAN IMPLEMENTATION-PLAN APPROVAL
-→ short-lived work branch setup
-→ Agent implementation
-→ checks
-→ Reviewer
-→ human meaningful-diff acceptance
-```
+For eligible LIGHT/STANDARD work, HUMAN_GATES.md permits explicitly authorized scoped PR preparation after satisfactory review/checks, then one human meaningful-diff acceptance + merge decision after exact-head green CI. Otherwise obtain meaningful pre-PR acceptance. No merge authority is implied.
 
 ### ELEVATED
 
-Use for:
-- schema/data-loss risk,
-- authentication/security,
-- concurrency/transactions,
-- release/deployment/recovery,
-- significant architecture,
-- broad cross-layer changes,
-- hard-to-reverse decisions.
+Material security/authentication/authorization, credentials/trust, release/admission integrity, breaking architecture/contracts, serious concurrency/data-loss/recovery risk, governance changes, destructive or Production consequences, or hard-to-reverse material decisions. Test/doc-only changes to those controls retain their actual risk. Use approved requirements/ADR as needed, proportionate plan, independent plan challenge for unresolved consequential decisions (or stricter policy), explicit final plan/code approval, stronger targeted verification and genuine independent implementation/security review, then meaningful pre-PR acceptance and normal delivery. Record why a duplicate challenge is unnecessary when an accepted exact bounded design resolves the decisions.
 
-```text
-detailed approved requirements / ADR as needed
-→ native plan
-→ Reviewer challenges plan
-→ Reviewer findings reconciled into final proposed plan
-→ final plan review surface foregrounded
-→ HUMAN IMPLEMENTATION-PLAN APPROVAL
-→ short-lived work branch setup
-→ implementation in small slices
-→ stronger verification
-→ Reviewer
-→ human acceptance
-```
-
-Explain why the level was chosen.
+Explain the risk and actual review type. Self-review inspects the actual diff against requirements, ownership, regression/edge cases, relevant tests, residual risk and skipped checks; never label it independent. Compare accepted criteria with implementation and observed evidence; identify material residual acceptance gaps, distinguish blocking defects or mandatory missing proof from eligible deferrable gaps, and route unresolved material gaps to the material residual acceptance decision in `/deliver` before applicable acceptance/merge. Reuse an applicable explicit disposition. Discovering a gap alone does not require independent review; reassess actual risk and apply existing gates to material scope changes. Reuse applicable CI and prior evidence. Use the capable current session; request another reviewer or native evidence only when genuinely necessary.
 
 ## 4. Optional learning checkpoint
 
@@ -170,21 +129,21 @@ Relevant choices are:
 
 Use a numbered text list only when structured choice UI is unavailable. For LIGHT work, do not interrupt with coaching unless requested.
 
-## 5. Planning rules and mandatory plan gate
+## 5. Planning rules and plan gate
 
 For STANDARD/ELEVATED work:
-- use the editor's current native planning capability;
+- use the current host's planning capability;
 - plan approach, affected areas, key decisions, risks, non-scope, and verification;
 - do not auto-launch implementation subagents while planning;
 - do not create mandatory `spec.md` or `tasks.md`;
 - save a durable plan only when it is useful across sessions or for genuinely complex/risky work;
-- require explicit human plan approval before implementation or implementation branch setup.
+- require explicit bounded implementation authorization; for STANDARD, a separate plan approval is needed only for unresolved material decisions or stricter policy; ELEVATED requires explicit final plan approval.
 
-For ELEVATED work, Reviewer challenges the proposed plan before the human approval gate. Reconcile material Reviewer findings into the final proposed plan first. The human reviews that final plan, not an earlier plan plus unresolved reviewer objections.
+For ELEVATED work, apply the independent plan challenge rule above and in HUMAN_GATES.md. Reconcile material Reviewer findings into the final proposed plan first. The human reviews that final plan, not an earlier plan plus unresolved reviewer objections.
 
 ### Present the review surface before asking for approval
 
-Follow the human-review-surface contract from `HUMAN_GATES.md` and `INTERACTIVE_SESSION_GUIDE.md`.
+Only when a separate plan gate is required, follow the human-review-surface contract from `HUMAN_GATES.md` and `INTERACTIVE_SESSION_GUIDE.md`.
 
 PRIMARY review subject is the final proposed implementation plan. Prefer:
 1. the host's native plan surface when it can be foregrounded;
@@ -236,7 +195,7 @@ The exact PRIMARY artifact link/path must be present in the approval question it
 
 When the host exposes structured choice UI, render the actions as a single-select control rather than a numbered menu while preserving the consequence labels and the same work-item/artifact context in the question. Do not preselect or infer `Approve plan and begin implementation` merely because the plan exists, was opened, or the human invoked `/start-work`.
 
-Only option 1 (or equivalent explicit free-text authorization) authorizes substantive implementation. Options 2-4 do not. Preview, navigation, cancellation, or a question asking where the plan is never counts as approval.
+Only option 1 (or equivalent explicit free-text authorization) authorizes substantive implementation at this gate. Options 2-4 do not. Preview, navigation, cancellation, or a question asking where the plan is never counts as approval.
 
 ### Material plan changes after approval
 
@@ -266,7 +225,7 @@ Foreground the revised PRIMARY plan review surface when supported, then require 
 
 Once implementation is authorized to begin, establish the repository-appropriate short-lived work branch as routine setup before substantive edits.
 
-For STANDARD/ELEVATED work, **plan approval is the implementation authorization boundary**. Do not create/switch the implementation branch merely because `/start-work` was invoked or a plan was produced.
+Explicit bounded implementation authorization is the boundary, with final plan approval where required. Do not create/switch the implementation branch merely because `/start-work` was invoked or a plan was produced.
 
 Do not ask a separate branch-creation permission when all of the following are true:
 - implementation is already authorized under the applicable gate;
@@ -286,7 +245,7 @@ If scoped uncommitted changes already exist on the default branch and clearly be
 
 Stop and ask only when branch policy/naming is materially ambiguous, the intended branch already exists with divergent work, unrelated changes are present, or the operation would require stash/reset/rebase/force/history rewriting.
 
-For LIGHT work, branch setup is part of the human-selected implementation action. For STANDARD/ELEVATED work, it is part of the explicit approved implementation start after plan approval.
+Branch setup is part of the authorized implementation action, after any required plan approval.
 
 ## 7. Deployment enabler
 
@@ -300,7 +259,7 @@ Environment readiness may begin early with the normal state-driven interface:
 
 It begins with existing local/repository configuration, shows simple known machine facts for confirmation, and continues only as far as current engineering/evidence safely allows. It does not authorize application deployment.
 
-After implementation review/local acceptance (or explicit eligible LIGHT PR preparation authorization under HUMAN_GATES.md), use `/deliver`. After `/deliver` reports the merge, default-branch CI, and applicable repository-policy evidence satisfied, return to the same state-driven readiness command for the selected environment:
+After implementation review/local acceptance (or explicit eligible LIGHT/STANDARD PR preparation authorization under HUMAN_GATES.md), use `/deliver`. After `/deliver` reports the merge, default-branch CI, and applicable repository-policy evidence satisfied, return to the same state-driven readiness command for the selected environment:
 
 ```text
 /deployment-readiness <environment>
@@ -323,6 +282,6 @@ Return:
 
 Render mutually exclusive next actions through the host's **single-select structured choice UI** when available, following `INTERACTIVE_SESSION_GUIDE.md`. In VS Code, use the native question surface such as `vscode_askQuestions`. Make the recommended action visible when evidence supports one, include `Other / specify` or free-text only when the action set may be incomplete, and use a numbered text menu only as the no-structured-UI fallback.
 
-If the workflow has reached the STANDARD/ELEVATED plan gate, stop there until the human selects an explicit plan action. Do not include an alternate implementation action that bypasses the plan gate.
+If the workflow has reached a required plan gate, stop there until the human selects an explicit plan action. Do not include an alternate implementation action that bypasses the plan gate.
 
 Do not skip an unresolved requirement/plan gate merely because implementation is technically possible. Once implementation is explicitly approved, do not insert a separate ceremonial branch-creation gate when the branch setup is safe and deterministic.
