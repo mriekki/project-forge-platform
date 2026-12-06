@@ -37,6 +37,37 @@ public sealed record ProjectInvitationRedemption(
 public delegate bool ProjectInvitationParticipant(
     ProjectInvitationRedemption redemption, SqliteConnection connection,
     SqliteTransaction transaction);
+
+public sealed record ProjectInvitationCreation(
+    string InvitationId, ProjectAccount Actor, string RecipientEmail, DateTimeOffset ExpiresAt);
+
+public delegate bool ProjectInvitationCreationParticipant(
+    ProjectInvitationCreation invitation, SqliteConnection connection, SqliteTransaction transaction);
+
+public delegate bool ProjectInvitationRevocationParticipant(
+    string invitationId, ProjectAccount actor, SqliteConnection connection, SqliteTransaction transaction);
+
+public delegate bool ProjectAccountDisableParticipant(
+    ProjectAccount actor, ProjectAccount target, SqliteConnection connection, SqliteTransaction transaction);
+
+/// <summary>Creates fresh Project-owned tables on the borrowed Auth transaction.</summary>
+public delegate void ProjectAuthApplicationSchemaProvisioner(
+    SqliteConnection connection, SqliteTransaction transaction);
+
+/// <summary>
+/// Policy for an explicitly enrolled Project store. The same borrowed-transaction
+/// rules as ProjectInvitationParticipant apply to every callback.
+/// </summary>
+public sealed record ProjectAuthApplicationPolicy(
+    Guid BindingId, int Version, ProjectInvitationCreationParticipant Create,
+    ProjectInvitationParticipant Redeem, ProjectInvitationRevocationParticipant Revoke,
+    ProjectAccountDisableParticipant Disable);
+
+internal sealed class ProjectAuthPolicyEnrollmentException() :
+    InvalidOperationException("Auth application policy enrollment does not match.");
+
+internal sealed class ProjectInvitationQuotaException(string message) : InvalidOperationException(message);
+
 public sealed record ProjectAuthResult(
     bool Succeeded, string ReasonCode, ProjectAuthSession? Session, ProjectAccount? Account);
 
@@ -51,6 +82,7 @@ public sealed partial class ProjectAuthStore
     private readonly string _databasePath;
     private readonly ProjectAuthRecoveryAdmission? _recovery;
     private readonly string? _localStoreId;
+    private readonly ProjectAuthApplicationPolicy? _applicationPolicy;
     // Sticky per-object enrollment/unknown observation. Once the store sees
     // protected or unreadable metadata, no subsequent deletion/replacement
     // may resurrect an old direct instance as a legacy writer.
@@ -66,17 +98,19 @@ public sealed partial class ProjectAuthStore
         : this(databasePath, recovery, null, false) { }
 
     private ProjectAuthStore(string databasePath,
-        ProjectAuthRecoveryAdmission? recovery, string? localStoreId, bool initializingLocal)
+        ProjectAuthRecoveryAdmission? recovery, string? localStoreId, bool initializingLocal,
+        ProjectAuthApplicationPolicy? applicationPolicy = null)
     {
         if (string.IsNullOrWhiteSpace(databasePath))
             throw new ArgumentException("App-owned SQLite database path is required.");
         _databasePath = Path.GetFullPath(databasePath);
         _recovery = recovery;
         _localStoreId = localStoreId;
+        _applicationPolicy = applicationPolicy;
         _connString = new SqliteConnectionStringBuilder
         {
             DataSource = _databasePath,
-            Mode = localStoreId is null && !initializingLocal
+            Mode = localStoreId is null && !initializingLocal && applicationPolicy is null
                 ? SqliteOpenMode.ReadWriteCreate : SqliteOpenMode.ReadWrite,
             Pooling = false
         }.ToString();
@@ -120,9 +154,171 @@ public sealed partial class ProjectAuthStore
         RequireLocalStoreId(storeId);
         RequireLocalPath(databasePath, mustExist: true);
         var store = new ProjectAuthStore(databasePath, null, storeId, false);
-        using var db = store.Open();
+        using var db = store.OpenDatabase();
         return store;
     }
+
+    /// <summary>Open an explicitly enrolled, existing store without creating or migrating it.</summary>
+    public static ProjectAuthStore OpenWithApplicationPolicy(string databasePath,
+        ProjectAuthApplicationPolicy policy, string? localStoreId = null)
+    {
+        ValidateApplicationPolicy(policy);
+        if (localStoreId is not null)
+        {
+            RequireLocalStoreId(localStoreId);
+            RequireLocalPath(databasePath, mustExist: true);
+        }
+        var store = new ProjectAuthStore(databasePath, null, localStoreId, false, policy);
+        store.ValidateServingPolicy();
+        return store;
+    }
+
+    /// <summary>
+    /// Enrolls a fresh regular Auth store after its trusted first administrator
+    /// has been bootstrapped. Application schema and enrollment commit together.
+    /// The caller must ensure serving is stopped and the database path is the
+    /// exact Project-owned store.
+    /// </summary>
+    public static ProjectAuthStore EnrollApplicationPolicy(
+        string databasePath, ProjectAuthApplicationPolicy policy,
+        string administratorIssuer, string administratorSubject,
+        ProjectAuthApplicationSchemaProvisioner provisionApplicationSchema)
+    {
+        if (string.IsNullOrWhiteSpace(databasePath) ||
+            !Path.IsPathFullyQualified(databasePath) || !File.Exists(databasePath))
+            throw new InvalidOperationException("An existing Project-owned Auth database is required for enrollment.");
+        return EnrollApplicationPolicyCore(databasePath, null, policy,
+            administratorIssuer, administratorSubject, provisionApplicationSchema);
+    }
+
+    /// <summary>
+    /// Enrolls a fresh, exact-identity local Auth store. The caller must stop
+    /// serving and hold the existing exclusive local maintenance custody.
+    /// </summary>
+    public static ProjectAuthStore EnrollLocalApplicationPolicy(
+        string databasePath, string storeId, ProjectAuthApplicationPolicy policy,
+        string administratorIssuer, string administratorSubject,
+        ProjectAuthApplicationSchemaProvisioner provisionApplicationSchema)
+    {
+        RequireLocalStoreId(storeId);
+        RequireLocalPath(databasePath, mustExist: true);
+        return EnrollApplicationPolicyCore(databasePath, storeId, policy,
+            administratorIssuer, administratorSubject, provisionApplicationSchema);
+    }
+
+    private static ProjectAuthStore EnrollApplicationPolicyCore(
+        string databasePath, string? localStoreId, ProjectAuthApplicationPolicy policy,
+        string administratorIssuer, string administratorSubject,
+        ProjectAuthApplicationSchemaProvisioner provisionApplicationSchema)
+    {
+        ValidateApplicationPolicy(policy);
+        ArgumentNullException.ThrowIfNull(provisionApplicationSchema);
+        if (administratorIssuer != GoogleIssuer ||
+            string.IsNullOrWhiteSpace(administratorSubject) || administratorSubject.Length > 512)
+            throw new ArgumentException("The exact bootstrapped Google administrator identity is required.");
+
+        var store = new ProjectAuthStore(databasePath, null, localStoreId, false, policy);
+        using var db = store.OpenDatabase();
+        using var tx = db.BeginTransaction(deferred: false);
+        store.RefuseRecoveryMirror(db, tx);
+        using (var reserved = Sql(db, tx, """
+            SELECT COUNT(*) FROM main.sqlite_schema
+            WHERE name='app_project_auth_policy' COLLATE NOCASE;
+            """))
+            if (Convert.ToInt32(reserved.ExecuteScalar(), CultureInfo.InvariantCulture) != 0)
+                throw new ProjectAuthPolicyEnrollmentException();
+
+        var authSchema = ReadEnrollmentAuthSchema(db, tx);
+        using (var objects = Sql(db, tx, """
+            SELECT COUNT(*) FROM main.sqlite_schema
+              WHERE name NOT GLOB 'sqlite_*'
+              AND name NOT IN ('accounts','external_identities','invitations','sessions',
+                  'pf_local_store_identity','ix_invites_created_by','ix_invites_recipient',
+                  'ix_sessions_account');
+            """))
+            if (Convert.ToInt32(objects.ExecuteScalar(), CultureInfo.InvariantCulture) != 0 ||
+                authSchema.Count(entry => entry.Type == "table") != (localStoreId is null ? 4 : 5))
+                throw new InvalidOperationException("Application policy enrollment requires a fresh Auth schema.");
+        var bootstrap = ReadFreshEnrollmentAdministrator(db, tx, administratorIssuer, administratorSubject);
+
+        provisionApplicationSchema(db, tx);
+        store.RefuseRecoveryMirror(db, tx);
+        if (!authSchema.SequenceEqual(ReadEnrollmentAuthSchema(db, tx)) ||
+            bootstrap != ReadFreshEnrollmentAdministrator(db, tx, administratorIssuer, administratorSubject))
+            throw new InvalidOperationException("Application schema provisioning changed Auth schema or state.");
+        store.RequireExistingLocalSchema(db, tx);
+        using (var collision = Sql(db, tx, """
+            SELECT COUNT(*) FROM main.sqlite_schema
+            WHERE name='app_project_auth_policy' COLLATE NOCASE;
+            """))
+            if (Convert.ToInt32(collision.ExecuteScalar(), CultureInfo.InvariantCulture) != 0)
+                throw new InvalidOperationException("Application schema provisioning used the reserved Auth enrollment name.");
+        using (var marker = Sql(db, tx, """
+            CREATE TABLE app_project_auth_policy (
+                singleton INTEGER PRIMARY KEY NOT NULL CHECK(singleton=1),
+                binding_id TEXT NOT NULL,
+                policy_version INTEGER NOT NULL CHECK(policy_version>0)
+            );
+            INSERT INTO app_project_auth_policy(singleton,binding_id,policy_version)
+            VALUES(1,$binding,$version);
+            """, ("$binding", policy.BindingId.ToString("N")),
+            ("$version", policy.Version)))
+            marker.ExecuteNonQuery();
+        store.RequireApplicationPolicy(db, tx);
+        tx.Commit();
+        return store;
+    }
+
+    private static List<(string Type, string Name, string? Definition)> ReadEnrollmentAuthSchema(
+        SqliteConnection db, SqliteTransaction tx)
+    {
+        using var cmd = Sql(db, tx, """
+            SELECT type, name, sql FROM main.sqlite_schema
+            WHERE tbl_name IN ('accounts','external_identities','invitations','sessions','pf_local_store_identity')
+               OR name IN ('passkey_schema','passkey_users','passkey_credentials',
+                           'passkey_ceremonies','passkey_recent_google')
+            ORDER BY name;
+            """);
+        using var rows = cmd.ExecuteReader();
+        var schema = new List<(string, string, string?)>();
+        while (rows.Read())
+            schema.Add((rows.GetString(0), rows.GetString(1), rows.IsDBNull(2) ? null : rows.GetString(2)));
+        return schema;
+    }
+
+    private static (ProjectAccount Account, string CreatedUtc) ReadFreshEnrollmentAdministrator(
+        SqliteConnection db, SqliteTransaction tx, string issuer, string subject)
+    {
+        using (var schema = Sql(db, tx, "PRAGMA main.user_version;"))
+            if (Convert.ToInt32(schema.ExecuteScalar(), CultureInfo.InvariantCulture) != 1)
+                throw new InvalidOperationException("Only a current Auth v1 store can be enrolled.");
+        using var state = Sql(db, tx, """
+            SELECT a.id,a.email,a.normalized_email,a.email_verified,a.is_admin,a.disabled,a.created_utc
+            FROM main.accounts a JOIN main.external_identities i ON i.account_id=a.id
+            WHERE a.is_admin=1 AND a.disabled=0 AND a.email_verified=0
+              AND i.issuer=$issuer AND i.subject=$subject
+              AND (SELECT COUNT(*) FROM main.accounts)=1
+              AND (SELECT COUNT(*) FROM main.external_identities)=1
+              AND NOT EXISTS (SELECT 1 FROM main.invitations)
+              AND NOT EXISTS (SELECT 1 FROM main.sessions);
+            """, ("$issuer", issuer), ("$subject", subject));
+        using var row = state.ExecuteReader();
+        if (!row.Read())
+            throw new InvalidOperationException(
+                "Application policy enrollment requires a fresh Auth store and its sole unverified bootstrap administrator.");
+        return (ReadAccount(row), row.GetString(6));
+    }
+
+    private static void ValidateApplicationPolicy(ProjectAuthApplicationPolicy policy)
+    {
+        ArgumentNullException.ThrowIfNull(policy);
+        if (policy.BindingId == Guid.Empty || policy.Version < 1 ||
+            policy.Create is null || policy.Redeem is null || policy.Revoke is null || policy.Disable is null)
+            throw new ArgumentException("A complete and explicitly bound Auth application policy is required.",
+                nameof(policy));
+    }
+
+    internal bool HasApplicationPolicy => _applicationPolicy is not null;
 
     private static void RequireLocalStoreId(string storeId)
     {
@@ -142,31 +338,31 @@ public sealed partial class ProjectAuthStore
             throw new InvalidOperationException("Local Auth store path is missing, linked or already exists.");
     }
 
-    private void RequireExistingLocalSchema(SqliteConnection db)
+    private void RequireExistingLocalSchema(SqliteConnection db, SqliteTransaction? tx = null)
     {
         // A missing local-mode selection may not silently grant ordinary
         // legacy access to an already marked local database. Existing legacy
         // databases have no marker; the explicit initializer creates it last.
         if (_localStoreId is null)
         {
-            using var marker = Sql(db, null, """
-                SELECT COUNT(*) FROM sqlite_master WHERE name='pf_local_store_identity';
+            using var marker = Sql(db, tx, """
+                SELECT COUNT(*) FROM main.sqlite_schema WHERE name='pf_local_store_identity';
                 """);
             if (Convert.ToInt32(marker.ExecuteScalar(), CultureInfo.InvariantCulture) != 0)
                 throw new InvalidOperationException("A marked local Auth store requires its exact existing-store identity.");
             return;
         }
-        using (var schema = Sql(db, null, "PRAGMA user_version;"))
+        using (var schema = Sql(db, tx, "PRAGMA main.user_version;"))
             if (Convert.ToInt32(schema.ExecuteScalar(), CultureInfo.InvariantCulture) != 1)
                 throw new InvalidOperationException("Local Auth store schema is not current; explicit migration required.");
-        using (var tables = Sql(db, null, """
-            SELECT COUNT(*) FROM sqlite_master
+        using (var tables = Sql(db, tx, """
+            SELECT COUNT(*) FROM main.sqlite_schema
             WHERE type='table' AND name IN
                 ('accounts','external_identities','invitations','sessions','pf_local_store_identity');
             """))
             if (Convert.ToInt32(tables.ExecuteScalar(), CultureInfo.InvariantCulture) != 5)
                 throw new InvalidOperationException("Local Auth store schema or identity is incomplete.");
-        using var identity = Sql(db, null, "SELECT store_id FROM pf_local_store_identity WHERE singleton=1;");
+        using var identity = Sql(db, tx, "SELECT store_id FROM main.pf_local_store_identity WHERE singleton=1;");
         if (!string.Equals(identity.ExecuteScalar() as string, _localStoreId, StringComparison.Ordinal))
             throw new InvalidOperationException("Local Auth store identity does not match this checkout.");
     }
@@ -200,14 +396,16 @@ public sealed partial class ProjectAuthStore
                 "Project Auth recovery is held or enrollment is uncertain.");
     }
 
-    private SqliteConnection Open()
+    private SqliteConnection OpenDatabase(bool readOnly = false)
     {
         // Security boundary against bypassing only the middleware via direct
         // store calls, including session issuance/revocation and passkeys.
         RefuseWhileHeld();
         if (_localStoreId is not null)
             RequireLocalPath(_databasePath, mustExist: true);
-        var db = new SqliteConnection(_connString);
+        var db = new SqliteConnection(readOnly
+            ? new SqliteConnectionStringBuilder(_connString) { Mode = SqliteOpenMode.ReadOnly }.ToString()
+            : _connString);
         try
         {
             db.Open();
@@ -216,24 +414,7 @@ public sealed partial class ProjectAuthStore
                 pragma.CommandText = "PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;";
                 pragma.ExecuteNonQuery();
             }
-            // Repeat within the actual connection to reject a mirror that
-            // appeared between path-level probing and the SQLite open.
-            using (var marker = db.CreateCommand())
-            {
-                marker.CommandText = """
-                    SELECT COUNT(*) FROM sqlite_master
-                    WHERE type='table' AND name='auth_recovery_mirror';
-                    """;
-                if (Convert.ToInt32(marker.ExecuteScalar(), CultureInfo.InvariantCulture) != 0)
-                {
-                    Volatile.Write(ref _enrollmentBlocked, 1);
-                    throw new InvalidOperationException(
-                        "Recovery-enrolled Auth DB cannot be opened by a direct legacy store.");
-                }
-            }
-            if (Volatile.Read(ref _enrollmentBlocked) != 0)
-                throw new InvalidOperationException(
-                    "Recovery enrollment was observed during direct store opening.");
+            RefuseRecoveryMirror(db, null);
             RequireExistingLocalSchema(db);
             return db;
         }
@@ -243,6 +424,93 @@ public sealed partial class ProjectAuthStore
             throw;
         }
     }
+
+    private void RefuseRecoveryMirror(SqliteConnection db, SqliteTransaction? tx)
+    {
+        using var marker = Sql(db, tx, """
+            SELECT COUNT(*) FROM main.sqlite_schema
+            WHERE type='table' AND name='auth_recovery_mirror';
+            """);
+        if (Convert.ToInt32(marker.ExecuteScalar(), CultureInfo.InvariantCulture) != 0)
+            Volatile.Write(ref _enrollmentBlocked, 1);
+        if (Volatile.Read(ref _enrollmentBlocked) != 0)
+            throw new InvalidOperationException("Recovery-enrolled Auth DB cannot be opened for traffic.");
+    }
+
+    internal void ValidateServingPolicy()
+    {
+        using var db = OpenDatabase(readOnly: true);
+        using var tx = db.BeginTransaction(deferred: true);
+        RequireApplicationPolicy(db, tx);
+        using var version = Sql(db, tx, "PRAGMA main.user_version;");
+        using var tables = Sql(db, tx, """
+            SELECT COUNT(*) FROM main.sqlite_schema WHERE type='table'
+            AND name IN ('accounts','external_identities','invitations','sessions');
+            """);
+        if (Convert.ToInt32(version.ExecuteScalar(), CultureInfo.InvariantCulture) != 1 ||
+            Convert.ToInt32(tables.ExecuteScalar(), CultureInfo.InvariantCulture) != 4)
+            throw new InvalidOperationException("An initialized Auth store is required for serving.");
+    }
+
+    private void RequireApplicationPolicy(SqliteConnection db, SqliteTransaction? tx,
+        bool optOutOnly = false)
+    {
+        RefuseRecoveryMirror(db, tx);
+        var policy = _applicationPolicy;
+        using (var marker = Sql(db, tx, """
+            SELECT s.name, s.type, p.type, p.ncol FROM main.sqlite_schema s
+            LEFT JOIN pragma_table_list p ON p.schema='main' AND p.name=s.name
+            WHERE s.name='app_project_auth_policy' COLLATE NOCASE;
+            """))
+        using (var row = marker.ExecuteReader())
+        {
+            if (!row.Read())
+            {
+                if (policy is not null)
+                    throw new ProjectAuthPolicyEnrollmentException();
+                return;
+            }
+            if (policy is null || optOutOnly || row.GetString(0) != "app_project_auth_policy" ||
+                row.GetString(1) != "table" || row.IsDBNull(2) || row.GetString(2) != "table" ||
+                row.GetInt32(3) != 3 || row.Read())
+                throw new ProjectAuthPolicyEnrollmentException();
+        }
+        using (var columns = Sql(db, tx, """
+            SELECT count(*) FROM pragma_table_xinfo('app_project_auth_policy', 'main')
+            WHERE hidden=0 AND "notnull"=1 AND dflt_value IS NULL AND (
+                (cid=0 AND name='singleton' AND type='INTEGER' AND pk=1) OR
+                (cid=1 AND name='binding_id' AND type='TEXT' AND pk=0) OR
+                (cid=2 AND name='policy_version' AND type='INTEGER' AND pk=0));
+            """))
+            if (Convert.ToInt32(columns.ExecuteScalar(), CultureInfo.InvariantCulture) != 3)
+                throw new ProjectAuthPolicyEnrollmentException();
+        using var enrollment = Sql(db, tx, """
+            SELECT singleton, binding_id, policy_version FROM main.app_project_auth_policy;
+            """);
+        using var values = enrollment.ExecuteReader();
+        if (!values.Read() || values.GetValue(0) is not 1L ||
+            values.GetValue(1) is not string binding || binding != policy.BindingId.ToString("N") ||
+            values.GetValue(2) is not long version || version != policy.Version || values.Read())
+            throw new ProjectAuthPolicyEnrollmentException();
+    }
+
+    private SqliteConnection OpenCheckedDatabase(bool optOutOnly = false)
+    {
+        var db = OpenDatabase();
+        try
+        {
+            RequireApplicationPolicy(db, null, optOutOnly);
+            return db;
+        }
+        catch
+        {
+            db.Dispose();
+            throw;
+        }
+    }
+
+    // The passkey partials use this opt-out-only path.
+    private SqliteConnection Open() => OpenCheckedDatabase(optOutOnly: true);
 
     private static SqliteCommand Sql(SqliteConnection db, SqliteTransaction? tx, string sql,
         params (string, object?)[] bindings)
@@ -330,8 +598,10 @@ public sealed partial class ProjectAuthStore
 
     private void InitializeCore(string? freshLocalStoreId)
     {
-        using var db = Open();
-        using var cmd = Sql(db, null, "PRAGMA user_version;");
+        using var db = OpenDatabase();
+        using var tx = db.BeginTransaction(deferred: false);
+        RequireApplicationPolicy(db, tx, optOutOnly: true);
+        using var cmd = Sql(db, tx, "PRAGMA user_version;");
         var version = Convert.ToInt32(cmd.ExecuteScalar(), CultureInfo.InvariantCulture);
         if (version > 1) throw new InvalidOperationException("Application auth store schema is newer than this Kit.");
         if (version == 1)
@@ -342,7 +612,6 @@ public sealed partial class ProjectAuthStore
         }
         if (freshLocalStoreId is not null && version != 0)
             throw new InvalidOperationException("Fresh local initialization requires an empty schema.");
-        using var tx = db.BeginTransaction(deferred: false);
         using var schema = Sql(db, tx, """
             CREATE TABLE IF NOT EXISTS accounts (
                 id TEXT PRIMARY KEY NOT NULL,
@@ -404,7 +673,7 @@ public sealed partial class ProjectAuthStore
     /// </summary>
     internal bool HasAnyAccounts()
     {
-        using var db = Open();
+        using var db = OpenDatabase(readOnly: true);
         using var cmd = Sql(db, null, "SELECT COUNT(*) FROM accounts");
         return Convert.ToInt32(cmd.ExecuteScalar(), CultureInfo.InvariantCulture) != 0;
     }
@@ -416,8 +685,9 @@ public sealed partial class ProjectAuthStore
             subject.Length > 512)
             throw new ArgumentException("Preapproved exact Google issuer and subject required.");
         var normalized = NormalizeEmail(email);
-        using var db = Open();
+        using var db = OpenDatabase();
         using var tx = db.BeginTransaction(deferred: false);
+        RequireApplicationPolicy(db, tx, optOutOnly: true);
         using (var count = Sql(db, tx, "SELECT COUNT(*) FROM accounts"))
         {
             if (Convert.ToInt32(count.ExecuteScalar(), CultureInfo.InvariantCulture) != 0)
@@ -458,7 +728,7 @@ public sealed partial class ProjectAuthStore
     public ProjectAccount? FindGoogleAccount(VerifiedGoogleIdentity principal)
     {
         if (!ValidIdentity(principal)) return null;
-        using var db = Open();
+        using var db = OpenCheckedDatabase();
         using var cmd = Sql(db, null, """
             SELECT a.id,a.email,a.normalized_email,a.email_verified,a.is_admin,a.disabled
             FROM accounts a JOIN external_identities i ON i.account_id=a.id
@@ -486,8 +756,9 @@ public sealed partial class ProjectAuthStore
     {
         if (!ValidIdentity(principal))
             return new(false, "google-identity-not-verified", null, null);
-        using var db = Open();
+        using var db = OpenDatabase();
         using var tx = db.BeginTransaction(deferred: false);
+        RequireApplicationPolicy(db, tx);
         string? accountId;
         using (var find = Sql(db, tx, """
             SELECT account_id FROM external_identities
@@ -514,24 +785,37 @@ public sealed partial class ProjectAuthStore
         return new(true, "approved-google-account", session, account);
     }
 
-    public ProjectInvitation CreateInvitation(string actorId, string email, DateTimeOffset now)
+    public ProjectInvitation CreateInvitation(string actorId, string email, DateTimeOffset now) =>
+        CreateInvitationCore(actorId, email, now, sessionBound: false);
+
+    /// <summary>Create and record an enrolled invitation using a current Project session.</summary>
+    public ProjectInvitation CreateInvitationForSession(string sessionToken, string email, DateTimeOffset now) =>
+        CreateInvitationCore(sessionToken, email, now, sessionBound: true);
+
+    private ProjectInvitation CreateInvitationCore(string actorOrSession, string email,
+        DateTimeOffset now, bool sessionBound)
     {
         var normalized = NormalizeEmail(email);
-        using var db = Open();
+        using var db = OpenDatabase();
         using var tx = db.BeginTransaction(deferred: false);
-        var admin = AccountById(db, tx, actorId);
-        if (admin is not { IsAdministrator: true, Disabled: false })
-            throw new UnauthorizedAccessException("Approved administrator required.");
-        // Persistent, transactional abuse controls: at most five invitations
-        // per administrator per hour and three per address per 24 hours.
-        // These constraints hold across process restarts and parallel requests.
+        RequireApplicationPolicy(db, tx, optOutOnly: !sessionBound);
+        if (sessionBound != HasApplicationPolicy)
+            throw new ProjectAuthPolicyEnrollmentException();
+        var actor = sessionBound
+            ? SessionAccount(db, tx, actorOrSession, now)
+            : AccountById(db, tx, actorOrSession);
+        if (actor is not { Disabled: false } ||
+            (sessionBound ? !actor.EmailVerified : !actor.IsAdministrator))
+            throw new UnauthorizedAccessException("Invitation creation is not authorized.");
+        var actorId = actor.Id;
+        // Keep actor and recipient quotas under the same write lock as insertion.
         using (var adminCount = Sql(db, tx, """
             SELECT COUNT(*) FROM invitations
             WHERE created_by=$admin AND created_utc>$since
             """, ("$admin", actorId), ("$since", Utc(now.AddHours(-1)))))
         {
             if (Convert.ToInt32(adminCount.ExecuteScalar(), CultureInfo.InvariantCulture) >= 5)
-                throw new InvalidOperationException("Invitation rate limit reached.");
+                throw new ProjectInvitationQuotaException("Invitation rate limit reached.");
         }
         using (var recipientCount = Sql(db, tx, """
             SELECT COUNT(*) FROM invitations
@@ -539,7 +823,7 @@ public sealed partial class ProjectAuthStore
             """, ("$recipient", normalized), ("$since", Utc(now.AddDays(-1)))))
         {
             if (Convert.ToInt32(recipientCount.ExecuteScalar(), CultureInfo.InvariantCulture) >= 3)
-                throw new InvalidOperationException("Recipient invitation rate limit reached.");
+                throw new ProjectInvitationQuotaException("Recipient invitation rate limit reached.");
         }
         var token = NewToken();
         var expiry = now.AddHours(48);
@@ -552,13 +836,17 @@ public sealed partial class ProjectAuthStore
                 ("$hash", Hash(token)), ("$expires", Utc(expiry)),
                 ("$actor", actorId), ("$created", Utc(now)));
         cmd.ExecuteNonQuery();
+        if (_applicationPolicy is { } policy &&
+            !policy.Create(new(inviteId, actor, email.Trim(), expiry), db, tx))
+            throw new UnauthorizedAccessException("Invitation creation is not authorized.");
         tx.Commit();
         return new ProjectInvitation(token, expiry) { Id = inviteId };
     }
 
     /// <summary>
     /// Invalidate an unused invitation by opaque ID using an active Project
-    /// administrator session. consumed_utc is a terminal unavailable marker
+    /// session and the enrolled policy (otherwise a Project administrator).
+    /// consumed_utc is a terminal unavailable marker
     /// (redemption OR invalidation), not proof of successful membership.
     /// Keep the row for existing quotas; this does not revoke admitted users.
     /// </summary>
@@ -568,22 +856,19 @@ public sealed partial class ProjectAuthStore
             !Guid.TryParseExact(invitationId, "N", out var id) ||
             !string.Equals(id.ToString("N"), invitationId, StringComparison.Ordinal))
             return false;
-        using var db = Open();
+        using var db = OpenDatabase();
         using var tx = db.BeginTransaction(deferred: false);
-        using (var admin = Sql(db, tx, """
-            SELECT COUNT(*) FROM sessions s JOIN accounts a ON a.id=s.account_id
-            WHERE s.token_hash=$hash AND s.revoked_utc IS NULL AND s.expires_utc>$now
-              AND a.is_admin=1 AND a.disabled=0 AND a.email_verified=1
-            """, ("$hash", Hash(administratorSession)), ("$now", Utc(now))))
-        {
-            if (Convert.ToInt32(admin.ExecuteScalar(), CultureInfo.InvariantCulture) != 1)
-                return false;
-        }
+        RequireApplicationPolicy(db, tx);
+        var actor = SessionAccount(db, tx, administratorSession, now);
+        if (actor is not { EmailVerified: true } || (!HasApplicationPolicy && !actor.IsAdministrator))
+            return false;
         using var revoke = Sql(db, tx, """
             UPDATE invitations SET consumed_utc=$now
             WHERE id=$id AND consumed_utc IS NULL AND expires_utc>$now
             """, ("$id", invitationId), ("$now", Utc(now)));
         if (revoke.ExecuteNonQuery() != 1) return false;
+        if (_applicationPolicy is { } policy && !policy.Revoke(invitationId, actor, db, tx))
+            return false;
         tx.Commit();
         return true;
     }
@@ -616,8 +901,15 @@ public sealed partial class ProjectAuthStore
         if (!ValidIdentity(principal) || token is null || !TokenPattern.IsMatch(token))
             return new(false, "invitation-unavailable", null, null);
         var normalized = NormalizeEmail(principal.Email);
-        using var db = Open();
+        using var db = OpenDatabase();
         using var tx = db.BeginTransaction(deferred: false);
+        try { RequireApplicationPolicy(db, tx); }
+        catch (ProjectAuthPolicyEnrollmentException)
+        {
+            return new(false, "invitation-unavailable", null, null);
+        }
+        if (_applicationPolicy is { } policy && !Equals(policy.Redeem, participant))
+            return new(false, "invitation-unavailable", null, null);
         string inviteId, recipient, expiry, inviter;
         using (var cmd = Sql(db, tx, """
             SELECT id,recipient_normalized,expires_utc,created_by
@@ -702,8 +994,15 @@ public sealed partial class ProjectAuthStore
     public ProjectAccount? GetSession(string token, DateTimeOffset now)
     {
         if (token is null || !TokenPattern.IsMatch(token)) return null;
-        using var db = Open();
-        using var cmd = Sql(db, null, """
+        using var db = OpenCheckedDatabase();
+        return SessionAccount(db, null, token, now);
+    }
+
+    private static ProjectAccount? SessionAccount(
+        SqliteConnection db, SqliteTransaction? tx, string token, DateTimeOffset now)
+    {
+        if (token is null || !TokenPattern.IsMatch(token)) return null;
+        using var cmd = Sql(db, tx, """
             SELECT a.id,a.email,a.normalized_email,a.email_verified,a.is_admin,a.disabled,
                    s.expires_utc,s.revoked_utc
             FROM sessions s JOIN accounts a ON a.id=s.account_id
@@ -719,26 +1018,41 @@ public sealed partial class ProjectAuthStore
     public bool RevokeSession(string token, DateTimeOffset now)
     {
         if (token is null || !TokenPattern.IsMatch(token)) return false;
-        using var db = Open();
-        using var cmd = Sql(db, null, """
+        using var db = OpenDatabase();
+        using var tx = db.BeginTransaction(deferred: false);
+        RequireApplicationPolicy(db, tx);
+        using var cmd = Sql(db, tx, """
             UPDATE sessions SET revoked_utc=$time
             WHERE token_hash=$token AND revoked_utc IS NULL
             """, ("$time", Utc(now)), ("$token", Hash(token)));
-        return cmd.ExecuteNonQuery() == 1;
+        var changed = cmd.ExecuteNonQuery() == 1;
+        tx.Commit();
+        return changed;
     }
 
     public bool DisableAccount(string adminSession, string accountId, DateTimeOffset now)
     {
-        var admin = GetSession(adminSession, now);
+        using var db = OpenDatabase();
+        using var tx = db.BeginTransaction(deferred: false);
+        RequireApplicationPolicy(db, tx);
+        var admin = SessionAccount(db, tx, adminSession, now);
         if (admin is not { IsAdministrator: true, Disabled: false })
             throw new UnauthorizedAccessException("Administrator required.");
         if (admin.Id == accountId) return false;
-        using var db = Open();
-        using var tx = db.BeginTransaction(deferred: false);
+        if (_applicationPolicy is { } policy)
+        {
+            if (admin is not { EmailVerified: true })
+                throw new UnauthorizedAccessException("Administrator required.");
+            var target = AccountById(db, tx, accountId);
+            if (target is not { IsAdministrator: false, Disabled: false }) return false;
+            if (!policy.Disable(admin, target, db, tx))
+                throw new UnauthorizedAccessException("Account disablement is not authorized.");
+        }
         using var cmd = Sql(db, tx,
             "UPDATE accounts SET disabled=1 WHERE id=$id AND disabled=0 AND is_admin=0",
             ("$id", accountId));
         var changed = cmd.ExecuteNonQuery() == 1;
+        if (!changed && HasApplicationPolicy) return false;
         tx.Commit();
         return changed;
     }
@@ -769,7 +1083,7 @@ public sealed partial class ProjectAuthStore
         {
             if (!OperatingSystem.IsWindows())
                 File.SetUnixFileMode(destination, UnixFileMode.UserRead | UnixFileMode.UserWrite);
-            using var origin = Open();
+            using var origin = OpenDatabase();
             using var target = new SqliteConnection(new SqliteConnectionStringBuilder
             {
                 DataSource = destination, Mode = SqliteOpenMode.ReadWrite, Pooling = false

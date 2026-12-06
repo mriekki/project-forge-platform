@@ -8,7 +8,7 @@ disable-model-invocation: true
 
 # Upstream Fix
 
-`/upstream-fix` is for a problem discovered while working in a consumer repository when the likely owner is shared Project Forge code rather than consumer product code.
+`/upstream-fix` is for a problem discovered while creating or working in a Project when the likely owner is shared Project Forge code rather than consumer product code.
 
 The governing rule is:
 
@@ -53,6 +53,15 @@ From the consumer root inspect, when present:
 Run repository-local managed-baseline checks when available.
 
 Do not assume every generated-looking file is shared-owned. Use baseline managed-path records as the primary ownership evidence, and use `PROJECT_FORGE_BASELINE.json` to determine whether component baselines are managed together by an umbrella package.
+
+
+### Failed generation before a consumer workspace exists
+
+Use this route for a material failure during New Project generation, even if there is no local checkout or installed baseline. Read the original authorized generation request, exact approved seed commit and manifest, selected package/Bootstrap/profile, actual run/attempt and failure stage where observable. Reconcile the current target and request state read-only. Distinguish waiting, failed, ambiguous publication and successful generation with target CI still pending; a failed workflow alone does not prove that no target write occurred. Mark unavailable evidence unknown; never invent local artifacts or require an ignored local handoff for an absent workspace.
+
+Use the existing role-aware routing below. Before a cross-workspace execution handoff, identify and reuse the exact verified owning Issue or obtain applicable authorization to file one. If submission is not authorized or unavailable, present the exact destination and draft, explicitly not filed, and the one remaining issue decision; do not substitute an untracked coding prompt. Keep the original generation request and approved discovery as the durable context. Use only authorized destinations and sanitized public intake for Builders without private access. Include the original request, owning Issue (or explicitly unfiled draft), exact available evidence, accepted scope, current stage, next action and resume condition in any execution handoff. Continue in the capable current session when possible.
+
+After upstream delivery, recheck the live target seed/manifest, current supported stable package/profile eligibility, actual request/run state and authorized scope before retrying. Use only the current supported trigger and existing authorization; if generation is opened-event-only and the original run is stale, obtain separate authorization for a replacement linked to the terminal original request. Never duplicate an active request, blindly rerun stale inputs, silently rewrite the manifest, or restart approved discovery. Keep publication eligibility, actual generation, target CI and local acceptance distinct. Initialize only the approved backlog from its actual authority after successful generation/CI; if the source is missing, leave it unresolved rather than invent items or counts. Resolve release prerequisites through the current canonical release workflow, not new release or protected-policy instructions in this skill.
 
 ## 3. Classify the owner
 
@@ -145,7 +154,7 @@ Do not silently discard the proof and do not stage/commit it as ordinary consume
 
 ## 5. Preserve a portable handoff
 
-Once a likely shared owner exists, create or refresh:
+Once a likely shared owner exists and a consumer workspace is available, create or refresh:
 
 ```text
 .project-forge/UPSTREAM_FIX_HANDOFF.md
@@ -192,7 +201,7 @@ Include only observed/non-secret evidence:
 - Known dependency of current consumer checks on workaround: <yes/no/unknown>
 ```
 
-The handoff is useful even when a canonical checkout is unavailable or the upstream fix will be handled later.
+The handoff is useful even when a canonical checkout is unavailable or the upstream fix will be handled later. Without a consumer workspace, use the existing authorized request/Issue record and the generation route above instead.
 
 ## 6. Consumer continuation override
 

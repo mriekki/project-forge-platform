@@ -1,10 +1,10 @@
 {
   "schemaVersion": 2,
   "package": "@mriekki/project-forge",
-  "version": "4.37.3",
+  "version": "4.37.4",
   "components": {
     "core": {
-      "revision": "a66aa601d4dc1ecb7b20eb5a99bdc5dc6d5dabcf",
+      "revision": "867b56a51e2bbf91963bb60531ce6e042bfa7c1a",
       "distribution": "greenfield-workspace",
       "files": [
         {
@@ -125,12 +125,12 @@
         {
           "source": "core/skills/project-forge-update/SKILL.md",
           "destination": ".github/skills/project-forge-update/SKILL.md",
-          "sha256": "90e97b98e51247543ea790189a9e5234038ca5ab68aff70418dc1f80da250315"
+          "sha256": "c4ea199c85b7d75f84cca8cfc75b56b0d0b15a84e2931b224b95c8415709f86f"
         },
         {
           "source": "core/skills/upstream-fix/SKILL.md",
           "destination": ".github/skills/upstream-fix/SKILL.md",
-          "sha256": "3b65beafad9b8c65ae146997c250e4363dfe830a7fbe20491b0d59fa2b795f61"
+          "sha256": "934bfc8028f9c7ac3f7c1878b10428e734c2d4b98f2f57205a8923d23297e978"
         },
         {
           "source": "core/skills/wait-what/SKILL.md",
@@ -570,7 +570,7 @@
         {
           "source": "core/skills/project-forge-update/SKILL.md",
           "destination": ".agents/skills/project-forge-update/SKILL.md",
-          "sha256": "90e97b98e51247543ea790189a9e5234038ca5ab68aff70418dc1f80da250315"
+          "sha256": "c4ea199c85b7d75f84cca8cfc75b56b0d0b15a84e2931b224b95c8415709f86f"
         },
         {
           "source": "core/codex/explicit-only.openai.yaml",
@@ -580,7 +580,7 @@
         {
           "source": "core/skills/upstream-fix/SKILL.md",
           "destination": ".agents/skills/upstream-fix/SKILL.md",
-          "sha256": "3b65beafad9b8c65ae146997c250e4363dfe830a7fbe20491b0d59fa2b795f61"
+          "sha256": "934bfc8028f9c7ac3f7c1878b10428e734c2d4b98f2f57205a8923d23297e978"
         },
         {
           "source": "core/codex/explicit-only.openai.yaml",
@@ -1204,7 +1204,7 @@
       ]
     },
     "authentication": {
-      "revision": "4fba8998c07c45470ecd27b15a1157f6e2285511",
+      "revision": "867b56a51e2bbf91963bb60531ce6e042bfa7c1a",
       "distribution": "greenfield-project",
       "files": [
         {
@@ -1230,7 +1230,7 @@
         {
           "source": "src/ProjectForge.Auth.Runtime/ProjectAuthStore.cs",
           "destination": "tools/project-forge-auth-kit/src/ProjectForge.Auth.Runtime/ProjectAuthStore.cs",
-          "sha256": "da64addfc0e82914f70c3ea93112e79432a7d7c2a76f4b45fa33034866e2e3ce"
+          "sha256": "de03fee67ee42968ccd22e0f6172ef3e9860665b72e457420e7fca29956a8e28"
         },
         {
           "source": "src/ProjectForge.Auth.Runtime/PasskeyVisibility.cs",
@@ -1265,7 +1265,7 @@
         {
           "source": "src/ProjectForge.Auth.Runtime/ProjectForgeAuthRuntimeExtensions.cs",
           "destination": "tools/project-forge-auth-kit/src/ProjectForge.Auth.Runtime/ProjectForgeAuthRuntimeExtensions.cs",
-          "sha256": "40041a4256c9d68e2f7dc520a0aa320030c9a740e7d4c2cee0ed3a1eecaea43e"
+          "sha256": "e2edf1a18a535399cc90b7a6d7a1f18bc631740adc1e0b28e83c4d9c624e7d6f"
         },
         {
           "source": "src/ProjectForge.Auth.Runtime/ProjectAuthLocalAdministrator.cs",
@@ -1345,7 +1345,7 @@
         {
           "source": "docs/PROJECT_AUTH_REFERENCE.md",
           "destination": "tools/project-forge-auth-kit/docs/PROJECT_AUTH_REFERENCE.md",
-          "sha256": "6984d49560068e428f3542a3c6ae84a9cf2f007c2dc33a3893a4f9bda0dec58d"
+          "sha256": "737dc7f1b66be15a117be77db49bd78c410442073381cb1bacbfa9c540513528"
         },
         {
           "source": "tools/project_auth_recovery.py",
