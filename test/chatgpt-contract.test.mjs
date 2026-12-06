@@ -150,18 +150,31 @@ test('a verified newer native receipt can land while stable keeps its prior sele
     /Missing durable release receipt/);
 });
 
-test('optional generation availability is explicit and bounded to the qualified stable release', async () => {
-  const value = await descriptor();
+async function verifyOptionalGenerationAvailability(value) {
   assert.equal(value.generation.profile, 'greenfield-project');
   assert.deepEqual(value.generation.optionalProfiles, [
     'greenfield-household-project', 'greenfield-household-feedback-project',
   ]);
-  assert.equal(value.generation.packageVersion, '4.37.2');
   assert.equal(value.generation.bootstrap.revision, '40999197ec4e9cbf5b550d4045014bb4aea9cd85');
+  const receipt = await loadReleaseReceipt(value.generation.packageVersion);
+  assert.equal(receipt.package.name, value.generation.package);
+}
+
+test('optional generation availability is explicit and bounded to the qualified stable release', async () => {
+  const value = await descriptor();
+  await verifyOptionalGenerationAvailability(value);
   const discovery = await text(contractPath(value, 'NEW_PROJECT.md'));
   for (const marker of ['generation.optionalProfiles', 'google-invite-only', 'accountAuthority', 'generation.feedback.repository', 'runtime-disabled by default', 'No platform maintainer access', 'passkey-first', 'separate optional capability decisions', 'Never silently select Auth or Feedback', 'Feedback without Auth: unsupported', 'implementation detail, not a user-facing creation mode']) {
     assert.ok(discovery.includes(marker), marker);
   }
+});
+
+test('optional generation accepts a receipted successor but rejects a missing receipt', async () => {
+  const value = await descriptor();
+  value.generation.packageVersion = '4.37.3';
+  await verifyOptionalGenerationAvailability(value);
+  value.generation.packageVersion = '999.999.999';
+  await assert.rejects(verifyOptionalGenerationAvailability(value), /Missing durable release receipt/);
 });
 
 test('adoption advertises exact manifest, kit and immutable public schema projections', async () => {
