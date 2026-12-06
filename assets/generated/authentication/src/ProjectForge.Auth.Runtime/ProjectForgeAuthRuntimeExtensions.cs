@@ -14,8 +14,10 @@ using Microsoft.AspNetCore.RateLimiting;
 using Microsoft.AspNetCore.Routing;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using Microsoft.IdentityModel.Tokens;
+using Microsoft.Data.Sqlite;
 using ProjectForge.Transport;
 
 namespace ProjectForge.Auth.Runtime;
@@ -77,15 +79,22 @@ public static class ProjectForgeAuthRuntimeExtensions
         return AddLocalProjectAuth(services, configuration, participant);
     }
 
+    public static IServiceCollection AddProjectForgeLocalProjectAuthWithApplicationPolicy(
+        this IServiceCollection services, IConfiguration configuration, ProjectAuthApplicationPolicy policy)
+    {
+        ArgumentNullException.ThrowIfNull(policy);
+        return AddLocalProjectAuth(services, configuration, null, policy);
+    }
+
     private static IServiceCollection AddLocalProjectAuth(
         IServiceCollection services, IConfiguration configuration,
-        ProjectInvitationParticipant? participant)
+        ProjectInvitationParticipant? participant, ProjectAuthApplicationPolicy? policy = null)
     {
         if (string.IsNullOrWhiteSpace(configuration["ProjectForge:Authentication:LocalStoreId"]) ||
             string.IsNullOrWhiteSpace(configuration["ProjectForge:Authentication:LocalKeyRingProofFile"]) ||
             configuration["ProjectForge:Authentication:LocalKeyRingProof"] is not null)
             throw new InvalidOperationException("Local Auth requires exact store identity and independent proof file.");
-        return AddProjectAuth(services, configuration, participant);
+        return AddProjectAuth(services, configuration, participant, policy);
     }
 
     public static IServiceCollection AddProjectForgeProjectAuth(
@@ -100,9 +109,16 @@ public static class ProjectForgeAuthRuntimeExtensions
         return AddProjectAuth(services, configuration, participant);
     }
 
+    public static IServiceCollection AddProjectForgeProjectAuthWithApplicationPolicy(
+        this IServiceCollection services, IConfiguration configuration, ProjectAuthApplicationPolicy policy)
+    {
+        ArgumentNullException.ThrowIfNull(policy);
+        return AddProjectAuth(services, configuration, null, policy);
+    }
+
     private static IServiceCollection AddProjectAuth(
         IServiceCollection services, IConfiguration configuration,
-        ProjectInvitationParticipant? participant)
+        ProjectInvitationParticipant? participant, ProjectAuthApplicationPolicy? policy = null)
     {
         var path = configuration["ProjectForge:Authentication:DbPath"];
         var clientId = configuration["ProjectForge:Authentication:Google:ClientId"];
@@ -145,12 +161,30 @@ public static class ProjectForgeAuthRuntimeExtensions
             throw new InvalidOperationException("Incomplete or incompatible local Auth persistence selection.");
         if (local)
             ProjectAuthLocalKeyRing.RequireLocalIdentity(localId!, origin);
-        var store = local ? ProjectAuthStore.OpenExistingLocalStore(path, localId!)
-            : new ProjectAuthStore(path, recovery);
-        if (!local && recovery is null)
-            store.Initialize();
-        else if (recovery is not null)
+        var passkeysEnabled = configuration.GetValue<bool>("ProjectForge:Authentication:Passkeys:Enabled");
+        if (policy is not null && recovery is null && passkeysEnabled)
+            throw new InvalidOperationException("Passkeys are not supported on application-policy enrolled stores.");
+        ProjectAuthStore store;
+        if (recovery is not null)
+        {
+            store = new ProjectAuthStore(path, recovery);
             services.AddSingleton(recovery);
+        }
+        else if (policy is not null)
+        {
+            store = ProjectAuthStore.OpenWithApplicationPolicy(path, policy, localId);
+        }
+        else if (local)
+        {
+            store = ProjectAuthStore.OpenExistingLocalStore(path, localId!);
+            store.ValidateServingPolicy();
+        }
+        else
+        {
+            store = new ProjectAuthStore(path);
+            store.Initialize();
+        }
+        var redemptionParticipant = policy?.Redeem ?? participant;
         services.AddSingleton(store);
 
         var keysPath = configuration["ProjectForge:Authentication:DataProtectionKeysPath"];
@@ -347,11 +381,22 @@ public static class ProjectForgeAuthRuntimeExtensions
                         }
                         string? invitation = null;
                         context.Properties?.Items.TryGetValue(InviteStateKey, out invitation);
-                        var result = string.IsNullOrWhiteSpace(invitation)
-                            ? store.SignIn(google, time)
-                            : participant is null
-                                ? store.RedeemInvitation(google, invitation, time)
-                                : store.RedeemInvitation(google, invitation, time, participant);
+                        ProjectAuthResult result;
+                        try
+                        {
+                            result = string.IsNullOrWhiteSpace(invitation)
+                                ? store.SignIn(google, time)
+                                : redemptionParticipant is null
+                                    ? store.RedeemInvitation(google, invitation, time)
+                                    : store.RedeemInvitation(google, invitation, time, redemptionParticipant);
+                        }
+                        catch (ProjectAuthPolicyEnrollmentException)
+                        {
+                            LogAdmissionFailure(context.HttpContext);
+                            context.HandleResponse();
+                            context.Response.Redirect("/?auth=unavailable");
+                            return Task.CompletedTask;
+                        }
 
                         // Same generic response for no account, bad invitation,
                         // disabled account and other unapproved principals.
@@ -399,7 +444,7 @@ public static class ProjectForgeAuthRuntimeExtensions
 
         // Passkeys are a separate, explicit capability. Neither Google-only
         // Projects nor existing Production deployments auto-enable this path.
-        if (configuration.GetValue<bool>("ProjectForge:Authentication:Passkeys:Enabled"))
+        if (passkeysEnabled)
         {
             // The hold-only v1 deployment has no B-authorized traffic release
             // or credential recovery yet. Do not mutate passkey schema or
@@ -609,31 +654,68 @@ public static class ProjectForgeAuthRuntimeExtensions
             ProjectAuthStore db) =>
         {
             if (!await CsrfOk(http, antiforgery)) return Results.BadRequest();
-            var account = AuthenticatedAccount(http, db);
-            if (account is not { IsAdministrator: true }) return Results.StatusCode(StatusCodes.Status403Forbidden);
+            var enrolled = db.HasApplicationPolicy;
+            ProjectInvitation invite;
             try
             {
-                var invite = db.CreateInvitation(
-                    account.Id, input.RecipientEmail, DateTimeOffset.UtcNow);
-                var delivery = http.RequestServices.GetService<IProjectInvitationDelivery>();
-                if (delivery is not null)
+                var now = DateTimeOffset.UtcNow;
+                if (enrolled)
                 {
-                    var delivered = await delivery.SendAsync(
-                        input.RecipientEmail, invite.Token, invite.ExpiresAt,
-                        http.RequestAborted);
-                    // Never send the invitation token back to the browser
-                    // when configured for secure Project-owned email delivery.
-                    return delivered ? Results.NoContent() : Results.StatusCode(
-                        StatusCodes.Status502BadGateway);
+                    var token = http.Request.Cookies[CookieName];
+                    if (token is null) return Results.StatusCode(StatusCodes.Status403Forbidden);
+                    invite = db.CreateInvitationForSession(token, input.RecipientEmail, now);
                 }
-                // Manual operator delivery remains available without a
-                // Resend credential; the token is shown only once to admin.
-                return Results.Ok(new { token = invite.Token, expiresAt = invite.ExpiresAt });
+                else
+                {
+                    var account = AuthenticatedAccount(http, db);
+                    if (account is not { IsAdministrator: true })
+                        return Results.StatusCode(StatusCodes.Status403Forbidden);
+                    invite = db.CreateInvitation(account.Id, input.RecipientEmail, now);
+                }
             }
             catch (ArgumentException) { return Results.BadRequest(); }
-            catch (InvalidOperationException)
+            catch (UnauthorizedAccessException) when (enrolled)
+            {
+                return Results.StatusCode(StatusCodes.Status403Forbidden);
+            }
+            catch (ProjectAuthPolicyEnrollmentException)
+            {
+                return ApplicationPolicyUnavailable(http);
+            }
+            catch (InvalidOperationException ex) when (!enrolled || ex is ProjectInvitationQuotaException)
             {
                 return Results.StatusCode(StatusCodes.Status429TooManyRequests);
+            }
+            catch (Exception ex) when (enrolled && ex is SqliteException or InvalidOperationException or IOException)
+            {
+                return ApplicationPolicyUnavailable(http);
+            }
+            try
+            {
+                var services = http.RequestServices;
+                var delivery = enrolled && services.GetRequiredService<IServiceProviderIsService>()
+                    .IsService(typeof(IProjectInvitationDelivery))
+                    ? services.GetRequiredService<IProjectInvitationDelivery>()
+                    : services.GetService<IProjectInvitationDelivery>();
+                if (delivery is null)
+                    return Results.Ok(new { token = invite.Token, expiresAt = invite.ExpiresAt });
+                var delivered = await delivery.SendAsync(
+                    enrolled ? input.RecipientEmail.Trim() : input.RecipientEmail,
+                    invite.Token, invite.ExpiresAt, http.RequestAborted);
+                if (delivered) return Results.NoContent();
+                return enrolled ? InvitationDeliveryUnconfirmed(http)
+                    : Results.StatusCode(StatusCodes.Status502BadGateway);
+            }
+            catch (ArgumentException) when (!enrolled) { return Results.BadRequest(); }
+            catch (InvalidOperationException) when (!enrolled)
+            {
+                return Results.StatusCode(StatusCodes.Status429TooManyRequests);
+            }
+            catch (Exception ex) when (enrolled && (ex is HttpRequestException or IOException
+                or ArgumentException or InvalidOperationException or TimeoutException ||
+                ex is OperationCanceledException && !http.RequestAborted.IsCancellationRequested))
+            {
+                return InvitationDeliveryUnconfirmed(http);
             }
         });
 
@@ -658,6 +740,15 @@ public static class ProjectForgeAuthRuntimeExtensions
                 {
                     return Results.StatusCode(StatusCodes.Status403Forbidden);
                 }
+                catch (ProjectAuthPolicyEnrollmentException)
+                {
+                    return ApplicationPolicyUnavailable(http);
+                }
+                catch (Exception ex) when (db.HasApplicationPolicy &&
+                    ex is SqliteException or InvalidOperationException or IOException)
+                {
+                    return ApplicationPolicyUnavailable(http);
+                }
             });
         if (endpoints.ServiceProvider.GetService<ProjectPasskeyWebAuthn>() is not null)
             endpoints.MapProjectForgePasskeys();
@@ -666,6 +757,26 @@ public static class ProjectForgeAuthRuntimeExtensions
 
     public static bool IsReviewedTransportPeer(IPAddress? observed, IPAddress reviewed) =>
         observed is not null && observed.Equals(reviewed);
+
+    private static void LogAdmissionFailure(HttpContext http) =>
+        http.RequestServices.GetRequiredService<ILoggerFactory>()
+            .CreateLogger("ProjectForge.Auth.ApplicationPolicy")
+            .LogWarning("Auth application-policy admission or mutation could not be completed.");
+
+    private static IResult ApplicationPolicyUnavailable(HttpContext http)
+    {
+        LogAdmissionFailure(http);
+        return Results.StatusCode(StatusCodes.Status503ServiceUnavailable);
+    }
+
+    private static IResult InvitationDeliveryUnconfirmed(HttpContext http)
+    {
+        http.RequestServices.GetRequiredService<ILoggerFactory>()
+            .CreateLogger("ProjectForge.Auth.InvitationDelivery")
+            .LogWarning("Invitation delivery could not be confirmed after creation.");
+        return Results.Json(new { reason = "delivery-unconfirmed", invitationCreated = true },
+            statusCode: StatusCodes.Status502BadGateway);
+    }
 
     private static string? ExactlyOne(ClaimsPrincipal? principal, string name)
     {

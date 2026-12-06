@@ -211,6 +211,67 @@ quiescence requirements when creating or accessing these tables. This
 extension does not qualify new recovery, passkey or provider combinations,
 or a physically separate membership database.
 
+### Enrolled application policy for invitation and account mutations
+
+Use `AddProjectForgeProjectAuthWithApplicationPolicy` (or
+`AddProjectForgeLocalProjectAuthWithApplicationPolicy`) to bind a registration
+to a freshly provisioned Project database. Supply a stable, nonempty
+per-Project GUID and positive policy version from trusted setup, independently
+of the database. A direct caller can use `ProjectAuthStore.OpenWithApplicationPolicy`.
+The existing account-only and redemption-participant-only registrations are
+unchanged and cannot serve or mutate an enrolled store.
+
+1. Initialize the intended fresh Auth store and bootstrap its first Auth
+   administrator with the existing trusted flow. For an exact local store,
+   limit the setup host to the operator for verified identity capture, stop
+   it, confirm offline, and obtain the existing exclusive local custody for
+   enrollment. Do not issue invitations or sign in normally before enrollment.
+2. With serving stopped, invoke `ProjectAuthStore.EnrollApplicationPolicy`
+   for a regular store or `EnrollLocalApplicationPolicy` with its exact store
+   ID while holding the existing exclusive local maintenance custody. The
+   Auth-owned `BEGIN IMMEDIATE` transaction refuses missing or recovery-held
+   stores; requires Auth v1, exactly the sole expected bootstrapped Google
+   administrator and identity, zero invitations and sessions, no passkey
+   schema, no existing application schema objects, and no existing enrollment marker.
+   The first administrator need not have signed in to verify its email.
+3. Supply the trusted application schema provisioner callback. It creates
+   only Project-owned tables on the borrowed connection and transaction; it
+   must not commit, dispose or retain them or perform external effects.
+   Before creating the reserved marker and committing the app schema, Auth
+   checks that its schema and fresh-store state are unchanged. Failure rolls
+   back enrollment; this is not a conversion or repair path. Start normal
+   serving with the matching named policy registration only after enrollment succeeds.
+
+Auth rechecks enrollment in the same write transaction as each protected
+operation. Use `CreateInvitationForSession` rather than the legacy actor-ID
+creation API. The create callback authorizes and records the provisional
+invitation by its opaque ID, with the current verified session account and
+recipient. `RedeemInvitation` uses the exact registered
+`ProjectInvitationParticipant`. `RevokeInvitation` validates the active
+verified session and pending invitation before calling the application; the
+terminal update is provisional until it commits. `DisableAccount` still
+requires a Project administrator and a disableable non-administrator target,
+and now also requires the enrolled application's consent. False, exceptions
+and failed commits cannot leave partial application or Auth changes. The
+callbacks have the same trusted, synchronous, borrowed-transaction limits
+described above. A Project session still does not prove application membership.
+
+The existing invitation endpoint still requires CSRF. A configured provider
+is called only after commit. If delivery cannot be confirmed, the enrolled
+endpoint returns `502` with `reason: "delivery-unconfirmed"` and
+`invitationCreated: true`, without the bearer token or provider diagnostics.
+A disconnected client may see no response; this does not undo creation.
+Use the application's committed record and opaque invitation ID to reconcile
+or revoke before deciding whether to issue another invitation. Do not retry
+creation blindly.
+
+Passkeys are not enabled on the enrolled profile. Existing recovery HOLD
+still prevents traffic and mutation. Where the existing exact
+`consumerTables` inventory is supported, declare `app_project_auth_policy`
+and the other app tables; this does not expand recovery or qualify rollback.
+Enrollment does not protect a writable copy given to an older binary, an
+arbitrary SQLite writer, or an administrator with storage access.
+
 ## Disposable container deployment (review-only templates)
 
 The Auth Kit now includes
