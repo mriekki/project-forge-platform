@@ -224,6 +224,66 @@ replays enrollment, or deletes state. Preserve ambiguous resources for
 operator review. This does not qualify restore, migration, or older-image
 rollback onto the protected store.
 
+### Stop, maintain, and resume enrolled serving
+
+Use `local https stop-plan` with the same owner, environment, and app slug,
+then `stop-apply` with `--plan-sha256 <reviewed-digest>` and the
+`[LOCAL HTTPS AUTH STOP]` confirmation. This stops only the exact serving
+app. Caddy keeps listening, but the app is offline. The same app container,
+image, CA, networks, and data and control volumes remain in place. A manual
+Docker stop does not grant stopped custody.
+
+While `local https status` reports `enrolled-stopped`, use
+`local https maintenance-plan --capability <reviewed-project-capability.json>`,
+then `maintenance-apply` with the same capability file,
+`--plan-sha256 <reviewed-digest>`, and `[LOCAL HTTPS AUTH MAINTENANCE]`.
+Use the same identity flags on both commands. The JSON declares one operation:
+
+```json
+{
+  "contractVersion": 1,
+  "enrollmentContractSha256": "<enrollment contract digest shown by stop-plan>",
+  "image": "sha256:<exact enrolled image ID>",
+  "entrypoint": "/usr/bin/dotnet",
+  "operation": "household-bootstrap",
+  "args": ["/app/ProjectForgeAuth.Api.dll", "local-household-bootstrap"]
+}
+```
+
+The executable and argument prefix must match the enrolled serving command;
+only the final command selector changes. Review the Project implementation
+of the selected command in that exact image. The Kit does not install commands
+or substitute images. Household bootstrap requires a terminal for the
+Project's separate operator approval and must acquire the Auth maintenance
+lease and validate the enrolled policy before writing. Do not put identities,
+secrets, or provider credentials in the capability file.
+
+For a policy-aware backup, select `policy-backup` with the final argument
+`local-backup` and add `"backupVolume": "<exact volume name>"`. The Project
+must acquire the Auth maintenance lease, use its enrolled application policy,
+and verify the copied data with the policy-aware backup API (`rotate: false`).
+Pre-provision a distinct local Docker named volume with no driver options and
+root owned by UID/GID `1654:1654` with mode `0700`. The Kit mounts it only for
+backup at `/auth-backup`, sets `ProjectForge__Authentication__LocalBackupRoot`
+to that path, and never creates or deletes it. Under the
+`com.mriekki.project-forge.local-https-auth` label prefix, supply exactly
+`.owner-repo`, `.app-slug`, `.environment`, `.placement=workstation`,
+`.component=auth-backup`, and `.workspace`. The workspace value is the SHA-256
+of the UTF-8 absolute Git checkout root path with no trailing newline. No
+other container may have the backup volume attached. Keep the backup private;
+this operation does not qualify restore.
+
+Resume through the existing `local https plan` and digest-bound `apply`
+with the exact original `--enrollment-phase serve` specification. The Kit
+checks continuity, reruns compatibility, and starts the same app without
+repairing Caddy or changing mounts. These operations share one lock and
+journal. An interrupted operation blocks maintenance and resume. Use
+`local https recover` only for exact stop-only containment, then reconcile
+with the Project owner. Recovery does not assume that an interrupted write
+failed, retry it, remove data, or promote readiness. Do not bypass the
+journal with older tools or Docker commands. The lock does not protect
+against out-of-band actions by Docker administrators.
+
 Trust operations are deliberately separate:
 
 ```sh

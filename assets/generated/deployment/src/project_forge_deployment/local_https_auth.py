@@ -35,6 +35,8 @@ LOCAL_HTTPS_AUTH_SCHEMA_VERSION = 1
 LOCAL_HTTPS_AUTH_PERSISTENCE_SCHEMA_VERSION = 2
 _ENROLLMENT_STATE_VERSION = 3
 LOCAL_HTTPS_AUTH_ENROLL_WRITE_PHRASE = "[LOCAL HTTPS AUTH ENROLL]"
+LOCAL_HTTPS_AUTH_STOP_PHRASE = "[LOCAL HTTPS AUTH STOP]"
+LOCAL_HTTPS_AUTH_MAINTENANCE_PHRASE = "[LOCAL HTTPS AUTH MAINTENANCE]"
 LOCAL_HTTPS_AUTH_DEPLOY_WRITE_PHRASE = "[LOCAL HTTPS AUTH DEPLOY]"
 LOCAL_HTTPS_AUTH_TRUST_WRITE_PHRASE = "[LOCAL HTTPS AUTH TRUST WRITE]"
 LOCAL_HTTPS_AUTH_TRUST_REMOVE_PHRASE = "[LOCAL HTTPS AUTH TRUST REMOVE]"
@@ -1009,12 +1011,15 @@ def _assert_volume_unattached(docker: str, name: str) -> None:
 def _run_enrollment_job(
     docker: str, spec: dict[str, Any], state: dict[str, Any], command: str,
     *, capture_id: str | None = None, allowed: dict[str, dict[str, bool]] | None = None,
+    capability: dict[str, Any] | None = None, backup: dict[str, str] | None = None,
 ) -> None:
     permitted = allowed or {}
     volumes = _enrollment_volumes(docker, spec, state)
+    if backup is not None:
+        volumes["/auth-backup"] = backup
     _assert_enrollment_attachments(docker, volumes, permitted)
     contract = state["persistence"]["maintenanceContract"]
-    interactive = command == "confirmArgs"
+    interactive = command in {"confirmArgs", "household-bootstrap"}
     preparing = command == "prepare"
     read_only = command == "compatibilityArgs"
     access = dict.fromkeys(volumes, not read_only)
@@ -1023,6 +1028,8 @@ def _run_enrollment_job(
     image = state["persistence"]["preparationImageId"] if preparing else state["persistence"]["imageId"]
     entrypoint = "/bin/sh" if preparing else contract["entrypoint"]
     environment = {} if preparing else _enrollment_environment(state)
+    if backup is not None:
+        environment["ProjectForge__Authentication__LocalBackupRoot"] = "/auth-backup"
     image_info = _maintenance_inspect(docker, "image", image)
     image_env = image_info.get("Config", {}).get("Env") if image_info is not None else None
     if (not isinstance(image_env, list) or any(not isinstance(item, str) for item in image_env)
@@ -1037,8 +1044,8 @@ def _run_enrollment_job(
         "-ec",
         'for path in /data /auth-control; do test -z "$(ls -A "$path")"; '
         'chown 1654:1654 "$path"; chmod 0700 "$path"; done',
-    ] if preparing else list(contract[command])
-    if interactive:
+    ] if preparing else list(capability["args"] if capability is not None else contract[command])
+    if command == "confirmArgs":
         if capture_id is None or not re.fullmatch(r"[0-9a-f]{32}", capture_id):
             raise DeploymentKitError("Exact selected enrollment capture is required.")
         args.append(capture_id)
@@ -1049,6 +1056,8 @@ def _run_enrollment_job(
     operation = {"nonce": nonce, "name": name, "image": image, "entrypoint": entrypoint,
                  "args": args, "writable": not read_only, "command": command, "phase": "create-intent"}
     operation["environmentSha256"] = _state_snapshot_hash(sorted(expected_env))
+    if backup is not None:
+        operation["backup"] = backup
     state["persistence"]["job"] = operation
     _safe_state_write(spec, state)
     create = [
@@ -1072,7 +1081,13 @@ def _run_enrollment_job(
     if info.get("State", {}).get("Status") != "created":
         raise DeploymentKitError("Enrollment job was started outside the approved lifecycle.")
     attached = {**permitted, cid: access}
-    _assert_enrollment_attachments(docker, _enrollment_volumes(docker, spec, state), attached)
+    def verify_attachments(expected: dict[str, dict[str, bool]]) -> None:
+        if state.get("lifecycle") in _CUSTODY_INTENTS:
+            _verify_enrolled_custody(docker, spec, state, running=False, attachments=expected, backup=backup)
+        else:
+            _assert_enrollment_attachments(docker, _enrollment_volumes(docker, spec, state), expected)
+
+    verify_attachments(attached)
     if permitted:
         original = _enrollment_app(docker, spec, state)
         if set(permitted) != {original["Id"]} or original["State"]["Running"]:
@@ -1086,7 +1101,7 @@ def _run_enrollment_job(
                 [docker, "start", "--attach", "--interactive", cid], timeout=300, check=False
             )
         except (OSError, subprocess.TimeoutExpired, KeyboardInterrupt):
-            raise DeploymentKitError("Enrollment terminal interrupted; use exact stop-only recovery.") from None
+            raise DeploymentKitError("Protected Auth terminal interrupted; use exact stop-only recovery.") from None
     else:
         result = _maintenance_run(docker, ["start", "--attach", cid], timeout_seconds=60, check=False)
     observed = _verify_enrollment_job(docker, cid, operation).get("State", {})
@@ -1096,13 +1111,13 @@ def _run_enrollment_job(
         or observed.get("OOMKilled") is not False or observed.get("Error") != ""
     ):
         raise DeploymentKitError("Enrollment job did not complete cleanly; preserve its state.")
-    _assert_enrollment_attachments(docker, _enrollment_volumes(docker, spec, state), attached)
+    verify_attachments(attached)
     operation["phase"] = "exit-verified"
     _safe_state_write(spec, state)
     _maintenance_run(docker, ["rm", cid])
     if _maintenance_inspect(docker, "container", cid) is not None:
         raise DeploymentKitError("Exited enrollment job removal could not be verified.")
-    _assert_enrollment_attachments(docker, volumes, permitted)
+    verify_attachments(permitted)
     del state["persistence"]["job"]
     _safe_state_write(spec, state)
 
@@ -1113,7 +1128,10 @@ def _verify_enrollment_job(docker: str, cid: str, operation: dict[str, Any]) -> 
         raise DeploymentKitError("Enrollment job identity is missing or changed.")
     config, host = info.get("Config", {}), info.get("HostConfig", {})
     preparing = operation["command"] == "prepare"
-    interactive = operation["command"] == "confirmArgs"
+    interactive = operation["command"] in {"confirmArgs", "household-bootstrap"}
+    destinations = {"/data", "/auth-control"}
+    if operation.get("backup") is not None:
+        destinations.add("/auth-backup")
     if (
         info.get("Image") != operation["image"] or config.get("Image") != operation["image"]
         or config.get("Entrypoint") != [operation["entrypoint"]] or config.get("Cmd") != operation["args"]
@@ -1130,7 +1148,7 @@ def _verify_enrollment_job(docker: str, cid: str, operation: dict[str, Any]) -> 
         != ({"CHOWN", "FOWNER", "DAC_OVERRIDE"} if preparing else set())
         or host.get("PortBindings") not in (None, {})
         or {m.get("Destination") for m in info.get("Mounts", [])} not in (
-            {"/data", "/auth-control"}, {"/data", "/auth-control", "/tmp"}
+            destinations, destinations | {"/tmp"}
         )
     ):
         raise DeploymentKitError("Enrollment job does not match the reviewed container contract.")
@@ -1141,9 +1159,10 @@ def _assert_enrollment_attachments(
     docker: str,
     volumes: dict[str, dict[str, str]],
     allowed: dict[str, dict[str, bool]],
+    caddy_volumes: dict[str, tuple[str, str]] | None = None,
 ) -> None:
-    """Verify both protected mount targets across the whole local engine."""
-    if set(volumes) != {"/data", "/auth-control"}:
+    """Verify protected mount targets across the whole local engine."""
+    if set(volumes) not in ({"/data", "/auth-control"}, {"/data", "/auth-control", "/auth-backup"}):
         raise DeploymentKitError("Exact enrollment data and control volumes are required.")
 
     def canonical(value: object) -> bool:
@@ -1158,12 +1177,15 @@ def _assert_enrollment_attachments(
     def overlaps(left: str, right: str) -> bool:
         return left == right or left.startswith(right + "/") or right.startswith(left + "/")
 
-    data, control = volumes["/data"], volumes["/auth-control"]
+    caddy_volumes = caddy_volumes or {}
+    roots = [volume.get("mountpoint") for volume in volumes.values()] + [
+        root for _, root in caddy_volumes.values()
+    ]
+    names = [volume.get("name") for volume in volumes.values()] + list(caddy_volumes)
     if (
-        not data.get("name") or not control.get("name")
-        or data["name"] == control["name"]
-        or not canonical(data.get("mountpoint")) or not canonical(control.get("mountpoint"))
-        or overlaps(data["mountpoint"], control["mountpoint"])
+        any(not name for name in names) or len(set(names)) != len(names)
+        or any(not canonical(root) for root in roots)
+        or any(overlaps(root, other) for index, root in enumerate(roots) for other in roots[:index])
     ):
         raise DeploymentKitError("Enrollment volume roots are ambiguous or overlap.")
     listing = _maintenance_run(docker, ["ps", "--all", "--quiet", "--no-trunc"])
@@ -1192,7 +1214,10 @@ def _assert_enrollment_attachments(
                 raise DeploymentKitError("Enrollment mount source could not be verified.")
             name = mount.get("Name") if kind == "volume" else None
             target = by_name.get(name) if isinstance(name, str) else None
-            if target is not None:
+            if isinstance(name, str) and name in caddy_volumes:
+                if caddy_volumes[name] != (cid, source):
+                    raise DeploymentKitError("Unexpected Caddy storage attachment.")
+            elif target is not None:
                 if (
                     target not in expected or target in observed or destination != target
                     or source != volumes[target]["mountpoint"] or mount.get("RW") is not expected[target]
@@ -1214,7 +1239,7 @@ def _assert_enrollment_attachments(
                 observed[target] = mount["RW"]
             elif (
                 kind in {"bind", "volume"}
-                and any(overlaps(source, volume["mountpoint"]) for volume in volumes.values())
+                and any(overlaps(source, root) for root in roots)
             ):
                 raise DeploymentKitError("Unexpected mount alias to protected enrollment storage.")
             elif expected and any(overlaps(destination, target) for target in volumes):
@@ -2231,6 +2256,7 @@ def plan_local_https_auth(spec: dict[str, Any]) -> dict[str, Any]:
     if spec.get("requirePersistenceInitialization") and isinstance(state, dict):
         _bind_persistence_database_path(spec, state)
     allow_resume = False
+    custody_fingerprint = None
     if state and state.get("lifecycle") in {"partial", "blocked"}:
         raise DeploymentKitError(
             "A partial or blocked lifecycle exists; run `local https recover` under its lifecycle lock before planning."
@@ -2248,6 +2274,14 @@ def plan_local_https_auth(spec: dict[str, Any]) -> dict[str, Any]:
                 "An active local HTTPS Auth runtime has drift or a changed specification; "
                 "review status and use the exact scoped recovery action."
             )
+        allow_resume = True
+    if state and state.get("lifecycle") == _CUSTODY_STOPPED:
+        if not spec.get("enrollmentProfile") or spec.get("enrollmentPhase") != "serve":
+            raise DeploymentKitError("Stopped custody can resume only the exact enrolled serving profile.")
+        _bind_networks(spec, state["appNetworkSubnets"])
+        if spec["specSha256"] != state["specSha256"]:
+            raise DeploymentKitError("The stopped enrolled runtime specification changed.")
+        _, custody_fingerprint, _ = _verify_enrolled_custody(docker, spec, state, running=False)
         allow_resume = True
     if state and state.get("lifecycle") not in {"removed", "partial-clean", "persistence-only"} and not (
         allow_resume or replacing_capture
@@ -2316,6 +2350,8 @@ def plan_local_https_auth(spec: dict[str, Any]) -> dict[str, Any]:
     }
     if spec.get("requirePersistenceInitialization"):
         plan["stateSnapshot"] = _state_snapshot_hash(state)
+        if custody_fingerprint is not None:
+            plan["custodyFingerprint"] = custody_fingerprint
         plan["planSha256"] = _runtime_plan_digest(plan)
     return plan
 
@@ -2408,6 +2444,232 @@ def _enrollment_state(docker: str, spec: dict[str, Any]) -> tuple[dict[str, Any]
     return spec, state
 
 
+_CUSTODY_STOPPED = "enrolled-stopped"
+_CUSTODY_INTENTS = {"enrolled-stop-intent", "enrolled-maintenance-intent", "enrolled-resume-intent"}
+_CUSTODY_OPERATIONS = {"household-bootstrap": "local-household-bootstrap", "policy-backup": "local-backup"}
+
+
+def _custody_runtime_spec(spec: dict[str, Any], state: dict[str, Any]) -> dict[str, Any]:
+    return {
+        **spec, "enrollmentPhase": "serve", "image": state["appImage"],
+        "runtimePort": state["runtimePort"], "healthPath": state["healthPath"],
+        "caddyPeerIp": state["caddyPeerIp"],
+    }
+
+
+def _custody_backup_volume(docker: str, spec: dict[str, Any], name: str) -> dict[str, str]:
+    if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{1,127}", name):
+        raise DeploymentKitError("Supply an exact pre-provisioned local backup volume name.")
+    volume = _maintenance_inspect(docker, "volume", name)
+    if (
+        not volume or volume.get("Name") != name or volume.get("Driver") != "local"
+        or volume.get("Scope") != "local" or volume.get("Options") not in (None, {})
+        or not isinstance(volume.get("CreatedAt"), str) or not volume["CreatedAt"]
+        or volume.get("Labels") != {
+            **_owner_labels(spec, "auth-backup"),
+            f"{_AUTH_LABEL_PREFIX}.workspace": spec["workspaceIdentity"],
+        }
+    ):
+        raise DeploymentKitError("Backup output must be a distinct, owned, pre-provisioned local volume.")
+    mountpoint = volume.get("Mountpoint")
+    if not isinstance(mountpoint, str):
+        raise DeploymentKitError("The backup output volume mountpoint could not be verified.")
+    return {"name": name, "mountpoint": mountpoint, "identity": _state_snapshot_hash(volume)}
+
+
+def _verify_enrolled_custody(
+    docker: str, spec: dict[str, Any], state: dict[str, Any], *,
+    running: bool, attachments: dict[str, dict[str, bool]] | None = None,
+    backup: dict[str, str] | None = None, containment: bool = False,
+) -> tuple[str, str, list[str]]:
+    if state.get("enrollmentPhase") != "serve":
+        raise DeploymentKitError("Stopped custody requires the enrolled serving profile.")
+    app = _enrollment_app(docker, spec, state)
+    observed = app["State"]
+    if (
+        observed["Running"] is not running or observed.get("Status") != ("running" if running else "exited")
+        or (not running and not containment and (
+            observed.get("ExitCode") != 0 or observed.get("OOMKilled") is not False or observed.get("Error") != ""
+        ))
+    ):
+        raise DeploymentKitError("The exact enrolled app is not in the required running or cleanly stopped state.")
+    process_window = [observed.get("StartedAt"), observed.get("FinishedAt")]
+    if not all(isinstance(value, str) and value for value in process_window):
+        raise DeploymentKitError("Exact enrolled app process timestamps are unavailable.")
+    recorded_window = state.get("custodyStoppedWindow")
+    if not running and not containment and (
+        (recorded_window is not None and recorded_window != process_window)
+        or (recorded_window is None and state.get("lifecycle") != "enrolled-stop-intent")
+    ):
+        raise DeploymentKitError("The enrolled app ran outside its recorded stopped custody.")
+    volumes = _enrollment_volumes(docker, spec, state)
+    if backup is not None:
+        if backup != _custody_backup_volume(docker, spec, backup["name"]):
+            raise DeploymentKitError("The reviewed backup output volume changed.")
+        volumes["/auth-backup"] = backup
+    allowed = {app["Id"]: _enrollment_access("serve")}
+    # Inspect the serving configuration without treating the journal's hold as drift.
+    live = {**state, "lifecycle": "active", "persistence": {
+        **state["persistence"], "lifecycle": "enrolled-ready", "job": None,
+    }}
+    runtime = _custody_runtime_spec(spec, state)
+    snapshot = _resource_snapshot(docker, runtime, maintenance=True)
+    caddy = snapshot["containers"]["caddyContainer"]
+    caddy_volumes = {}
+    for key in ("caddyDataVolume", "caddyConfigVolume"):
+        volume = snapshot["volumes"][key]
+        name = _resource_names(runtime)[key]
+        if (
+            not caddy or not volume or volume.get("Name") != name or volume.get("Driver") != "local"
+            or volume.get("Scope") != "local" or volume.get("Options") not in (None, {})
+            or not isinstance(volume.get("Mountpoint"), str) or not isinstance(caddy.get("Id"), str)
+        ):
+            raise DeploymentKitError("Exact local Caddy storage identity is required.")
+        caddy_volumes[name] = (caddy["Id"], volume["Mountpoint"])
+    drift, _ = _inspect_status(
+        runtime, live, enrollment_attachments=(volumes, attachments or allowed, caddy_volumes),
+        probe_caddy_content=not containment,
+    )
+    required_drift = set() if running else {"app-container-not-running"}
+    allowed_drift = required_drift | ({"caddy-container-not-running"} if containment else set())
+    if not required_drift <= set(drift) <= allowed_drift:
+        raise DeploymentKitError(f"Enrolled runtime custody drift: {', '.join(drift) or 'unexpected app state'}.")
+    if not containment:
+        ca = _maintenance_run(docker, ["exec", caddy["Id"], "cat", "/data/caddy/pki/authorities/local/root.crt"])
+        if _certificate_identity(ca.stdout) != (state["caThumbprint"], state["caSha256"]):
+            raise DeploymentKitError("The exact Caddy container's public CA root changed.")
+    image = _maintenance_inspect(docker, "image", app["Image"])
+    if not image or image.get("Id") != app["Image"]:
+        raise DeploymentKitError("The exact enrolled application image is unavailable.")
+    fingerprint = _state_snapshot_hash({
+        "runtime": _snapshot_hash(snapshot),
+        "containers": {key: {
+            field: item[field] for field in ("Image", "Config", "HostConfig", "Mounts")
+        } for key, item in snapshot["containers"].items()},
+        "storage": {key: value for key, value in volumes.items() if key != "/auth-backup"},
+        "caddyStorage": caddy_volumes,
+        "ca": state["caSha256"],
+    })
+    if state.get("custodyFingerprint", fingerprint) != fingerprint:
+        raise DeploymentKitError("The recorded stopped custody inventory changed.")
+    return app["Id"], fingerprint, process_window
+
+
+def _custody_state_write(
+    spec: dict[str, Any], state: dict[str, Any], lifecycle: str, *, fingerprint: str | None = None,
+) -> None:
+    state["lifecycle"] = lifecycle
+    state["persistence"]["lifecycle"] = "enrolled-ready" if lifecycle == "active" else lifecycle
+    if fingerprint is not None:
+        state["custodyFingerprint"] = fingerprint
+    if lifecycle == "active":
+        state.pop("custodyFingerprint", None)
+        state.pop("custodyStoppedWindow", None)
+    _journal(state, lifecycle)
+    _safe_state_write(spec, state)
+
+
+def _load_custody(
+    identity: dict[str, Any], lifecycle: str,
+) -> tuple[str, dict[str, Any], dict[str, Any]]:
+    _require_supported_host()
+    _require_default_docker_connection()
+    docker = _docker(maintenance=True)
+    spec, state = _enrollment_state(docker, identity)
+    expected = "enrolled-ready" if lifecycle == "active" else lifecycle
+    if (
+        state.get("lifecycle") != lifecycle or state.get("enrollmentPhase") != "serve"
+        or state["persistence"].get("lifecycle") != expected or state["persistence"].get("job") is not None
+        or (lifecycle == _CUSTODY_STOPPED and not (state.get("custodyFingerprint") and state.get("custodyStoppedWindow")))
+    ):
+        raise DeploymentKitError(f"Exact {lifecycle} enrolled custody is required; reconcile pending work explicitly.")
+    return docker, spec, state
+
+
+def _custody_plan(
+    identity: dict[str, Any], *, capability_path: str | None = None,
+) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], str]:
+    maintenance = capability_path is not None
+    docker, spec, state = _load_custody(identity, _CUSTODY_STOPPED if maintenance else "active")
+    capability, backup = None, None
+    if maintenance:
+        assert capability_path is not None
+        capability = _safe_contract_file(capability_path)
+        operation, args = capability.get("operation"), capability.get("args")
+        backup_name = capability.get("backupVolume")
+        persistence = state["persistence"]
+        contract = persistence["maintenanceContract"]
+        fields = {"contractVersion", "enrollmentContractSha256", "image", "operation", "args", "entrypoint"}
+        if operation == "policy-backup":
+            fields.add("backupVolume")
+        if (
+            set(capability) != fields or type(capability.get("contractVersion")) is not int
+            or capability["contractVersion"] != 1
+            or capability.get("enrollmentContractSha256") != persistence.get("contractSha256")
+            or persistence.get("contractSha256") != _state_snapshot_hash(contract)
+            or capability.get("image") != persistence["imageId"]
+            or capability.get("entrypoint") != contract["entrypoint"]
+            or not isinstance(operation, str) or operation not in _CUSTODY_OPERATIONS
+            or args != [*contract["serveArgs"][:-1], _CUSTODY_OPERATIONS[operation]]
+            or any(args[:len(contract[key])] == contract[key] for key in (
+                "firstInstallArgs", "compatibilityArgs", "captureArgs", "confirmArgs", "serveArgs"
+            ))
+            or (operation == "policy-backup" and not isinstance(backup_name, str))
+        ):
+            raise DeploymentKitError("Expected an exact reviewed enrolled capability for the recorded image and contract.")
+        if backup_name is not None:
+            backup = _custody_backup_volume(docker, spec, backup_name)
+    cid, fingerprint, process_window = _verify_enrolled_custody(
+        docker, spec, state, running=not maintenance, backup=backup,
+    )
+    plan = {
+        "action": "maintain-enrolled-auth" if maintenance else "stop-enrolled-auth", "identity": identity,
+        "appContainerId": cid, "image": state["appImage"], "inventorySnapshot": fingerprint,
+        "stateSnapshot": _state_snapshot_hash(state), "mutated": False,
+        "enrollmentContractSha256": state["persistence"]["contractSha256"],
+        "processWindow": process_window,
+    }
+    if capability is not None:
+        plan.update({"capability": capability, "backup": backup})
+    plan["planSha256"] = _runtime_plan_digest(plan)
+    return plan, spec, state, docker
+
+
+def plan_local_https_auth_custody(
+    identity: dict[str, Any], *, capability_path: str | None = None,
+) -> dict[str, Any]:
+    return _custody_plan(identity, capability_path=capability_path)[0]
+
+
+def apply_local_https_auth_custody(
+    plan: dict[str, Any], *, capability_path: str | None = None,
+) -> dict[str, Any]:
+    with _lifecycle_lock(plan["identity"]):
+        current, spec, state, docker = _custody_plan(plan["identity"], capability_path=capability_path)
+        if plan != current:
+            raise DeploymentKitError("The reviewed enrolled custody plan changed.")
+        cid = plan["appContainerId"]
+        if capability_path is None:
+            _custody_state_write(spec, state, "enrolled-stop-intent", fingerprint=plan["inventorySnapshot"])
+            _maintenance_run(docker, ["stop", cid], timeout_seconds=30)
+        else:
+            if plan["capability"]["operation"] == "household-bootstrap" and (
+                not sys.stdin.isatty() or not sys.stdout.isatty()
+            ):
+                raise DeploymentKitError("Household bootstrap requires an interactive operator terminal.")
+            _custody_state_write(spec, state, "enrolled-maintenance-intent")
+            _run_enrollment_job(
+                docker, spec, state, plan["capability"]["operation"], allowed={cid: _enrollment_access("serve")},
+                capability=plan["capability"], backup=plan["backup"],
+            )
+        _, _, stopped_window = _verify_enrolled_custody(docker, spec, state, running=False, backup=plan.get("backup"))
+        if stopped_window[0] != plan["processWindow"][0]:
+            raise DeploymentKitError("The app process changed during the reviewed custody action.")
+        state["custodyStoppedWindow"] = stopped_window
+        _custody_state_write(spec, state, _CUSTODY_STOPPED)
+        return {"state": _CUSTODY_STOPPED, "mutated": True, "appContainerId": cid}
+
+
 def plan_local_https_auth_enrollment(identity: dict[str, Any], capture_id: str) -> dict[str, Any]:
     _require_supported_host()
     _require_default_docker_connection()
@@ -2484,16 +2746,18 @@ def plan_local_https_auth_enrollment_stop(identity: dict[str, Any]) -> dict[str,
     )
     if not resume_verifier and original.get("lifecycle") not in {
         "enrolling", "serving-transition", "provisioning", "blocked", "persistence-blocked"
-    }:
+    } | _CUSTODY_INTENTS:
         raise DeploymentKitError("Stop-only recovery is for a recorded interrupted enrollment transition.")
     docker = _docker(maintenance=True)
     spec, state = _enrollment_state(docker, identity)
     allowed = {}
     targets = []
+    running_app = False
     if state["resourceIds"].get("appContainer") is not None:
         app = _enrollment_app(docker, spec, state)
         allowed[app["Id"]] = _enrollment_access(state["enrollmentPhase"])
         if app["State"]["Running"]:
+            running_app = True
             targets.append(app["Id"])
     job = state["persistence"].get("job")
     if job is not None:
@@ -2508,10 +2772,17 @@ def plan_local_https_auth_enrollment_stop(identity: dict[str, Any]) -> dict[str,
         if type(running) is not bool:
             raise DeploymentKitError("Enrollment job running state is uncertain.")
         allowed[cid] = {"/data": job["writable"], "/auth-control": job["writable"]}
+        if job.get("backup") is not None:
+            allowed[cid]["/auth-backup"] = True
         if running:
             targets.insert(0, cid)
-    _assert_enrollment_attachments(docker, _enrollment_volumes(docker, spec, state), allowed)
-    plan = {"action": "stop-interrupted-enrollment", "identity": identity,
+    if state["lifecycle"] in _CUSTODY_INTENTS:
+        _verify_enrolled_custody(docker, spec, state, running=running_app, attachments=allowed,
+                                backup=job.get("backup") if job else None, containment=True)
+    else:
+        _assert_enrollment_attachments(docker, _enrollment_volumes(docker, spec, state), allowed)
+    plan = {"action": "stop-interrupted-enrolled-custody" if state["lifecycle"] in _CUSTODY_INTENTS
+            else "stop-interrupted-enrollment", "identity": identity,
             "containerIds": targets, "stateSnapshot": _state_snapshot_hash(state), "mutated": False}
     plan["planSha256"] = _runtime_plan_digest(plan)
     return plan
@@ -2712,11 +2983,13 @@ def _validate_verified_persistence_handoff(
     persistence = state.get("persistence")
     if state.get("schemaVersion") == _ENROLLMENT_STATE_VERSION:
         allowed = {"capture": {"capture-prepared", "capture-ready"}, "serve": {"enrolled-ready"}}
+        if lifecycle == _CUSTODY_STOPPED:
+            allowed = {"serve": {_CUSTODY_STOPPED}}
         if (
             not spec.get("enrollmentProfile") or not isinstance(persistence, dict)
             or persistence.get("lifecycle") not in allowed.get(spec.get("enrollmentPhase"), set())
             or persistence.get("imageId") != spec["image"] or persistence.get("job") is not None
-            or state.get("lifecycle") not in {"persistence-only", "active", "enrollment-complete"}
+            or state.get("lifecycle") not in {"persistence-only", "active", "enrollment-complete", _CUSTODY_STOPPED}
         ):
             raise DeploymentKitError("Protected Auth phase has not been verified for this runtime.")
         return
@@ -3236,6 +3509,8 @@ def _apply_local_https_auth_unlocked(plan: dict[str, Any]) -> dict[str, Any]:
     spec = plan["spec"]
     if spec.get("requirePersistenceInitialization"):
         required.update({"stateSnapshot", "planSha256"})
+        if "custodyFingerprint" in plan:
+            required.add("custodyFingerprint")
     if set(plan) != required or plan.get("action") != "deploy-local-https-auth":
         raise DeploymentKitError("Malformed local HTTPS Auth deployment plan.")
     if spec.get("requirePersistenceInitialization"):
@@ -3284,6 +3559,27 @@ def _apply_local_https_auth_unlocked(plan: dict[str, Any]) -> dict[str, Any]:
     _validate_verified_persistence_handoff(spec, state, snapshot)
     if _snapshot_hash(snapshot) != plan["inventorySnapshot"]:
         raise DeploymentKitError("Local HTTPS Auth inventory changed after planning; create a fresh plan.")
+    if isinstance(state, dict) and state.get("lifecycle") == _CUSTODY_STOPPED:
+        if plan["materialSnapshot"] != snapshot_material(spec) or spec["specSha256"] != state["specSha256"]:
+            raise DeploymentKitError("The exact stopped runtime configuration or material changed.")
+        cid, fingerprint, _ = _verify_enrolled_custody(docker, spec, state, running=False)
+        if plan.get("custodyFingerprint") != fingerprint:
+            raise DeploymentKitError("The reviewed stopped custody inventory changed.")
+        _custody_state_write(spec, state, "enrolled-resume-intent")
+        _run_enrollment_job(docker, spec, state, "compatibilityArgs", allowed={cid: _enrollment_access("serve")})
+        _verify_enrolled_custody(docker, spec, state, running=False)
+        _maintenance_run(docker, ["start", cid])
+        health_status = _wait_for_https(spec)
+        _verify_enrolled_custody(docker, spec, state, running=True)
+        state["healthStatus"] = health_status
+        state["readyAt"] = datetime.now(timezone.utc).isoformat()
+        _custody_state_write(spec, state, "active")
+        return {
+            "state": "ready", "mutated": True, "appContainerId": cid,
+            "caddyContainerId": state["resourceIds"]["caddyContainer"], "healthStatus": health_status,
+            "publicOrigin": LOCAL_HTTPS_AUTH_ORIGIN, "caddyPeerIp": spec["caddyPeerIp"],
+            "caddyImage": CADDY_IMAGE, "trustStoreChanged": False,
+        }
     if spec.get("requirePersistenceInitialization"):
         if not isinstance(state, dict):
             raise DeploymentKitError("Explicit persistence initialization evidence is missing.")
@@ -3666,17 +3962,23 @@ def apply_local_https_auth(plan: dict[str, Any]) -> dict[str, Any]:
         raise
 
 
+def _certificate_identity(text: str) -> tuple[str | None, str | None]:
+    try:
+        if text.count("-----BEGIN CERTIFICATE-----") != 1 or "PRIVATE KEY" in text:
+            return None, None
+        der = ssl.PEM_cert_to_DER_cert(text)
+    except (UnicodeError, ValueError):
+        return None, None
+    return hashlib.sha1(der).hexdigest().upper(), hashlib.sha256(der).hexdigest()
+
+
 def _certificate_thumbprint(path: Path) -> tuple[str | None, str | None]:
     if not path.is_file():
         return None, None
     try:
-        text = path.read_text(encoding="ascii")
-        if text.count("-----BEGIN CERTIFICATE-----") != 1 or "PRIVATE KEY" in text:
-            return None, None
-        der = ssl.PEM_cert_to_DER_cert(text)
-    except (OSError, UnicodeError, ValueError):
+        return _certificate_identity(path.read_text(encoding="ascii"))
+    except (OSError, UnicodeError):
         return None, None
-    return hashlib.sha1(der).hexdigest().upper(), hashlib.sha256(der).hexdigest()
 
 
 def _powershell_stderr_has_error(stderr: str) -> bool:
@@ -4282,7 +4584,11 @@ def remove_local_https_auth_trust(spec: dict[str, Any], thumbprint: str) -> dict
 
 
 def _inspect_status(
-    spec: dict[str, Any], state: dict[str, Any], *, stopped_capture: bool = False
+    spec: dict[str, Any], state: dict[str, Any], *, stopped_capture: bool = False,
+    enrollment_attachments: tuple[
+        dict[str, dict[str, str]], dict[str, dict[str, bool]], dict[str, tuple[str, str]]
+    ] | None = None,
+    probe_caddy_content: bool = True,
 ) -> tuple[list[str], dict[str, Any]]:
     spec["readOnlyMounts"] = state.get("readOnlyMounts", [])
     try:
@@ -4308,9 +4614,9 @@ def _inspect_status(
         try:
             volumes = _enrollment_volumes(docker, spec, state)
             app = _enrollment_app(docker, spec, state)
-            _assert_enrollment_attachments(
-                docker, volumes, {app["Id"]: _enrollment_access(state["enrollmentPhase"])}
-            )
+            _assert_enrollment_attachments(docker, *(enrollment_attachments or (
+                volumes, {app["Id"]: _enrollment_access(state["enrollmentPhase"])},
+            )))
         except DeploymentKitError:
             drift.append("protected-enrollment-custody-drift")
     # Preserve protected-material findings from the preflight above.
@@ -4424,12 +4730,10 @@ def _inspect_status(
         }
         if caddy_mounts != expected_caddy_mounts:
             drift.append("caddy-volume-or-config-mount-drift")
-        if caddy.get("State", {}).get("Running"):
-            config = _run(
-                docker,
-                ["exec", names["caddyContainer"], "cat", "/etc/caddy/Caddyfile"],
-                check=False,
-            )
+        if probe_caddy_content and caddy.get("State", {}).get("Running"):
+            runner = _maintenance_run if enrollment_attachments is not None else _run
+            target = caddy_id if enrollment_attachments is not None else names["caddyContainer"]
+            config = runner(docker, ["exec", target, "cat", "/etc/caddy/Caddyfile"], check=False)
             if config.returncode != 0 or config.stdout != _expected_caddyfile_content(spec):
                 drift.append("caddy-config-content-drift")
         expected_app_mounts = {
@@ -4510,10 +4814,11 @@ def _inspect_status(
         if _volume_id(volume) != state.get("resourceIds", {}).get(key):
             drift.append(f"volume-identity-drift-{key}")
 
-    thumbprint, sha256 = _certificate_thumbprint(_root_certificate_file(spec))
-    observed["caThumbprint"] = thumbprint
-    if not thumbprint or thumbprint != state.get("caThumbprint") or sha256 != state.get("caSha256"):
-        drift.append("caddy-ca-root-missing-or-replaced")
+    if probe_caddy_content:
+        thumbprint, sha256 = _certificate_thumbprint(_root_certificate_file(spec))
+        observed["caThumbprint"] = thumbprint
+        if not thumbprint or thumbprint != state.get("caThumbprint") or sha256 != state.get("caSha256"):
+            drift.append("caddy-ca-root-missing-or-replaced")
     return drift, observed
 
 
@@ -4523,6 +4828,15 @@ def local_https_auth_status(spec: dict[str, Any]) -> dict[str, Any]:
         return {"state": "not-configured", "mutated": False, "publicOrigin": LOCAL_HTTPS_AUTH_ORIGIN}
     if state.get("schemaVersion") == _ENROLLMENT_STATE_VERSION:
         spec = {**spec, "enrollmentProfile": True, "enrollmentPhase": state.get("enrollmentPhase")}
+        if state.get("lifecycle") in _CUSTODY_INTENTS:
+            return {"state": "blocked", "lifecycle": state["lifecycle"], "mutated": False}
+        if state.get("lifecycle") == _CUSTODY_STOPPED:
+            try:
+                docker, spec, state = _load_custody(spec, _CUSTODY_STOPPED)
+                _verify_enrolled_custody(docker, spec, state, running=False)
+            except DeploymentKitError as error:
+                return {"state": "drift", "lifecycle": _CUSTODY_STOPPED, "mutated": False, "drift": [str(error)]}
+            return {"state": _CUSTODY_STOPPED, "mutated": False}
         if state.get("lifecycle") != "active":
             return {"state": state["persistence"]["lifecycle"], "lifecycle": state["lifecycle"],
                     "mutated": False}

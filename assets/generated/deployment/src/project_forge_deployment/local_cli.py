@@ -171,6 +171,14 @@ def build_parser() -> argparse.ArgumentParser:
         if action == "enroll-apply":
             enrollment.add_argument("--plan-sha256", required=True)
         enrollment.add_argument("--json", action="store_true")
+    for action in ("stop-plan", "stop-apply", "maintenance-plan", "maintenance-apply"):
+        custody = https_actions.add_parser(action, help="Plan or apply exact enrolled local Auth custody")
+        _add_https_identity(custody)
+        if action.startswith("maintenance-"):
+            custody.add_argument("--capability", required=True)
+        if action.endswith("-apply"):
+            custody.add_argument("--plan-sha256", required=True)
+        custody.add_argument("--json", action="store_true")
     https_status = https_actions.add_parser("status", help="Inspect local Auth HTTPS resources and trust state")
     _add_https_identity(https_status)
     https_status.add_argument("--json", action="store_true")
@@ -257,6 +265,21 @@ def _local_https_main(args: argparse.Namespace) -> int:
         _print(local_https_auth.local_https_auth_status_for_identity(**identity), as_json=args.json)
         return 0
     owner = {"ownerRepo": args.owner_repo, "appSlug": args.app_slug, "environment": args.environment}
+    if args.https_command in {"stop-plan", "stop-apply", "maintenance-plan", "maintenance-apply"}:
+        capability_path = getattr(args, "capability", None)
+        plan = local_https_auth.plan_local_https_auth_custody(owner, capability_path=capability_path)
+        if args.https_command.endswith("-plan"):
+            _print(plan, as_json=args.json)
+            return 0
+        if args.plan_sha256 != plan["planSha256"]:
+            raise DeploymentKitError("The reviewed enrolled custody plan changed.")
+        _print_trust_preview(plan, as_json=args.json)
+        phrase = (local_https_auth.LOCAL_HTTPS_AUTH_MAINTENANCE_PHRASE if capability_path is not None
+                  else local_https_auth.LOCAL_HTTPS_AUTH_STOP_PHRASE)
+        _confirm(args, phrase, f"apply exact enrolled Auth custody for {args.app_slug}", json_output=args.json)
+        _print(local_https_auth.apply_local_https_auth_custody(plan, capability_path=capability_path),
+               as_json=args.json)
+        return 0
     if args.https_command in {"enroll-plan", "enroll-apply"}:
         plan = local_https_auth.plan_local_https_auth_enrollment(owner, args.capture_id)
         _print(plan, as_json=args.json)
@@ -417,7 +440,7 @@ def _local_https_main(args: argparse.Namespace) -> int:
             if args.plan_sha256 != stop_plan["planSha256"]:
                 raise DeploymentKitError("The reviewed stop-only recovery plan changed.")
             _confirm(args, local_https_auth.LOCAL_HTTPS_AUTH_RECOVER_PHRASE,
-                     f"stop only the exact interrupted enrollment containers for {args.app_slug}")
+                     f"stop only the exact interrupted protected Auth containers for {args.app_slug}")
             _print(local_https_auth.apply_local_https_auth_enrollment_stop(stop_plan), as_json=args.json)
             return 0
         _confirm(

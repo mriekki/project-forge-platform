@@ -292,6 +292,10 @@
       "destination": "tools/project-forge-core/check-core-upstream.py"
     },
     {
+      "source": "tools/package/requirements_issue_snapshot.py",
+      "destination": "tools/project-forge-core/requirements-issue-snapshot.py"
+    },
+    {
       "source": "core/skills/web-guidance/SKILL.md",
       "destination": ".github/skills/web-guidance/SKILL.md"
     },
