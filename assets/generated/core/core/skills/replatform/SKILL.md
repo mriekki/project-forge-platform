@@ -52,6 +52,10 @@ It must record derivation provenance back to the approved requirements export/so
 
 Do not generate application source or mutate the target repository until the normal Bootstrap manifest review/approval gate is complete.
 
+## Issue-backed portable evidence
+
+An approved, canonically valid portable export can contain GitHub Issue/comment provenance and a reviewed coverage snapshot in existing source artifacts. Do not require live access to the original source during target generation. Use the approved content as product discovery evidence, not as authorization to clone source tickets, inherit completed execution state or promote roadmap items. Source URLs and IDs are traceability only. If a supplied coverage supplement exposes an unresolved material gap, stale or conflicting source fact, route through export reconciliation and fresh approval; do not silently augment or rewrite the approved JSON. Preserve target-specific reconciliation and the normal human generation gate.
+
 ## Reconciliation rules
 
 Preserve from the approved requirements export:
