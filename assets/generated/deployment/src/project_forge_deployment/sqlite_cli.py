@@ -4,7 +4,7 @@ import argparse, json, sys
 from pathlib import Path
 from typing import Any
 from .errors import DeploymentKitError
-from .sqlite_adapter import authorization_phrase, apply_sqlite_operation, normalize_sqlite_request, plan_sqlite_operation, sqlite_inventory
+from .sqlite_adapter import authorization_phrase, apply_sqlite_operation, normalize_sqlite_request, plan_sqlite_operation, public_sqlite_plan, sqlite_inventory
 from .sqlite_import_recovery import (
     apply_sqlite_import_recovery,
     authorization_phrase as recovery_authorization_phrase,
@@ -83,6 +83,10 @@ def build_parser() -> argparse.ArgumentParser:
     migrate=sub.add_parser('migrate',help='Create required database backup and run exact-image SQLite migration'); _common(migrate); _recovery_manifest_arg(migrate)
     migrate.add_argument('--first-install',action='store_true'); migrate.add_argument('--run-as'); migrate.add_argument('--database-file')
     check=sub.add_parser('rollback-check',help='Verify that an exact rollback image accepts the current SQLite state'); _common(check)
+    for operation in (migrate, check):
+        operation.add_argument('--plan', action='store_true', help='Print the read-only JSON plan without confirmation or apply')
+        operation.add_argument('--image-source', choices=('remote-registry', 'workstation'), default='remote-registry',
+                               help='Pull the exact registry digest on the target or reuse/transfer the exact workstation image')
     return parser
 
 
@@ -92,6 +96,8 @@ def main(argv: list[str]|None=None) -> int:
         if args.command=='inventory': _print(sqlite_inventory(args.name),as_json=args.json); return 0
         if args.command=='migrate' and getattr(args,'first_install',False) and getattr(args,'recovery_manifest',None):
             raise DeploymentKitError("--recovery-manifest is supported only for existing-database SQLite migration, not --first-install.")
+        if getattr(args, 'plan', False) and args.yes:
+            raise DeploymentKitError("--plan and --yes cannot be combined.")
         production_classified = args.production or args.environment == 'production'
         request=normalize_sqlite_request(owner_repo=args.owner_repo,environment=args.environment,app_slug=args.app_slug,image=args.image,
             maintenance_environment=_parse_env(args.maintenance_env),run_as=getattr(args,'run_as',None),database_file=getattr(args,'database_file',None),
@@ -103,8 +109,12 @@ def main(argv: list[str]|None=None) -> int:
             phrase=recovery_authorization_phrase(plan)
             _confirm(args,phrase,f"recover SQLite import for {plan['appSlug']} ({plan['environment']}) on target {args.name}")
             _print(apply_sqlite_import_recovery(plan),as_json=args.json); return 0
-        plan=plan_sqlite_operation(args.name,args.command,request,production=production_classified)
-        _print({k:v for k,v in plan.items() if k!='spec'},as_json=False)
+        plan=plan_sqlite_operation(args.name,args.command,request,production=production_classified,
+                                   image_source=getattr(args, 'image_source', None))
+        if getattr(args, 'plan', False):
+            _print(public_sqlite_plan(plan), as_json=True)
+            return 0
+        _print(public_sqlite_plan(plan) if 'standalone' in plan else {k:v for k,v in plan.items() if k!='spec'},as_json=False)
         phrase=authorization_phrase(plan)
         _confirm(args,phrase,f"run SQLite {args.command} for {plan['appSlug']} ({plan['environment']}) on target {args.name}")
         _print(apply_sqlite_operation(plan),as_json=args.json); return 0

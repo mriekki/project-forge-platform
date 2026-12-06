@@ -1,0 +1,8 @@
+{
+  "schemaVersion": 2,
+  "kind": "project-forge-native-release-selection",
+  "version": "4.37.5",
+  "previousVersion": "4.37.4",
+  "previousReceiptSha256": "39e6ff8411b5c1035320cd350d0ead47d0ab88fd0e04fc91437845fd57f7802d",
+  "candidateSha256": "92dd28e28caec3144869c08d8e2c9e49ae194e031a36c69eb36146999d46b821"
+}

@@ -189,6 +189,41 @@ package does not authorize an older runtime to read or rewrite that state;
 preserve the volume and use a separately reviewed recovery procedure if the
 older tool refuses it.
 
+### Protected capture and enrollment
+
+An opt-in `contractVersion: 2` adds `clientId`, `captureArgs`, `confirmArgs`,
+and `serveArgs` to the explicit initialization contract. `databaseFile`
+must be `project.sqlite`. The same exact image and fixed executable provide
+all five distinct commands. The Kit supplies the checkout-scoped store ID,
+non-secret OIDC client binding, exact localhost origin, `/data/keys`, and
+`/auth-control/keyring.proof`. Data and control use separately owned named
+volumes, distinct from legacy storage. Do not put secrets in image
+environment values or the maintenance contract.
+
+1. Review and apply `local https init-plan` / `init-apply` with the v2
+   contract. This prepares capture, not normal serving.
+2. Review and apply `local https plan` / `apply --enrollment-phase capture`
+   using the existing exact Caddy configuration and secret-file mount. A
+   strict HTTPS 200 from `/health` means capture is live, not enrolled.
+   The Project's trusted operator interaction returns the opaque capture ID.
+3. Review `local https enroll-plan --capture-id <id>`, then run
+   `enroll-apply --capture-id <id> --plan-sha256 <digest>` in the local
+   terminal. The Kit verifies and stops the exact capture container before
+   running `confirmArgs` with the ID appended in a networkless job. The
+   Project command handles the Auth approval. `compatibilityArgs` must call
+   Auth's secret-free enrolled setup verifier with both volumes read-only.
+4. Review and apply `local https plan` / `apply --enrollment-phase serve`.
+   This rechecks compatibility and replaces only the stopped app, preserving
+   Caddy, its CA, and both volumes. The control mount is read-only in normal
+   serving.
+
+An interrupted enrollment does not count as ready even if the database
+committed. `local https recover` previews exact stop-only recovery; apply
+with its `--plan-sha256` and confirmation. It never promotes readiness,
+replays enrollment, or deletes state. Preserve ambiguous resources for
+operator review. This does not qualify restore, migration, or older-image
+rollback onto the protected store.
+
 Trust operations are deliberately separate:
 
 ```sh

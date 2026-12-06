@@ -2,6 +2,7 @@ using System.Text;
 using System.Runtime.InteropServices;
 using Microsoft.Win32.SafeHandles;
 using Microsoft.Extensions.Configuration;
+using Microsoft.Data.Sqlite;
 
 namespace ProjectForge.Auth.Runtime;
 
@@ -14,6 +15,7 @@ public sealed class ProjectAuthLocalLifecycle : IDisposable
 {
     private const string Prefix = "ProjectForge:Authentication:";
     private static readonly Uri Origin = new("https://localhost/");
+    private const string SetupFencePrefix = ProjectAuthStore.ProtectedLocalPrefix;
     private const UnixFileMode PrivateFile = UnixFileMode.UserRead | UnixFileMode.UserWrite;
     private const UnixFileMode PrivateDirectory = PrivateFile | UnixFileMode.UserExecute;
     private readonly FileStream? _lease;
@@ -23,6 +25,7 @@ public sealed class ProjectAuthLocalLifecycle : IDisposable
     private ProjectAuthRecoveryAdmission.Inode? _dbIdentity, _keysIdentity, _proofIdentity, _adminIdentity;
     private bool _offlineAdministrator;
     private bool _serving;
+    internal bool ProtectedSetup { get; private set; }
     private SafeFileHandle Handle => _lease?.SafeFileHandle ?? _administratorLease!;
     private int Fd => Handle.DangerousGetHandle().ToInt32();
 
@@ -44,6 +47,8 @@ public sealed class ProjectAuthLocalLifecycle : IDisposable
     private static extern int SetRange(int fd, int command, ref RangeLock range);
     [DllImport("libc", EntryPoint = "flock", SetLastError = true)]
     private static extern int Flock(int fd, int operation);
+    [DllImport("libc", EntryPoint = "fsync", SetLastError = true)]
+    private static extern int Sync(int fd);
     private const short ReadLock = 0, WriteLock = 1, Unlock = 2;
     private const int OfdSetLock = 37, ExclusiveNonblocking = 2 | 4;
 
@@ -70,6 +75,7 @@ public sealed class ProjectAuthLocalLifecycle : IDisposable
         return new SafeFileHandle(new IntPtr(fd), ownsHandle: true);
     }
     private readonly string _db, _keys, _proof, _id, _data, _control;
+    private readonly SetupScope _scope;
     private readonly uint _uid;
 
     private static string Absolute(string? value)
@@ -104,29 +110,42 @@ public sealed class ProjectAuthLocalLifecycle : IDisposable
         return Owned(path, directory: true);
     }
 
-    private void RefuseSidecars()
+    private void RefuseSidecars() => RefuseSidecars(_db);
+
+    internal static void RefuseSidecars(string databasePath)
     {
         foreach (var suffix in new[] { "-wal", "-shm", "-journal" })
-            if (Present(_db + suffix))
+            if (Present(databasePath + suffix))
                 throw new InvalidOperationException("Unexpected SQLite sidecar; explicit recovery required.");
     }
 
-    private ProjectAuthLocalLifecycle(IConfiguration config, bool fresh, bool administrator = false)
+    internal readonly record struct SetupScope(string? StoreId, string? DatabasePath,
+        string? KeysPath, string? ProofPath, string? ClientId, string? Origin)
+    {
+        internal static SetupScope From(IConfiguration config) =>
+            new(config[Prefix + "LocalStoreId"], config[Prefix + "DbPath"],
+                config[Prefix + "DataProtectionKeysPath"], config[Prefix + "LocalKeyRingProofFile"],
+                config[Prefix + "Google:ClientId"], config[Prefix + "PublicOrigin"]);
+    }
+
+    private ProjectAuthLocalLifecycle(IConfiguration config, bool fresh, bool administrator = false,
+        bool protectedSetup = false)
     {
         if (!OperatingSystem.IsLinux() || IntPtr.Size != 8)
             throw new InvalidOperationException("Local Auth lifecycle requires the qualified Linux application runtime.");
         _config = config;
+        _scope = SetupScope.From(config);
         _uid = ProjectAuthRecoveryAdmission.EffectiveUid();
         if (_uid == 0)
             throw new InvalidOperationException("Local Auth lifecycle must run as the nonroot owner.");
-        _id = config[Prefix + "LocalStoreId"] ?? "";
-        if (!Uri.TryCreate(config[Prefix + "PublicOrigin"], UriKind.Absolute, out var origin))
+        _id = _scope.StoreId ?? "";
+        if (!Uri.TryCreate(_scope.Origin, UriKind.Absolute, out var origin))
             throw new InvalidOperationException("Exact local HTTPS origin required.");
         ProjectAuthLocalKeyRing.RequireLocalIdentity(_id, origin);
-        _db = Absolute(config[Prefix + "DbPath"]);
+        _db = Absolute(_scope.DatabasePath);
         _data = Path.GetDirectoryName(_db)!;
-        _keys = Absolute(config[Prefix + "DataProtectionKeysPath"]);
-        _proof = Absolute(config[Prefix + "LocalKeyRingProofFile"]);
+        _keys = Absolute(_scope.KeysPath);
+        _proof = Absolute(_scope.ProofPath);
         _control = Path.GetDirectoryName(_proof)!;
         if (_db != Path.Combine(_data, "project.sqlite") || _keys != Path.Combine(_data, "keys") ||
             _proof != Path.Combine(_control, "keyring.proof") || Within(_data, _control) ||
@@ -176,12 +195,14 @@ public sealed class ProjectAuthLocalLifecycle : IDisposable
                 if (Directory.EnumerateFileSystemEntries(_data).Any(p => p != lockPath) ||
                     Directory.EnumerateFileSystemEntries(_control).Any())
                     throw new InvalidOperationException("Local initialization scope changed.");
-                _lease!.Write(Encoding.UTF8.GetBytes(_id));
+                ProtectedSetup = protectedSetup;
+                _lease!.Write(FenceBytes());
                 _lease!.Flush(flushToDisk: true);
             }
             else
             {
                 if (administrator) ProveAdministratorCustody();
+                ProtectedSetup = ReadFence(Handle, _id);
                 ValidateExisting(probeRecovery: !administrator);
             }
         }
@@ -217,10 +238,7 @@ public sealed class ProjectAuthLocalLifecycle : IDisposable
             Owned(Path.Combine(_data, "runtime.lock"), false) != _fenceIdentity ||
             ProjectAuthRecoveryAdmission.ReadIdentity(Fd, "", 0x1000) != _fenceIdentity)
             throw new InvalidOperationException("Local Auth fence or directory identity changed.");
-        var buffer = new byte[32];
-        if (RandomAccess.GetLength(Handle) != buffer.Length ||
-            RandomAccess.Read(Handle, buffer, 0) != buffer.Length ||
-            Encoding.UTF8.GetString(buffer) != _id)
+        if (ReadFence(Handle, _id) != ProtectedSetup)
             throw new InvalidOperationException("Local Auth runtime fence belongs to another store.");
         var db = Owned(_db, false);
         var keys = PrivateRoot(_keys);
@@ -243,9 +261,50 @@ public sealed class ProjectAuthLocalLifecycle : IDisposable
         RefuseSidecars();
         if (probeRecovery && ProjectAuthRecoveryAdmission.FromConfiguration(_config, _db) is not null)
             throw new InvalidOperationException("Protected recovery is incompatible with local Auth lifecycle.");
+        if (ProjectAuthStore.HasProtectedLocalIdentity(_db, _id) != ProtectedSetup ||
+            (!ProtectedSetup && ProjectAuthLocalAdministrator.HasSetupRecord(_config)))
+            throw new InvalidOperationException("Protected Auth setup identity does not match its runtime fence.");
+        if (ProtectedSetup) RequireSetupScope(SetupScope.From(_config));
     }
 
     public static ProjectAuthLocalLifecycle AcquireExisting(IConfiguration config) => new(config, fresh: false);
+
+    private byte[] FenceBytes() => Encoding.UTF8.GetBytes(ProtectedSetup ? SetupFencePrefix + _id : _id);
+
+    private static bool ReadFence(SafeFileHandle handle, string id)
+    {
+        Span<byte> buffer = stackalloc byte[SetupFencePrefix.Length + 32];
+        var length = RandomAccess.GetLength(handle);
+        if (length != 32 && length != buffer.Length ||
+            RandomAccess.Read(handle, buffer[..(int)length], 0) != length)
+            throw new InvalidOperationException("Local Auth runtime fence is malformed.");
+        var value = Encoding.UTF8.GetString(buffer[..(int)length]);
+        if (value == id) return false;
+        if (value == SetupFencePrefix + id) return true;
+        throw new InvalidOperationException("Local Auth runtime fence belongs to another store.");
+    }
+
+    internal static bool HasSetupFence(IConfiguration config)
+    {
+        if (!OperatingSystem.IsLinux()) return false;
+        var path = config[Prefix + "DbPath"];
+        if (string.IsNullOrWhiteSpace(path) || !Path.IsPathFullyQualified(path)) return false;
+        var fence = Path.Combine(Path.GetDirectoryName(path)!, "runtime.lock");
+        if (!Present(fence)) return false;
+        if (File.GetAttributes(fence).HasFlag(FileAttributes.Directory))
+            throw new InvalidOperationException("Local Auth runtime fence is not a file.");
+        // Do not join or replace the active process's exclusive lifecycle lock.
+        using var handle = new SafeFileHandle(new IntPtr(OpenNative(fence, 0x800 | 0x20000 | 0x80000)), true);
+        if (handle.IsInvalid) throw new IOException("Local Auth runtime fence cannot be inspected.");
+        return ReadFence(handle, config[Prefix + "LocalStoreId"] ?? "");
+    }
+
+    internal static void SyncDirectory(string path)
+    {
+        using var handle = new SafeFileHandle(new IntPtr(OpenNative(path, 0x10000 | 0x20000 | 0x80000)), true);
+        if (handle.IsInvalid || Sync(handle.DangerousGetHandle().ToInt32()) != 0)
+            throw new IOException("Local Auth setup directory could not be synchronized.");
+    }
 
     internal static ProjectAuthLocalLifecycle AcquireAdministrator(IConfiguration config) =>
         new(config, fresh: false, administrator: true);
@@ -261,16 +320,65 @@ public sealed class ProjectAuthLocalLifecycle : IDisposable
         ValidateExisting();
     }
 
+    internal void RequireCaptureAdministrator(SetupScope scope)
+    {
+        if (!ProtectedSetup || _offlineAdministrator)
+            throw new InvalidOperationException("An admitted local Auth capture host is required.");
+        RequireSetupScope(scope);
+    }
+
+    private void RequireSetupScope(SetupScope scope)
+    {
+        if (scope != _scope || _scope != SetupScope.From(_config))
+            throw new InvalidOperationException("Local Auth setup custody belongs to another store or OIDC client.");
+    }
+
+    internal void RequireStoppedSetup(SetupScope scope)
+    {
+        if (_lease is null || _lease.SafeFileHandle.IsClosed || _serving)
+            throw new InvalidOperationException("Exact stopped local Auth maintenance custody is required.");
+        if (ProtectedSetup) RequireSetupScope(scope);
+        ValidateExisting();
+    }
+
+    internal void ValidateCaptureRegistration(IConfiguration config)
+    {
+        RequireStoppedSetup(SetupScope.From(config));
+        if (!ProtectedSetup)
+            throw new InvalidOperationException("Protected local Auth initialization is required for capture.");
+        new ProjectAuthLocalAdministrator(config).VerifyCaptureSetup();
+    }
+
     // Called only by the explicit local serving entrypoint, after runtime
     // registration has succeeded. Keep the original exclusive flock for
     // the whole serving lifetime. Publishing the marker and atomically
     // downgrading range 0 admits concurrent serialized admin operations.
-    public void AdmitServing()
+    public void AdmitServing() => Admit(false, null);
+
+    /// <summary>Admit only the exact enrolled local Auth store under this lease.</summary>
+    public void AdmitServing(ProjectAuthApplicationPolicy policy)
     {
-        if (_lease is null || _serving)
-            throw new InvalidOperationException("Exact local serving lease required.");
-        ValidateExisting();
-        _ = ProjectAuthStore.OpenExistingLocalStore(_db, _id);
+        ArgumentNullException.ThrowIfNull(policy);
+        Admit(false, policy);
+    }
+
+    /// <summary>Admit only protected first-administrator capture, never normal serving.</summary>
+    public void AdmitCapture() => Admit(true, null);
+
+    private void Admit(bool capture, ProjectAuthApplicationPolicy? policy)
+    {
+        RequireStoppedSetup(_scope);
+        if (capture)
+            ValidateCaptureRegistration(_config);
+        else
+        {
+            if (ProtectedSetup)
+                new ProjectAuthLocalAdministrator(_config).VerifyCompletedSetup(policy);
+            if (policy is null)
+                _ = ProjectAuthStore.OpenExistingLocalStore(_db, _id);
+            else
+                _ = ProjectAuthStore.OpenWithApplicationPolicy(_db, policy, _id);
+        }
         ProjectAuthLocalKeyRing.VerifyExisting(_keys, _id, Origin,
             ProjectAuthLocalKeyRing.ReadProofFile(_proof));
         Range(WriteLock, 1);
@@ -290,25 +398,54 @@ public sealed class ProjectAuthLocalLifecycle : IDisposable
         stream.Flush(flushToDisk: true);
     }
 
-    public static void InitializeFresh(IConfiguration config)
+    public static void InitializeFresh(IConfiguration config) => Initialize(config, protectedSetup: false);
+
+    /// <summary>Prepare a fresh private store for capture and stopped policy enrollment only.</summary>
+    public static void InitializeFreshForEnrollment(IConfiguration config) => Initialize(config, protectedSetup: true);
+
+    private static void Initialize(IConfiguration config, bool protectedSetup)
     {
         if (!OperatingSystem.IsLinux()) throw new InvalidOperationException("Linux required.");
-        using var scope = new ProjectAuthLocalLifecycle(config, fresh: true);
+        if (protectedSetup && string.IsNullOrWhiteSpace(config[Prefix + "Google:ClientId"]))
+            throw new InvalidOperationException("Local Auth setup requires the exact OIDC client.");
+        using var scope = new ProjectAuthLocalLifecycle(config, fresh: true, protectedSetup: protectedSetup);
         Directory.CreateDirectory(scope._keys, PrivateDirectory);
-        _ = ProjectAuthStore.CreateLocalStore(scope._db, scope._id);
+        _ = ProjectAuthStore.CreateLocalStore(scope._db, scope._id, protectedSetup);
         var proof = ProjectAuthLocalKeyRing.InitializeFresh(scope._keys, scope._id, Origin);
         WriteFresh(scope._proof, Encoding.UTF8.GetBytes(proof));
         WriteFresh(Path.Combine(scope._control, "administrator.lock"), Encoding.UTF8.GetBytes(scope._id));
         scope.RefuseSidecars();
         ProjectAuthLocalKeyRing.VerifyExisting(scope._keys, scope._id, Origin, proof);
+        if (protectedSetup)
+        {
+            SyncDirectory(scope._keys);
+            SyncDirectory(scope._data);
+            new ProjectAuthLocalAdministrator(config).PrepareSetup();
+        }
         // Interrupted initialization leaves the fence and partial files; no
         // automatic removal, retry-as-fresh or repair is permitted.
     }
 
-    public void BackupAndOptionallyRotate(IConfiguration config, bool rotate)
+    public void BackupAndOptionallyRotate(IConfiguration config, bool rotate) =>
+        BackupCore(config, rotate, null, null);
+
+    /// <summary>Verify an enrolled backup copy with Auth and a trusted read-only Project inventory check.</summary>
+    public void BackupAndOptionallyRotate(IConfiguration config, bool rotate,
+        ProjectAuthApplicationPolicy policy, Action<SqliteConnection> inspectBackup)
+    {
+        ArgumentNullException.ThrowIfNull(policy);
+        ArgumentNullException.ThrowIfNull(inspectBackup);
+        BackupCore(config, rotate, policy, inspectBackup);
+    }
+
+    private void BackupCore(IConfiguration config, bool rotate, ProjectAuthApplicationPolicy? policy,
+        Action<SqliteConnection>? inspectBackup)
     {
         if (!OperatingSystem.IsLinux()) throw new InvalidOperationException("Linux required.");
+        RequireStoppedSetup(SetupScope.From(config));
         using var administratorFence = ProjectAuthLocalAdministrator.AcquireMaintenanceFence(config);
+        if (ProtectedSetup)
+            new ProjectAuthLocalAdministrator(config).VerifyCompletedSetup(policy);
         var backupRoot = Absolute(config[Prefix + "LocalBackupRoot"]);
         if (Within(backupRoot, _data) || Within(_data, backupRoot) ||
             Within(backupRoot, _control) || Within(_control, backupRoot))
@@ -316,7 +453,8 @@ public sealed class ProjectAuthLocalLifecycle : IDisposable
         var backupIdentity = PrivateRoot(backupRoot);
         if (backupIdentity == PrivateRoot(_data) || backupIdentity == PrivateRoot(_control))
             throw new InvalidOperationException("Backup root aliases runtime storage.");
-        var store = ProjectAuthStore.OpenExistingLocalStore(_db, _id);
+        var store = policy is null ? ProjectAuthStore.OpenExistingLocalStore(_db, _id)
+            : ProjectAuthStore.OpenWithApplicationPolicy(_db, policy, _id);
         var proof = ProjectAuthLocalKeyRing.ReadProofFile(_proof);
         ProjectAuthLocalKeyRing.VerifyForMaintenance(_keys, _id, Origin, proof);
         var backup = Path.Combine(backupRoot, Guid.NewGuid().ToString("N"));
@@ -326,14 +464,33 @@ public sealed class ProjectAuthLocalLifecycle : IDisposable
         Directory.CreateDirectory(keys, PrivateDirectory);
         var database = Path.Combine(backup, "project.sqlite");
         store.Backup(database);
-        _ = ProjectAuthStore.OpenExistingLocalStore(database, _id);
+        if (policy is null)
+            _ = ProjectAuthStore.OpenExistingLocalStore(database, _id);
+        else
+        {
+            _ = ProjectAuthStore.OpenWithApplicationPolicy(database, policy, _id);
+            using (var copy = new SqliteConnection(new SqliteConnectionStringBuilder
+            {
+                DataSource = database, Mode = SqliteOpenMode.ReadOnly, Pooling = false,
+            }.ToString()))
+            {
+                copy.Open();
+                inspectBackup!(copy);
+                using var integrity = copy.CreateCommand();
+                integrity.CommandText = "PRAGMA integrity_check;";
+                if (integrity.ExecuteScalar() is not "ok")
+                    throw new InvalidOperationException("Enrolled Auth backup integrity failed.");
+            }
+            RefuseSidecars(database);
+            _ = ProjectAuthStore.OpenWithApplicationPolicy(database, policy, _id);
+        }
         foreach (var source in Directory.EnumerateFiles(_keys))
         {
             _ = Owned(source, directory: false);
             WriteFresh(Path.Combine(keys, Path.GetFileName(source)), File.ReadAllBytes(source));
         }
         WriteFresh(Path.Combine(backup, "keyring.proof"), Encoding.UTF8.GetBytes(proof));
-        WriteFresh(Path.Combine(backup, "runtime.lock"), Encoding.UTF8.GetBytes(_id));
+        WriteFresh(Path.Combine(backup, "runtime.lock"), FenceBytes());
         WriteFresh(Path.Combine(backup, "administrator.lock"), Encoding.UTF8.GetBytes(_id));
         ProjectAuthLocalKeyRing.VerifyForMaintenance(keys, _id, Origin, proof);
         RefuseSidecars();

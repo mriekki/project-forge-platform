@@ -145,6 +145,55 @@ administrator access or detect rollback to an earlier valid copy of the
 same store. Do not use these APIs as a replacement for protected Auth
 recovery admission or to activate passkeys.
 
+### Protected capture and stopped enrollment (#333)
+
+These Auth APIs are opt-in implementation primitives. A supported Deployment
+lifecycle must separately bind the exact runtime, immutable image, checkout,
+named volume and independent control root. Auth does not grant that admission
+or protect a writable mount given directly to an older image or a privileged
+Docker operator.
+
+1. In exclusive custody, call `ProjectAuthLocalLifecycle.InitializeFreshForEnrollment`
+   with empty private data and control roots, a fresh local store ID, and the
+   exact Google client. Use managed strict Caddy with `https://localhost`;
+   the callback stays `https://localhost/signin-pf-google`. Do not substitute
+   direct TLS or relax the exact proxy requirements.
+2. For the capture-only host, call `AddProjectForgeLocalAuthCapture` with the
+   acquired local lease, apply the normal strict origin middleware, and call
+   `AdmitCapture` before start. Use the normal Auth route mapper. The host
+   exposes only local administrator capture, the provider callback and
+   `/health`; ordinary login and Project routes are unavailable. Capture
+   creates no Auth account or session. Keep arming and reading the opaque
+   `GetSetupCaptureId` result in trusted operator interactions.
+3. Stop the capture process and prevent restart before taking exclusive
+   maintenance custody. Pass the selected ID to `ConfirmAndEnroll` and show
+   the exact verified identity to the terminal operator. Auth checks scope,
+   keys and the empty Auth store again after approval. A canceled approval
+   leaves the capture unspent; an approved capture is durably consumed before
+   bootstrapping and enrolling with the existing policy APIs. Those are
+   separate SQLite transactions: a provisioning failure can leave the
+   bootstrap account but cannot leave a committed application schema or policy
+   marker. Do not replay, erase, or automatically repair an interrupted
+   generation. Keep it fenced for explicit disposition.
+4. Normal serving requires matching completed Auth setup and the exact policy,
+   via `AddProjectForgeLocalProjectAuthWithApplicationPolicy` and
+   `AdmitServing(policy)`.    Under externally verified stopped custody, call
+   `ProjectAuthLocalAdministrator.VerifyEnrolledSetup(configuration, policy)`
+   with both data and control mounts read-only. This uses the same DB,
+   store, key proof, and completed-record checks without a Google secret
+   or a writable lease. The caller still must verify clean stopped
+   enrollment and publish separate Deployment readiness before starting it.
+   Use the policy-aware `BackupAndOptionallyRotate` overload under stopped
+   custody; its Project callback borrows a read-only connection to inspect the
+   separate backup before completion. SQLite and key continuity checks do not
+   authorize or qualify restore.
+
+Existing opt-out local initialization, terminal confirmation, and strict Caddy
+serving do not select this profile. Protected setup is recorded at SQLite
+creation and tied to the matching store fence, not inferred from origin or
+environment-variable presence; loss of either setup file cannot downgrade
+the store to legacy local serving.
+
 ## Invitation flow
 
 With a verified administrator session, the reference UI can create a
