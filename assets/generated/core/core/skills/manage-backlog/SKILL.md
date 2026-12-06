@@ -87,7 +87,12 @@ entrypoints; no new host-specific command is required.
   canonical links, existing priority, short reason, known dependencies and
   effort only when justified. Separate in-progress, blocked and uncertain
   work. Use the current objective to rank, not to silently change priority.
-- Offer one recommended next item, or explain why no item is ready. Use
+- Apply the **Approved sequence and live eligibility** contract in the same
+  process. Use the approved roadmap/phase context when present, not folder or
+  Issue numbering; reconcile current dependency evidence and active work.
+  Exclude completed and unpromoted future work; explain an evidence-backed
+  proposed resequencing without automatically changing tracker or approved
+  requirements/priority. Offer one recommended next item, or explain why no item is ready. Use
   native selection controls only when available, otherwise a numbered
   Markdown table. Do not require a new extension, board or persistent queue.
 - Resolve a queue position only against the originating displayed queue.

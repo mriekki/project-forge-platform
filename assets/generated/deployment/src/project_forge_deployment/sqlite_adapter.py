@@ -14,6 +14,7 @@ from typing import Any, Iterable
 from .app_runtime import APP_ROOT
 from .box_platform import platform_status
 from .errors import DeploymentKitError
+from .image_transfer import remote_image_present, transfer_image, verify_local_image
 from .profiles import load_profile
 from .recovery_scope import normalize_recovery_scope, public_recovery_scope, recovery_evidence, recovery_readiness
 from .sqlite_adapter_remote import REMOTE_SCRIPT
@@ -164,6 +165,19 @@ def build_remote_script(spec: dict[str, Any] | None = None) -> str:
     prepared_id = spec.get("preparedImageId")
     if prepared_id is not None:
         _prepared_image_id(prepared_id)
+    standalone = spec.get("standaloneImageSource", "")
+    if standalone not in ("", "remote-registry", "workstation"):
+        raise DeploymentKitError("Invalid standalone SQLite image source.")
+    workstation_id = spec.get("workstationImageId", "")
+    if workstation_id:
+        _prepared_image_id(workstation_id)
+    footprint = spec.get("reviewedFootprintSha256", "")
+    if footprint and (not isinstance(footprint, str) or re.fullmatch(r"[0-9a-f]{64}", footprint) is None):
+        raise DeploymentKitError("Invalid SQLite footprint fingerprint.")
+    if standalone and (not footprint or prepared_id is not None or bool(workstation_id) != (standalone == "workstation")):
+        raise DeploymentKitError("Incomplete or incompatible standalone SQLite execution binding.")
+    if not standalone and (workstation_id or footprint):
+        raise DeploymentKitError("Standalone SQLite execution binding requires an explicit image source.")
     keys = spec.get("publicLabelKeys", ())
     if keys:
         keys = _public_label_keys(keys)
@@ -177,6 +191,9 @@ def build_remote_script(spec: dict[str, Any] | None = None) -> str:
         "__APP_B64__": _b64(spec.get("appSlug", "")),
         "__IMAGE_B64__": _b64(spec.get("image", "")),
         "__PREPARED_IMAGE_ID__": prepared_id or "",
+        "__STANDALONE_IMAGE_SOURCE__": standalone,
+        "__WORKSTATION_IMAGE_ID__": workstation_id,
+        "__REVIEWED_FOOTPRINT_SHA__": footprint,
         "__PUBLIC_LABEL_KEYS_B64__": _b64("\n".join(keys) + "\n") if keys else "",
         "__RUN_AS_B64__": _b64(spec.get("runAs") or ""),
         "__DB_FILE_B64__": _b64(spec.get("databaseFile") or ""),
@@ -237,7 +254,7 @@ def _parse_inventory(output: str) -> dict[str, Any]:
 
 
 def _run_remote(profile: dict[str, Any], address: str, action: str, *, spec: dict[str, Any] | None = None, expected_reservation_sha: str = "") -> str:
-    if action not in {"inventory", "import", "backup", "migrate", "rollback-check"}:
+    if action not in {"inventory", "inspect-footprint", "import", "backup", "migrate", "rollback-check"}:
         raise DeploymentKitError(f"Unsupported SQLite adapter action: {action}")
     args = [action]
     if action != "inventory":
@@ -290,7 +307,10 @@ def plan_sqlite_operation(
     request: dict[str, Any],
     *,
     production: bool = False,
+    image_source: str | None = None,
 ) -> dict[str, Any]:
+    if image_source is not None and (image_source not in ("remote-registry", "workstation") or action not in {"migrate", "rollback-check"}):
+        raise DeploymentKitError("Explicit image source is limited to standalone SQLite migration and rollback-check.")
     if action not in {"import", "backup", "migrate", "rollback-check"}:
         raise DeploymentKitError("Unsupported SQLite plan action.")
     if not isinstance(production, bool):
@@ -329,7 +349,7 @@ def plan_sqlite_operation(
         recovery_scope,
         database_backup_verified=creates_verified_backup,
     )
-    return {
+    plan = {
         "targetName": name, "action": action, "ownerRepo": request["ownerRepo"],
         "environment": request["environment"], "productionClassified": production_classified,
         "appSlug": request["appSlug"], "image": request["image"],
@@ -343,6 +363,69 @@ def plan_sqlite_operation(
         "applicationRecoveryReadyAfterOperation": False,
         "inventorySnapshot": _snapshot(inventory), "expectedReservationSha256": expected_sha, "spec": spec,
     }
+    if image_source is not None:
+        storage, fingerprint, runtime_status = _inspect_footprint(plan)
+        if bool(existing and existing["managedRuntimeRunning"]) != (runtime_status == "running"):
+            raise DeploymentKitError("SQLite runtime state changed during planning; create a fresh plan.")
+        local_id = None
+        present = None
+        if image_source == "workstation":
+            local = verify_local_image(plan["image"])
+            if local["registryDigest"] != plan["image"]:
+                raise DeploymentKitError("Workstation image digest does not match the SQLite plan.")
+            local_id = _prepared_image_id(local["localImageId"])
+            present = remote_image_present(name, local_id)
+        plan["standalone"] = {
+            "imageSource": image_source, "localImageId": local_id,
+            "remoteImagePresent": present, "storageState": storage,
+            "footprintSha256": fingerprint, "runtimeStatus": runtime_status,
+        }
+    return plan
+
+
+def _inspect_footprint(plan: dict[str, Any]) -> tuple[str, str, str]:
+    profile = load_profile(plan["targetName"])
+    access = verify_access(profile)
+    output = _run_remote(profile, access["address"], "inspect-footprint", spec=plan["spec"],
+                         expected_reservation_sha=plan["expectedReservationSha256"])
+    parts = output.strip().split("\t")
+    if (len(parts) != 4 or parts[0] != "FOOTPRINT" or parts[1] not in
+            {"fresh", "empty-reservation-dirs", "existing"} or
+            re.fullmatch(r"[0-9a-f]{64}", parts[2]) is None or
+            parts[3] not in {"absent", "running", "exited", "created", "dead"}):
+        raise DeploymentKitError("Malformed SQLite footprint inspection.")
+    return parts[1], parts[2], parts[3]
+
+
+def public_sqlite_plan(plan: dict[str, Any]) -> dict[str, Any]:
+    """Describe the actual reviewed plan without environment values or scripts."""
+    _validate_sqlite_plan(plan)
+    result = {k: v for k, v in plan.items() if k != "spec"}
+    if "standalone" not in plan:
+        return result
+    source = plan["standalone"]["imageSource"]
+    first = plan["firstInstall"]
+    result.update(
+        mutated=False,
+        authorizationPhrase=authorization_phrase(plan),
+        lock="existing per-app/environment flock (apply only)",
+        targetRegistryCredentialRequired=source == "remote-registry",
+        targetRegistryPullVerified=False,
+        imagePresence=("verified-present" if plan["standalone"]["remoteImagePresent"] else "not-verified-present")
+                      if source == "workstation" else "not-checked",
+        imagePreparation=("verify and reuse/transfer exact workstation Docker ID"
+                          if source == "workstation" else "pull immutable digest and inspect Docker ID during apply"),
+        maintenanceSteps=(["migrate --first-install", "check-rollback-compatibility", "commit reservation"]
+                          if first else ["backup", "stop managed runtime if running", "migrate", "check-rollback-compatibility"]
+                          if plan["action"] == "migrate" else ["check-rollback-compatibility"]),
+        priorRelease="none" if first else "existing reservation; deployment remains separate",
+        priorBackup="none" if first else "existing backups not requalified by this plan",
+        interruptionDisposition=("Retry only a verified empty expected footprint; retain and diagnose any database, "
+                                 "sidecar, unexpected file or ambiguous partial initialization."
+                                 if first else "Retain existing data and verified pre-migration backup; inspect state "
+                                 "before any retry or separately authorized recovery."),
+    )
+    return result
 
 
 def authorization_phrase(plan: dict[str, Any]) -> str:
@@ -366,12 +449,43 @@ def _validate_sqlite_plan(plan: dict[str, Any]) -> None:
         "verifiedBackupScope", "recoveryScope", "applicationRecoveryReadyAfterOperation", "inventorySnapshot",
         "expectedReservationSha256", "spec",
     }
-    if not isinstance(plan, dict) or set(plan) != required or not isinstance(plan["productionClassified"], bool):
+    if not isinstance(plan, dict) or set(plan) not in (required, required | {"standalone"}) or not isinstance(plan["productionClassified"], bool):
         raise DeploymentKitError("Malformed SQLite operation plan.")
     if plan["environment"] == "production" and not plan["productionClassified"]:
         raise DeploymentKitError("Literal production environment must remain Production-classified.")
     if plan["applicationRecoveryReadyAfterOperation"] is not False:
         raise DeploymentKitError("SQLite operations cannot claim application recovery readiness.")
+    if not isinstance(plan["spec"], dict) or any(key in plan["spec"] for key in
+            ("standaloneImageSource", "workstationImageId", "reviewedFootprintSha256")):
+        raise DeploymentKitError("Invalid SQLite plan execution-only fields.")
+    if "standalone" in plan:
+        if any(plan["spec"].get(key) != plan[key] for key in
+               ("ownerRepo", "environment", "appSlug", "image", "runAs", "databaseFile", "firstInstall")):
+            raise DeploymentKitError("Standalone SQLite plan and maintenance spec disagree.")
+        evidence = plan["standalone"]
+        if (plan["action"] not in {"migrate", "rollback-check"} or not isinstance(evidence, dict) or
+                set(evidence) != {"imageSource", "localImageId", "remoteImagePresent", "storageState", "footprintSha256", "runtimeStatus"} or
+                evidence["imageSource"] not in ("remote-registry", "workstation") or
+                not isinstance(evidence["footprintSha256"], str) or
+                re.fullmatch(r"[0-9a-f]{64}", evidence["footprintSha256"]) is None or
+                evidence["storageState"] not in ({"fresh", "empty-reservation-dirs"} if plan["firstInstall"] else {"existing"})):
+            raise DeploymentKitError("Malformed standalone SQLite plan evidence.")
+        if (evidence["runtimeStatus"] not in {"absent", "running", "exited", "created", "dead"} or
+                (plan["firstInstall"] and evidence["runtimeStatus"] != "absent") or
+                plan["stopsManagedRuntime"] != (plan["action"] == "migrate" and evidence["runtimeStatus"] == "running")):
+            raise DeploymentKitError("Standalone SQLite runtime disposition disagrees with the reviewed plan.")
+        if evidence["imageSource"] == "workstation":
+            _prepared_image_id(evidence["localImageId"])
+            if type(evidence["remoteImagePresent"]) is not bool:
+                raise DeploymentKitError("Missing read-only workstation image presence evidence.")
+        elif evidence["localImageId"] is not None or evidence["remoteImagePresent"] is not None:
+            raise DeploymentKitError("Registry plan cannot claim workstation image evidence.")
+
+
+def _recheck_footprint(plan: dict[str, Any]) -> None:
+    reviewed = plan["standalone"]
+    if _inspect_footprint(plan) != (reviewed["storageState"], reviewed["footprintSha256"], reviewed["runtimeStatus"]):
+        raise DeploymentKitError("SQLite footprint changed after planning; create and authorize a fresh plan.")
 
 
 def apply_sqlite_operation(plan: dict[str, Any]) -> dict[str, Any]:
@@ -380,8 +494,30 @@ def apply_sqlite_operation(plan: dict[str, Any]) -> dict[str, Any]:
     current = sqlite_inventory(plan["targetName"])
     if _snapshot(current) != plan["inventorySnapshot"]:
         raise DeploymentKitError("SQLite state changed after the plan was reviewed; create and authorize a fresh plan.")
+    spec = dict(plan["spec"])
+    if "standalone" in plan:
+        reviewed = plan["standalone"]
+        _recheck_footprint(plan)
+        source = reviewed["imageSource"]
+        spec.update(standaloneImageSource=source, reviewedFootprintSha256=reviewed["footprintSha256"])
+        if source == "workstation":
+            image_id = reviewed["localImageId"]
+            local = verify_local_image(plan["image"])
+            if local["registryDigest"] != plan["image"] or local["localImageId"] != image_id:
+                raise DeploymentKitError("Workstation image binding changed after planning.")
+            transferred = transfer_image(plan["targetName"], plan["image"])
+            if (transferred.get("targetName") != plan["targetName"] or
+                    transferred.get("image") != plan["image"] or transferred.get("registryDigest") != plan["image"] or
+                    any(transferred.get(key) != image_id for key in ("localImageId", "remoteImageId", "runtimeImage")) or
+                    transferred.get("status") not in ("already-present", "transferred")):
+                raise DeploymentKitError("Transferred image differs from reviewed SQLite image binding.")
+            _require_ready_platform(plan["targetName"])
+            if _snapshot(sqlite_inventory(plan["targetName"])) != plan["inventorySnapshot"]:
+                raise DeploymentKitError("SQLite state changed while transferring image; create and authorize a fresh plan.")
+            _recheck_footprint(plan)
+            spec["workstationImageId"] = image_id
     profile = load_profile(plan["targetName"]); evidence = verify_access(profile)
-    output = _run_remote(profile, evidence["address"], plan["action"], spec=plan["spec"], expected_reservation_sha=plan["expectedReservationSha256"])
+    output = _run_remote(profile, evidence["address"], plan["action"], spec=spec, expected_reservation_sha=plan["expectedReservationSha256"])
     result = sqlite_inventory(plan["targetName"])
     result["mutated"] = True
     result["operation"] = plan["action"]; result["operationOutput"] = output.strip()
@@ -412,6 +548,8 @@ def _render_locked_sqlite_stage(
     public_label_keys: tuple[str, ...] = (),
 ) -> dict[str, str]:
     _validate_sqlite_plan(plan)
+    if "standalone" in plan:
+        raise DeploymentKitError("Standalone SQLite plans cannot be used for inherited lock handoff.")
     if plan["action"] not in {"migrate", "rollback-check"} or plan["firstInstall"]:
         raise DeploymentKitError("Lock handoff is limited to existing-database migration and rollback-check.")
     if action not in {"migrate", "rollback-check", "prepare-image"} or (

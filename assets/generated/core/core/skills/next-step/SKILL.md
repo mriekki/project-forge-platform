@@ -68,7 +68,16 @@ Rules:
 
 When deterministic setup passes but human workspace acceptance is still needed, recommend the smallest meaningful acceptance check using `docs/process/SETUP_ACCEPTANCE_CHECKLIST.md` and current editor/agent evidence. Do not rerun setup without evidence it is needed.
 
-When the workspace is accepted and the first approved work item is clear, recommend `/start-work <ID>`.
+When the workspace is accepted, resolve the next eligible approved work item
+using the **Approved sequence and live eligibility** contract in the installed
+`ENGINEERING_BACKLOG.md` (greenfield `docs/process/`, adopted
+`docs/project-forge/`). Use the Implementation Roadmap when present as initial
+planning context, not a live status store. Check current tracker, dependencies,
+active work and Builder objective; do not select by EN/FB or Issue numbering.
+If no active delivery action takes precedence, recommend one eligible
+`/start-work <ID>` (canonical tracker key when applicable), or explain why none
+is ready. Skip completed, blocked, uncertain and unpromoted future work; explain
+any material proposed resequencing without changing approved scope or priority.
 
 If the developer wants the broader status instead of one action, offer `/progress` as a read-only choice.
 
@@ -101,6 +110,14 @@ Use only states supported by observed evidence.
 Do not add a separate final-PR-acceptance state when the PR still exactly matches the already accepted local implementation. In that normal case, `/deliver` combines final acceptance and merge into the single `MERGE_READY` decision. If PR evidence changed materially, describe the required final PR review explicitly before returning to `MERGE_READY`.
 
 Do not add learning- or documentation-only states. Optional coaching, labs, and project documentation do not change engineering delivery state unless the approved work item explicitly makes documentation acceptance evidence.
+
+### When active work cannot proceed
+
+Name the actual blocker and next responsible action. If the Builder can make
+progress independently, apply the same live eligibility contract and recommend
+one eligible independent work item. When delivery or acceptance is pending,
+prefer the existing relevant delivery action rather than starting duplicate
+work. A recommendation does not authorize tracker writes or implementation.
 
 ### Material upstream dependency
 

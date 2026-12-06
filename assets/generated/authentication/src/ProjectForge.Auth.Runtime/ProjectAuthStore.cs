@@ -82,6 +82,8 @@ public sealed partial class ProjectAuthStore
     private readonly string _databasePath;
     private readonly ProjectAuthRecoveryAdmission? _recovery;
     private readonly string? _localStoreId;
+    private readonly bool _allowProtectedLocal;
+    internal const string ProtectedLocalPrefix = "auth-setup-v1:";
     private readonly ProjectAuthApplicationPolicy? _applicationPolicy;
     // Sticky per-object enrollment/unknown observation. Once the store sees
     // protected or unreadable metadata, no subsequent deletion/replacement
@@ -99,13 +101,14 @@ public sealed partial class ProjectAuthStore
 
     private ProjectAuthStore(string databasePath,
         ProjectAuthRecoveryAdmission? recovery, string? localStoreId, bool initializingLocal,
-        ProjectAuthApplicationPolicy? applicationPolicy = null)
+        ProjectAuthApplicationPolicy? applicationPolicy = null, bool allowProtectedLocal = false)
     {
         if (string.IsNullOrWhiteSpace(databasePath))
             throw new ArgumentException("App-owned SQLite database path is required.");
         _databasePath = Path.GetFullPath(databasePath);
         _recovery = recovery;
         _localStoreId = localStoreId;
+        _allowProtectedLocal = allowProtectedLocal;
         _applicationPolicy = applicationPolicy;
         _connString = new SqliteConnectionStringBuilder
         {
@@ -129,7 +132,10 @@ public sealed partial class ProjectAuthStore
     /// file in place for operator recovery, not a second initialization attempt.
     /// The caller owns the exclusive setup boundary and checkout/volume binding.
     /// </summary>
-    public static ProjectAuthStore CreateLocalStore(string databasePath, string storeId)
+    public static ProjectAuthStore CreateLocalStore(string databasePath, string storeId) =>
+        CreateLocalStore(databasePath, storeId, protectedSetup: false);
+
+    internal static ProjectAuthStore CreateLocalStore(string databasePath, string storeId, bool protectedSetup)
     {
         RequireLocalStoreId(storeId);
         RequireLocalPath(databasePath, mustExist: false);
@@ -140,8 +146,8 @@ public sealed partial class ProjectAuthStore
                 File.SetUnixFileMode(databasePath, UnixFileMode.UserRead | UnixFileMode.UserWrite);
         }
         var initializer = new ProjectAuthStore(databasePath, null, null, true);
-        initializer.InitializeCore(storeId);
-        return OpenExistingLocalStore(databasePath, storeId);
+        initializer.InitializeCore(storeId, protectedSetup);
+        return OpenLocalStore(databasePath, storeId, protectedSetup);
     }
 
     /// <summary>
@@ -149,11 +155,14 @@ public sealed partial class ProjectAuthStore
     /// migrates schema. The expected identity is supplied from the independently
     /// bound checkout configuration, not discovered from the database.
     /// </summary>
-    public static ProjectAuthStore OpenExistingLocalStore(string databasePath, string storeId)
+    public static ProjectAuthStore OpenExistingLocalStore(string databasePath, string storeId) =>
+        OpenLocalStore(databasePath, storeId, allowProtectedLocal: false);
+
+    internal static ProjectAuthStore OpenLocalStore(string databasePath, string storeId, bool allowProtectedLocal)
     {
         RequireLocalStoreId(storeId);
         RequireLocalPath(databasePath, mustExist: true);
-        var store = new ProjectAuthStore(databasePath, null, storeId, false);
+        var store = new ProjectAuthStore(databasePath, null, storeId, false, allowProtectedLocal: allowProtectedLocal);
         using var db = store.OpenDatabase();
         return store;
     }
@@ -168,7 +177,7 @@ public sealed partial class ProjectAuthStore
             RequireLocalStoreId(localStoreId);
             RequireLocalPath(databasePath, mustExist: true);
         }
-        var store = new ProjectAuthStore(databasePath, null, localStoreId, false, policy);
+        var store = new ProjectAuthStore(databasePath, null, localStoreId, false, policy, allowProtectedLocal: true);
         store.ValidateServingPolicy();
         return store;
     }
@@ -217,7 +226,7 @@ public sealed partial class ProjectAuthStore
             string.IsNullOrWhiteSpace(administratorSubject) || administratorSubject.Length > 512)
             throw new ArgumentException("The exact bootstrapped Google administrator identity is required.");
 
-        var store = new ProjectAuthStore(databasePath, null, localStoreId, false, policy);
+        var store = new ProjectAuthStore(databasePath, null, localStoreId, false, policy, allowProtectedLocal: true);
         using var db = store.OpenDatabase();
         using var tx = db.BeginTransaction(deferred: false);
         store.RefuseRecoveryMirror(db, tx);
@@ -309,7 +318,49 @@ public sealed partial class ProjectAuthStore
         return (ReadAccount(row), row.GetString(6));
     }
 
-    private static void ValidateApplicationPolicy(ProjectAuthApplicationPolicy policy)
+    internal static string ReadEmptyLocalSetupSchema(string databasePath, string storeId)
+    {
+        RequireLocalStoreId(storeId);
+        RequireLocalPath(databasePath, mustExist: true);
+        var store = new ProjectAuthStore(databasePath, null, storeId, false, allowProtectedLocal: true);
+        using var db = store.OpenDatabase(readOnly: true);
+        using var tx = db.BeginTransaction(deferred: true);
+        store.RequireApplicationPolicy(db, tx, optOutOnly: true);
+        using (var state = Sql(db, tx, """
+            SELECT EXISTS(SELECT 1 FROM main.accounts)
+                OR EXISTS(SELECT 1 FROM main.external_identities)
+                OR EXISTS(SELECT 1 FROM main.invitations)
+                OR EXISTS(SELECT 1 FROM main.sessions);
+            """))
+            if (state.ExecuteScalar() is not 0L)
+                throw new InvalidOperationException("Local capture requires an empty Auth store.");
+
+        // Compare against the schema Auth itself created for this generation,
+        // not an application schema or a cross-release fingerprint constant.
+        using var schema = Sql(db, tx, """
+            SELECT type, name, tbl_name, sql FROM main.sqlite_schema
+            WHERE name NOT GLOB 'sqlite_*' ORDER BY type, name;
+            """);
+        using var rows = schema.ExecuteReader();
+        var definitions = new List<string?[]>();
+        while (rows.Read())
+            definitions.Add([rows.GetString(0), rows.GetString(1), rows.GetString(2),
+                rows.IsDBNull(3) ? null : rows.GetString(3)]);
+        return Convert.ToHexString(SHA256.HashData(
+            System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(definitions)));
+    }
+
+    internal static bool HasProtectedLocalIdentity(string databasePath, string storeId)
+    {
+        RequireLocalStoreId(storeId);
+        RequireLocalPath(databasePath, mustExist: true);
+        var store = new ProjectAuthStore(databasePath, null, storeId, false, allowProtectedLocal: true);
+        using var db = store.OpenDatabase(readOnly: true);
+        using var identity = Sql(db, null, "SELECT store_id FROM main.pf_local_store_identity WHERE singleton=1;");
+        return identity.ExecuteScalar() as string == ProtectedLocalPrefix + storeId;
+    }
+
+    internal static void ValidateApplicationPolicy(ProjectAuthApplicationPolicy policy)
     {
         ArgumentNullException.ThrowIfNull(policy);
         if (policy.BindingId == Guid.Empty || policy.Version < 1 ||
@@ -363,7 +414,9 @@ public sealed partial class ProjectAuthStore
             if (Convert.ToInt32(tables.ExecuteScalar(), CultureInfo.InvariantCulture) != 5)
                 throw new InvalidOperationException("Local Auth store schema or identity is incomplete.");
         using var identity = Sql(db, tx, "SELECT store_id FROM main.pf_local_store_identity WHERE singleton=1;");
-        if (!string.Equals(identity.ExecuteScalar() as string, _localStoreId, StringComparison.Ordinal))
+        var recordedId = identity.ExecuteScalar() as string;
+        if (recordedId != _localStoreId &&
+            (!_allowProtectedLocal || recordedId != ProtectedLocalPrefix + _localStoreId))
             throw new InvalidOperationException("Local Auth store identity does not match this checkout.");
     }
 
@@ -596,7 +649,7 @@ public sealed partial class ProjectAuthStore
         InitializeCore(null);
     }
 
-    private void InitializeCore(string? freshLocalStoreId)
+    private void InitializeCore(string? freshLocalStoreId, bool protectedSetup = false)
     {
         using var db = OpenDatabase();
         using var tx = db.BeginTransaction(deferred: false);
@@ -654,13 +707,14 @@ public sealed partial class ProjectAuthStore
         schema.ExecuteNonQuery();
         if (freshLocalStoreId is not null)
         {
-            using var marker = Sql(db, tx, """
+            var idLength = protectedSetup ? ProtectedLocalPrefix.Length + 32 : 32;
+            using var marker = Sql(db, tx, $"""
                 CREATE TABLE pf_local_store_identity (
                     singleton INTEGER PRIMARY KEY CHECK(singleton=1),
-                    store_id TEXT NOT NULL CHECK(length(store_id)=32)
+                    store_id TEXT NOT NULL CHECK(length(store_id)={idLength})
                 );
                 INSERT INTO pf_local_store_identity(singleton,store_id) VALUES(1,$id);
-                """, ("$id", freshLocalStoreId));
+                """, ("$id", protectedSetup ? ProtectedLocalPrefix + freshLocalStoreId : freshLocalStoreId));
             marker.ExecuteNonQuery();
         }
         tx.Commit();

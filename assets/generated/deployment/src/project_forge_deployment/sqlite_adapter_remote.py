@@ -16,6 +16,9 @@ ENV_B64="__ENV_B64__"
 APP_B64="__APP_B64__"
 IMAGE_B64="__IMAGE_B64__"
 PREPARED_IMAGE_ID="__PREPARED_IMAGE_ID__"
+STANDALONE_IMAGE_SOURCE="__STANDALONE_IMAGE_SOURCE__"
+WORKSTATION_IMAGE_ID="__WORKSTATION_IMAGE_ID__"
+REVIEWED_FOOTPRINT_SHA="__REVIEWED_FOOTPRINT_SHA__"
 PUBLIC_LABEL_KEYS_B64="__PUBLIC_LABEL_KEYS_B64__"
 EXECUTION_IMAGE=""
 RUN_AS_B64="__RUN_AS_B64__"
@@ -189,6 +192,7 @@ maintenance_args() {
     local -n out_ref=$1
     local index key value
     out_ref=(docker run --rm --network none --user "$RUN_AS")
+    if [[ -n "${STANDALONE_IMAGE_SOURCE:-}" ]]; then out_ref+=(--pull never); fi
     for index in "${!ENV_KEYS[@]}"; do
         key="$(b64d "${ENV_KEYS[$index]}")"
         value="$(b64d "${ENV_VALUES[$index]}")"
@@ -201,6 +205,7 @@ run_backup() {
     local -a args
     maintenance_args args
     args+=(--mount "type=bind,src=$source_dir,dst=/data" --mount "type=bind,src=$backup_dir,dst=/backup" "$EXECUTION_IMAGE" --backup --backup-path "/backup/$backup_name")
+    if [[ -n "${STANDALONE_IMAGE_SOURCE:-}" ]]; then assert_no_other_storage_users "$REVIEWED_RUNTIME_ID"; fi
     "${args[@]}"
 }
 
@@ -209,6 +214,7 @@ run_check() {
     local -a args
     maintenance_args args
     args+=(--mount "type=bind,src=$data_dir,dst=/data" "$EXECUTION_IMAGE" --check-rollback-compatibility)
+    if [[ -n "${STANDALONE_IMAGE_SOURCE:-}" ]]; then assert_no_other_storage_users "$REVIEWED_RUNTIME_ID"; fi
     "${args[@]}"
 }
 
@@ -218,6 +224,7 @@ run_migrate() {
     maintenance_args args
     args+=(--mount "type=bind,src=$data_dir,dst=/data" "$EXECUTION_IMAGE" --migrate)
     [[ "$FIRST_INSTALL" == true ]] && args+=(--first-install)
+    if [[ -n "${STANDALONE_IMAGE_SOURCE:-}" ]]; then assert_no_other_storage_users "$REVIEWED_RUNTIME_ID"; fi
     "${args[@]}"
 }
 
@@ -234,6 +241,7 @@ set_paths() {
     DATA="$ROOT/data"
     BACKUPS="$ROOT/backups"
     MARKER="$ROOT/persistence.env"
+    MAINTENANCE_PENDING="$ROOT/.sqlite-maintenance-in-progress"
     LOCK_FILE="/run/lock/project-forge-app-$APP_SLUG--$ENVIRONMENT.lock"
     for path in "$ROOT" "$DATA" "$BACKUPS" "$MARKER" "$ROOT/deployment.env" "$ROOT/sqlite-evidence.jsonl"; do
         [[ ! -L "$path" ]] || { echo "SQLite managed path must not be a symbolic link: $path" >&2; exit 48; }
@@ -295,6 +303,253 @@ acquire_operation_lock() {
     }
 }
 
+# Inspect only the requested storage footprint. No lock creation, Docker pull,
+# SQLite connection or write. Compare it again under the existing app lock.
+footprint_refuse() {
+    echo "SQLite footprint requires diagnosis; preserve existing data: $1" >&2
+    exit 48
+}
+
+footprint_metadata() {
+    local path="$1"
+    [[ ! -L "$path" ]] || footprint_refuse "symbolic link"
+    if [[ -e "$path" ]]; then
+        stat -c '%F:%d:%i:%u:%g:%a' -- "$path" || footprint_refuse "uninspectable path"
+    else
+        printf 'absent\n'
+    fi
+}
+
+footprint_owned_dir() {
+    local path="$1" uid="$2" gid="$3"
+    if [[ -e "$path" || -L "$path" ]]; then
+        [[ -d "$path" && ! -L "$path" &&
+           "$(stat -c '%u:%g' -- "$path")" == "$uid:$gid" ]] || footprint_refuse "unexpected directory ownership or type"
+    fi
+}
+
+footprint_file() {
+    local path="$1" uid="$2" gid="$3"
+    if [[ -e "$path" || -L "$path" ]]; then
+        [[ -f "$path" && ! -L "$path" &&
+           "$(stat -c '%u:%g' -- "$path")" == "$uid:$gid" &&
+           "$(stat -c '%h' -- "$path")" == 1 ]] || footprint_refuse "unexpected database or sidecar ownership/type"
+    fi
+}
+
+# Inspect only host-backed mount sources; do not read container environment,
+# command, or credentials. Include stopped/created containers: an unknown
+# storage user can be restarted, and a lost create/start response is ambiguous.
+# Ubuntu's standard Python 3 JSON parser avoids delimiter-based path parsing.
+assert_no_other_storage_users() {
+    local allowed_id="$1"
+    python3 - "$DATA" "$BACKUPS" "$allowed_id" <<'PF_SQLITE_STORAGE_USERS' || footprint_refuse "Docker storage users could not be verified; retain state and diagnose"
+import json
+import os
+import re
+import subprocess
+import sys
+
+data, backups, allowed = sys.argv[1:]
+targets = tuple(os.path.realpath(path) for path in (data, backups))
+
+
+def docker(*args):
+    return subprocess.run(
+        ["docker", *args], check=True, stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL, text=True,
+    ).stdout
+
+
+try:
+    ids = docker("ps", "-a", "--no-trunc", "--format", "{{.ID}}").splitlines()
+    if len(set(ids)) != len(ids) or any(not re.fullmatch(r"[0-9a-f]{64}", cid) for cid in ids):
+        raise ValueError("invalid container inventory")
+    if allowed != "none" and allowed not in ids:
+        raise ValueError("recorded runtime disappeared")
+    for cid in ids:
+        mounts = json.loads(docker("inspect", "--type", "container", "--format", "{{json .Mounts}}", cid))
+        if mounts is None:
+            mounts = []
+        if not isinstance(mounts, list):
+            raise ValueError("invalid mount inventory")
+        for mount in mounts:
+            kind = mount["Type"]
+            if kind in ("tmpfs", "image"):
+                continue
+            source = mount["Source"]
+            if not isinstance(source, str) or not os.path.isabs(source) or "\x00" in source:
+                raise ValueError("uninspectable host mount")
+            # Check both ancestor and descendant paths, not string prefixes.
+            # Resolve host symlinks, including existing parents of absent paths.
+            source = os.path.realpath(source)
+            if cid != allowed and any(os.path.commonpath((source, target)) in (source, target)
+                                      for target in targets):
+                print(f"Unrecorded container {cid} mounts this SQLite footprint; inspect it before retrying.",
+                      file=sys.stderr)
+                sys.exit(1)
+except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
+    sys.exit(1)
+PF_SQLITE_STORAGE_USERS
+}
+
+begin_standalone_maintenance() {
+    [[ -n "$STANDALONE_IMAGE_SOURCE" ]] || return 0
+    assert_no_other_storage_users "$REVIEWED_RUNTIME_ID"
+    # Atomic, owner-controlled indication survives a lost Docker start reply,
+    # even before a container or SQLite file becomes discoverable. Never reuse
+    # an earlier indication; never clear it on error or signal.
+    mkdir -m 0700 -- "$MAINTENANCE_PENDING" ||
+        footprint_refuse "previous maintenance outcome is uncertain"
+    sync -f "$ROOT" || footprint_refuse "could not persist maintenance indication"
+}
+
+finish_standalone_maintenance() {
+    [[ -n "$STANDALONE_IMAGE_SOURCE" ]] || return 0
+    assert_no_other_storage_users "$REVIEWED_RUNTIME_ID"
+    # Only reached after all maintenance and evidence writes succeeded.
+    # Flush that filesystem before removing our own empty indication.
+    sync -f "$ROOT" || footprint_refuse "could not persist maintenance outcome"
+    rmdir -- "$MAINTENANCE_PENDING" ||
+        footprint_refuse "maintenance indication changed; retain state"
+    sync -f "$ROOT" || footprint_refuse "could not persist maintenance completion"
+}
+
+footprint_rows() {
+    local path entry contents
+    expected_ids
+    for path in "$APP_ROOT" "$APP_ROOT/$APP_SLUG" "$ROOT"; do
+        if [[ -e "$path" || -L "$path" ]]; then
+            [[ -d "$path" && ! -L "$path" && "$(stat -c '%u' -- "$path")" == "$EUID" ]] ||
+                footprint_refuse "invalid managed root"
+            local mode
+            mode="$(stat -c '%a' -- "$path")" || footprint_refuse "uninspectable managed root mode"
+            (( (8#$mode & 022) == 0 )) || footprint_refuse "managed root is not owner-controlled"
+        fi
+    done
+    [[ ! -e "$MAINTENANCE_PENDING" && ! -L "$MAINTENANCE_PENDING" ]] ||
+        footprint_refuse "previous standalone maintenance outcome is uncertain"
+    footprint_owned_dir "$DATA" "$EXPECTED_UID" "$EXPECTED_GID"
+    footprint_owned_dir "$BACKUPS" "$EXPECTED_UID" "$EXPECTED_GID"
+    local state=existing
+    if [[ "$FIRST_INSTALL" == true ]]; then
+        state=fresh
+        if [[ -e "$ROOT" ]]; then
+            state=empty-reservation-dirs
+            # Include hidden entries and dangling symlinks. Permit only the
+            # two empty expected directories left by an interrupted pull.
+            for entry in "$ROOT"/* "$ROOT"/.[!.]* "$ROOT"/..?*; do
+                [[ -e "$entry" || -L "$entry" ]] || continue
+                [[ "$entry" == "$DATA" || "$entry" == "$BACKUPS" ]] ||
+                    footprint_refuse "unexpected first-install root entry"
+            done
+            for path in "$DATA" "$BACKUPS"; do
+                if [[ -d "$path" ]]; then
+                    contents="$(find "$path" -mindepth 1 -maxdepth 1 -printf x -quit)" ||
+                        footprint_refuse "uninspectable unreserved storage"
+                    [[ -z "$contents" ]] || footprint_refuse "nonempty unreserved storage"
+                fi
+            done
+        fi
+    else
+        assert_marker "$MARKER" "$EXPECTED_RESERVATION_SHA"
+        verify_reserved_dirs
+        [[ -f "$DATA/$DATABASE_FILE" && ! -L "$DATA/$DATABASE_FILE" ]] ||
+            footprint_refuse "reserved database missing"
+    fi
+    printf '%s\n' "$state"
+    # Do not hash database content, size, or timestamps: normal writes are
+    # permitted until the existing migration contract quiesces the runtime.
+    for path in "$APP_ROOT" "$APP_ROOT/$APP_SLUG" "$ROOT" "$DATA" "$BACKUPS" "$MARKER" "$ROOT/deployment.env"; do
+        footprint_metadata "$path" || exit 48
+    done
+    for path in "$DATA/$DATABASE_FILE" "$DATA/$DATABASE_FILE-journal" "$DATA/$DATABASE_FILE-wal" "$DATA/$DATABASE_FILE-shm"; do
+        footprint_file "$path" "$EXPECTED_UID" "$EXPECTED_GID"
+        footprint_metadata "$path" || exit 48
+    done
+    if [[ -e "$MARKER" ]]; then sha256sum -- "$MARKER" || exit 48; fi
+    if [[ -d "$BACKUPS" ]]; then
+        find "$BACKUPS" -maxdepth 1 -type f -printf '.' | wc -c || exit 48
+    fi
+    if [[ -e "$ROOT/deployment.env" ]]; then
+        local current release expected_image observed_runtime runtime_id runtime_image runtime_status
+        [[ -f "$ROOT/deployment.env" && ! -L "$ROOT/deployment.env" ]] || footprint_refuse "invalid runtime metadata"
+        [[ "$(meta_value "$ROOT/deployment.env" OWNER_REPO)" == "$OWNER" &&
+           "$(meta_value "$ROOT/deployment.env" ENVIRONMENT)" == "$ENVIRONMENT" &&
+           "$(meta_value "$ROOT/deployment.env" APP_SLUG)" == "$APP_SLUG" ]] ||
+            footprint_refuse "runtime ownership mismatch"
+        current="$(meta_value "$ROOT/deployment.env" CURRENT_RELEASE)" || exit 48
+        [[ "$current" =~ ^sha256-[0-9a-f]{64}-[0-9a-f]{16}$ ]] || footprint_refuse "invalid release identity"
+        release="$ROOT/releases/$current/release.env"
+        [[ -d "$ROOT/releases" && ! -L "$ROOT/releases" &&
+           -d "$ROOT/releases/$current" && ! -L "$ROOT/releases/$current" &&
+           -f "$release" && ! -L "$release" ]] || footprint_refuse "invalid release record"
+        [[ "$(meta_value "$release" OWNER_REPO)" == "$OWNER" &&
+           "$(meta_value "$release" ENVIRONMENT)" == "$ENVIRONMENT" &&
+           "$(meta_value "$release" APP_SLUG)" == "$APP_SLUG" ]] ||
+            footprint_refuse "release ownership mismatch"
+        sha256sum -- "$ROOT/deployment.env" "$release" || exit 48
+        local container_name recorded_image listed actual_id actual_name
+        container_name="$(meta_value "$release" CONTAINER_NAME)"
+        recorded_image="$(meta_value "$release" IMAGE)"
+        [[ "$container_name" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$ ]] ||
+            footprint_refuse "invalid recorded container name"
+        valid_image "$recorded_image" || footprint_refuse "invalid recorded release image"
+        [[ "$(meta_value "$release" RUN_AS)" == "$RUN_AS" &&
+           "$(meta_value "$release" PERSISTENCE_MODE)" == directory ]] ||
+            footprint_refuse "runtime persistence mismatch"
+        # A removed container is legitimate after a failed application rollout.
+        # Distinguish confirmed absence from an unavailable Docker inspection.
+        listed="$(docker ps -a --no-trunc --format '{{.ID}} {{.Names}}' 2>/dev/null)" ||
+            footprint_refuse "managed runtime inventory unavailable"
+        runtime_id="$(printf '%s\n' "$listed" | awk -v name="$container_name" '$2 == name {print $1}')"
+        if [[ -z "$runtime_id" ]]; then
+            assert_no_other_storage_users none
+            printf 'none none absent\n'
+            return 0
+        fi
+        [[ "$runtime_id" =~ ^[0-9a-f]{64}$ ]] || footprint_refuse "ambiguous runtime identity"
+        expected_image="$(meta_value "$release" RUNTIME_IMAGE_ID)"
+        if [[ -z "$expected_image" ]]; then
+            expected_image="$(docker image inspect --format '{{.Id}}' "$recorded_image" 2>/dev/null)" ||
+                footprint_refuse "legacy runtime image identity unavailable"
+        fi
+        valid_image_id "$expected_image" || footprint_refuse "invalid recorded runtime image ID"
+        observed_runtime="$(docker inspect --format '{{.Id}} {{.Name}} {{.Image}} {{.State.Status}}' "$runtime_id" 2>/dev/null)" ||
+            footprint_refuse "managed runtime identity unavailable"
+        read -r actual_id actual_name runtime_image runtime_status <<< "$observed_runtime"
+        [[ "$actual_id" == "$runtime_id" && "$actual_name" == "/$container_name" &&
+           "$runtime_image" == "$expected_image" && "$runtime_status" =~ ^(running|exited|created|dead)$ ]] ||
+            footprint_refuse "runtime identity or state mismatch"
+        assert_no_other_storage_users "$runtime_id"
+        printf '%s\n' "$runtime_id $runtime_image $runtime_status"
+    else
+        assert_no_other_storage_users none
+        printf 'none none absent\n'
+    fi
+}
+
+inspect_footprint() {
+    local rows state fingerprint runtime_id runtime_image runtime_status
+    rows="$(footprint_rows)" || exit 48
+    state="$(printf '%s\n' "$rows" | head -n 1)" || exit 48
+    fingerprint="$(printf '%s\n' "$rows" | sha256sum)" || exit 48
+    read -r runtime_id runtime_image runtime_status <<< "$(printf '%s\n' "$rows" | tail -n 1)"
+    printf 'FOOTPRINT\t%s\t%s\t%s\n' "$state" "${fingerprint%% *}" "$runtime_status"
+}
+
+assert_reviewed_footprint() {
+    [[ -n "$STANDALONE_IMAGE_SOURCE" ]] || return 0
+    local rows fingerprint runtime_image runtime_status
+    rows="$(footprint_rows)" || exit 48
+    fingerprint="$(printf '%s\n' "$rows" | sha256sum)" || exit 48
+    [[ "${fingerprint%% *}" == "$REVIEWED_FOOTPRINT_SHA" ]] ||
+        footprint_refuse "changed since reviewed plan"
+    read -r REVIEWED_RUNTIME_ID runtime_image runtime_status <<< "$(printf '%s\n' "$rows" | tail -n 1)"
+    MANAGED_RUNNING=false
+    if [[ "$runtime_status" == running ]]; then MANAGED_RUNNING=true; fi
+}
+
 prepare_image() {
     [[ "$ACTION" == prepare-image && -z "$PREPARED_IMAGE_ID" && -n "$PUBLIC_LABEL_KEYS_B64" ]] || {
         echo "Image preparation requires a held lock and public label selection." >&2; exit 49;
@@ -339,6 +594,35 @@ prepare_image() {
 }
 
 select_execution_image() {
+    if [[ -n "${STANDALONE_IMAGE_SOURCE:-}" ]]; then
+        [[ -z "$HELD_LOCK_FD" && -z "$PREPARED_IMAGE_ID" &&
+           ( "$ACTION" == migrate || "$ACTION" == rollback-check ) ]] || {
+            echo "Standalone SQLite image binding requires the ordinary app lock." >&2; exit 49;
+        }
+        local resolved
+        if [[ "$STANDALONE_IMAGE_SOURCE" == workstation ]]; then
+            valid_image_id "$WORKSTATION_IMAGE_ID" || exit 49
+            resolved="$(docker image inspect --format '{{.Id}}' "$WORKSTATION_IMAGE_ID" 2>/dev/null)" || {
+                echo "Reviewed workstation image is no longer present." >&2; exit 49;
+            }
+            [[ "$resolved" == "$WORKSTATION_IMAGE_ID" ]] || {
+                echo "Reviewed workstation image binding changed." >&2; exit 49;
+            }
+        elif [[ "$STANDALONE_IMAGE_SOURCE" == remote-registry ]]; then
+            docker pull "$IMAGE" >/dev/null 2>&1 || {
+                echo "Exact immutable SQLite image pull failed." >&2; exit 49;
+            }
+            resolved="$(docker image inspect --format '{{.Id}}' "$IMAGE" 2>/dev/null)" || {
+                echo "Pulled SQLite image is not inspectable." >&2; exit 49;
+            }
+            valid_image_id "$resolved" || exit 49
+        else
+            echo "Unsupported standalone SQLite image source." >&2; exit 49
+        fi
+        EXECUTION_IMAGE="$resolved"
+        printf 'SQLite maintenance image ID: %s\n' "$EXECUTION_IMAGE"
+        return 0
+    fi
     if [[ -z "$PREPARED_IMAGE_ID" ]]; then
         docker pull "$IMAGE" >/dev/null
         EXECUTION_IMAGE="$IMAGE"
@@ -361,9 +645,10 @@ select_execution_image() {
 
 operate() {
     decode_spec
-    configure_registry_auth
+    if [[ "$STANDALONE_IMAGE_SOURCE" != workstation ]]; then configure_registry_auth; fi
     set_paths
     acquire_operation_lock
+    assert_reviewed_footprint
 
     local db="$DATA/$DATABASE_FILE" stamp backup_name source_real source_parent
     managed_runtime_info "$ROOT"
@@ -411,22 +696,33 @@ operate() {
             if [[ "$FIRST_INSTALL" == true ]]; then
                 [[ "$EXPECTED_RESERVATION_SHA" == "NONE" && ! -e "$MARKER" ]] || { echo "First-install SQLite destination was reserved after planning." >&2; exit 47; }
                 [[ ! -e "$ROOT/deployment.env" && ! -e "$db" ]] || { echo "First-install SQLite migration requires no runtime state or database." >&2; exit 49; }
-                create_reserved_dirs
                 select_execution_image
+                assert_reviewed_footprint
+                create_reserved_dirs
+                begin_standalone_maintenance
                 run_migrate "$DATA"
                 run_check "$DATA"
                 write_marker "$MARKER"
                 record_evidence "$ROOT" migrate migrated-first-install ""
+                finish_standalone_maintenance
                 printf 'SQLite first-install migration completed and verified.\n'
             else
                 assert_marker "$MARKER" "$EXPECTED_RESERVATION_SHA"
                 verify_reserved_dirs
                 [[ -f "$db" && ! -L "$db" ]] || { echo "SQLite migration requires the reserved database file." >&2; exit 49; }
                 select_execution_image
+                assert_reviewed_footprint
                 stamp="$(date -u +'%Y%m%dT%H%M%SZ')"
                 backup_name="pre-migrate-$stamp-$DATABASE_FILE"
+                begin_standalone_maintenance
                 run_backup "$DATA" "$BACKUPS" "$backup_name"
-                if [[ "$MANAGED_RUNNING" == true ]]; then docker stop "$MANAGED_CONTAINER" >/dev/null; fi
+                if [[ "$MANAGED_RUNNING" == true ]]; then
+                    if [[ -n "$STANDALONE_IMAGE_SOURCE" ]]; then
+                        docker stop "$REVIEWED_RUNTIME_ID" >/dev/null
+                    else
+                        docker stop "$MANAGED_CONTAINER" >/dev/null
+                    fi
+                fi
                 if ! run_migrate "$DATA"; then
                     record_evidence "$ROOT" migrate failed "$backup_name"
                     echo "SQLite migration failed; verified pre-migration database backup is retained and managed runtime remains stopped." >&2
@@ -434,6 +730,7 @@ operate() {
                 fi
                 run_check "$DATA"
                 record_evidence "$ROOT" migrate migrated "$backup_name"
+                finish_standalone_maintenance
                 printf 'SQLite migration completed; verified pre-migration database backup: %s\n' "$BACKUPS/$backup_name"
             fi
             ;;
@@ -442,8 +739,11 @@ operate() {
             verify_reserved_dirs
             [[ -f "$db" && ! -L "$db" ]] || { echo "SQLite rollback check requires the reserved database file." >&2; exit 49; }
             select_execution_image
+            assert_reviewed_footprint
+            begin_standalone_maintenance
             run_check "$DATA"
             record_evidence "$ROOT" rollback-check compatible ""
+            finish_standalone_maintenance
             printf 'SQLite rollback compatibility check passed for image %s.\n' "$IMAGE"
             ;;
         *) echo "Unsupported SQLite adapter action: $ACTION" >&2; exit 2 ;;
@@ -452,6 +752,7 @@ operate() {
 
 case "$ACTION" in
     inventory) inventory ;;
+    inspect-footprint) decode_spec; set_paths; inspect_footprint ;;
     import|backup|migrate|rollback-check|prepare-image) operate ;;
     *) echo "Unsupported SQLite adapter action: $ACTION" >&2; exit 2 ;;
 esac

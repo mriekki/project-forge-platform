@@ -35,6 +35,7 @@ public static class ProjectForgeAuthRuntimeExtensions
     private const string InviteStateKey = "pf-invite-token";
     private const string LocalAdminStateKey = "pf-local-admin-attempt";
     private sealed record LocalKeyAdmission(DateTimeOffset ExpiresAt);
+    private sealed record LocalCaptureAdmission;
     public const string CallbackPath = "/signin-pf-google";
 
     // A Docker secret may be mounted as a file rather than placed in an
@@ -86,6 +87,18 @@ public static class ProjectForgeAuthRuntimeExtensions
         return AddLocalProjectAuth(services, configuration, null, policy);
     }
 
+    /// <summary>Register only the protected local first-administrator capture host.</summary>
+    public static IServiceCollection AddProjectForgeLocalAuthCapture(
+        this IServiceCollection services, IConfiguration configuration, ProjectAuthLocalLifecycle lease)
+    {
+        ArgumentNullException.ThrowIfNull(lease);
+        lease.ValidateCaptureRegistration(configuration);
+        AddProjectAuth(services, configuration, null, captureOnly: true);
+        services.AddSingleton(new LocalCaptureAdmission());
+        services.AddSingleton(new ProjectAuthLocalAdministrator(configuration));
+        return services;
+    }
+
     private static IServiceCollection AddLocalProjectAuth(
         IServiceCollection services, IConfiguration configuration,
         ProjectInvitationParticipant? participant, ProjectAuthApplicationPolicy? policy = null)
@@ -118,7 +131,8 @@ public static class ProjectForgeAuthRuntimeExtensions
 
     private static IServiceCollection AddProjectAuth(
         IServiceCollection services, IConfiguration configuration,
-        ProjectInvitationParticipant? participant, ProjectAuthApplicationPolicy? policy = null)
+        ProjectInvitationParticipant? participant, ProjectAuthApplicationPolicy? policy = null,
+        bool captureOnly = false)
     {
         var path = configuration["ProjectForge:Authentication:DbPath"];
         var clientId = configuration["ProjectForge:Authentication:Google:ClientId"];
@@ -160,7 +174,10 @@ public static class ProjectForgeAuthRuntimeExtensions
             configuration.GetValue<bool>("ProjectForge:Authentication:Passkeys:Enabled")))
             throw new InvalidOperationException("Incomplete or incompatible local Auth persistence selection.");
         if (local)
+        {
             ProjectAuthLocalKeyRing.RequireLocalIdentity(localId!, origin);
+            if (!captureOnly) ProjectAuthLocalAdministrator.VerifyNormalRegistration(configuration, policy);
+        }
         var passkeysEnabled = configuration.GetValue<bool>("ProjectForge:Authentication:Passkeys:Enabled");
         if (policy is not null && recovery is null && passkeysEnabled)
             throw new InvalidOperationException("Passkeys are not supported on application-policy enrolled stores.");
@@ -176,7 +193,7 @@ public static class ProjectForgeAuthRuntimeExtensions
         }
         else if (local)
         {
-            store = ProjectAuthStore.OpenExistingLocalStore(path, localId!);
+            store = ProjectAuthStore.OpenLocalStore(path, localId!, allowProtectedLocal: captureOnly);
             store.ValidateServingPolicy();
         }
         else
@@ -373,10 +390,19 @@ public static class ProjectForgeAuthRuntimeExtensions
                                 try { captured = localAdmin.CaptureVerifiedIdentity(attempt, google, time); }
                                 catch (Exception ex) when (ex is IOException or InvalidOperationException
                                     or UnauthorizedAccessException or System.Text.Json.JsonException
-                                    or Microsoft.Data.Sqlite.SqliteException) { }
+                                    or Microsoft.Data.Sqlite.SqliteException)
+                                {
+                                    LogAdmissionFailure(context.HttpContext);
+                                }
                             }
                             context.HandleResponse();
                             context.Response.Redirect(captured ? "/local-admin" : "/?auth=unavailable");
+                            return Task.CompletedTask;
+                        }
+                        if (context.HttpContext.RequestServices.GetService<LocalCaptureAdmission>() is not null)
+                        {
+                            context.HandleResponse();
+                            context.Response.Redirect("/?auth=unavailable");
                             return Task.CompletedTask;
                         }
                         string? invitation = null;
@@ -487,6 +513,7 @@ public static class ProjectForgeAuthRuntimeExtensions
             recovery is null)
             throw new InvalidOperationException("Protected Auth recovery gate not registered.");
         var localKeys = app.ApplicationServices.GetService<LocalKeyAdmission>();
+        var capture = app.ApplicationServices.GetService<LocalCaptureAdmission>() is not null;
         if ((configuration["ProjectForge:Authentication:LocalStoreId"] is not null ||
             configuration["ProjectForge:Authentication:LocalKeyRingProof"] is not null ||
             configuration["ProjectForge:Authentication:LocalKeyRingProofFile"] is not null) &&
@@ -516,6 +543,13 @@ public static class ProjectForgeAuthRuntimeExtensions
             {
                 context.Response.Headers.CacheControl = "no-store";
                 context.Response.StatusCode = StatusCodes.Status503ServiceUnavailable;
+                return;
+            }
+            if (capture && (context.Request.PathBase.HasValue ||
+                context.Request.Path != "/health" && context.Request.Path != "/local-admin" &&
+                context.Request.Path != "/api/auth/local-admin" && context.Request.Path != CallbackPath))
+            {
+                context.Response.StatusCode = StatusCodes.Status404NotFound;
                 return;
             }
             // WebAuthn JSON envelopes contain bounded keys and authenticator
@@ -549,6 +583,7 @@ public static class ProjectForgeAuthRuntimeExtensions
     public static IEndpointRouteBuilder MapProjectForgeAuth(
         this IEndpointRouteBuilder endpoints)
     {
+        var capture = endpoints.ServiceProvider.GetService<LocalCaptureAdmission>() is not null;
         // Liveness only. The application's strict origin/physical-peer guard
         // runs BEFORE endpoint routing, so even health cannot be reached by
         // a direct/forged host request. Do not use this as restore readiness.
@@ -557,7 +592,7 @@ public static class ProjectForgeAuthRuntimeExtensions
                 ? Results.Ok(new { status = "healthy" })
                 : Results.StatusCode(StatusCodes.Status503ServiceUnavailable));
 
-        endpoints.MapGet("/api/auth/google", (HttpContext http) =>
+        if (!capture) endpoints.MapGet("/api/auth/google", (HttpContext http) =>
         {
             if (!http.Request.IsHttps) return Results.BadRequest();
             return Results.Challenge(new AuthenticationProperties
@@ -602,6 +637,8 @@ public static class ProjectForgeAuthRuntimeExtensions
                 return Results.Challenge(props, [GoogleScheme]);
             });
         }
+
+        if (capture) return endpoints;
 
         endpoints.MapGet("/api/auth/csrf", (HttpContext http, IAntiforgery antiforgery) =>
         {

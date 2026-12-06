@@ -1,6 +1,7 @@
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using Microsoft.Extensions.Configuration;
 
 namespace ProjectForge.Auth.Runtime;
@@ -14,27 +15,34 @@ namespace ProjectForge.Auth.Runtime;
 public sealed class ProjectAuthLocalAdministrator
 {
     private const string Prefix = "ProjectForge:Authentication:";
+    private const string SetupFile = "enrollment-setup.json";
     private static readonly Uri Origin = new("https://localhost/");
     private const UnixFileMode PrivateFile = UnixFileMode.UserRead | UnixFileMode.UserWrite;
     private readonly string _id, _client, _db, _keys, _proof, _control, _lock, _state;
     private readonly IConfiguration _config;
+    private readonly ProjectAuthLocalLifecycle.SetupScope _scope;
     private readonly uint _uid;
 
     private sealed record Pending(string StoreId, string ClientId, string Origin,
         string Phase, string ChallengeHash, string Attempt, long Expires,
-        VerifiedGoogleIdentity? Identity);
+        VerifiedGoogleIdentity? Identity,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? SetupSchema = null,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? CaptureId = null,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] Guid? PolicyBinding = null,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] int? PolicyVersion = null);
 
     public ProjectAuthLocalAdministrator(IConfiguration config)
     {
         if (!OperatingSystem.IsLinux() || (_uid = ProjectAuthRecoveryAdmission.EffectiveUid()) == 0)
             throw new InvalidOperationException("Local administrator authorization requires a nonroot Linux owner.");
         _config = config;
-        _id = config[Prefix + "LocalStoreId"] ?? "";
-        _client = config[Prefix + "Google:ClientId"] ?? "";
-        _db = config[Prefix + "DbPath"] ?? "";
-        _keys = config[Prefix + "DataProtectionKeysPath"] ?? "";
-        _proof = config[Prefix + "LocalKeyRingProofFile"] ?? "";
-        if (!Uri.TryCreate(config[Prefix + "PublicOrigin"], UriKind.Absolute, out var origin) ||
+        _scope = ProjectAuthLocalLifecycle.SetupScope.From(config);
+        _id = _scope.StoreId ?? "";
+        _client = _scope.ClientId ?? "";
+        _db = _scope.DatabasePath ?? "";
+        _keys = _scope.KeysPath ?? "";
+        _proof = _scope.ProofPath ?? "";
+        if (!Uri.TryCreate(_scope.Origin, UriKind.Absolute, out var origin) ||
             string.IsNullOrWhiteSpace(_client) || _client.Length > 1024 ||
             !Path.IsPathFullyQualified(_db) || !Path.IsPathFullyQualified(_keys) ||
             !Path.IsPathFullyQualified(_proof) ||
@@ -92,27 +100,59 @@ public sealed class ProjectAuthLocalAdministrator
     internal static IDisposable AcquireMaintenanceFence(IConfiguration config) =>
         new ProjectAuthLocalAdministrator(config).Acquire();
 
-    private ProjectAuthStore Store() => ProjectAuthStore.OpenExistingLocalStore(_db, _id);
+    private ProjectAuthStore Store(bool setup = false) => ProjectAuthStore.OpenLocalStore(_db, _id, setup);
 
-    private Pending? Read()
+    internal static void VerifyNormalRegistration(IConfiguration config, ProjectAuthApplicationPolicy? policy)
     {
-        if (!File.Exists(_state) && new FileInfo(_state).LinkTarget is null)
+        var scope = ProjectAuthLocalLifecycle.SetupScope.From(config);
+        ProjectAuthLocalLifecycle.RefuseSidecars(scope.DatabasePath!);
+        var protectedIdentity = ProjectAuthStore.HasProtectedLocalIdentity(scope.DatabasePath!, scope.StoreId!);
+        if (protectedIdentity != ProjectAuthLocalLifecycle.HasSetupFence(config))
+            throw new InvalidOperationException("Protected Auth setup requires the exact runtime fence and store identity.");
+        if (protectedIdentity)
+        {
+            new ProjectAuthLocalAdministrator(config).VerifyCompletedSetup(policy);
+            return;
+        }
+        if (HasSetupRecord(config))
+            throw new InvalidOperationException("Protected Auth setup record has no matching runtime fence.");
+    }
+
+    internal static bool HasSetupRecord(IConfiguration config)
+    {
+        var proof = config[Prefix + "LocalKeyRingProofFile"];
+        return proof is not null && Path.IsPathFullyQualified(proof) &&
+            Present(Path.Combine(Path.GetDirectoryName(proof)!, SetupFile));
+    }
+
+    private static bool Present(string path) => File.Exists(path) || Directory.Exists(path) ||
+        new FileInfo(path).LinkTarget is not null;
+
+    private string StatePath(bool setup) => setup ? Path.Combine(_control, SetupFile) : _state;
+
+    private Pending? Read(bool setup = false)
+    {
+        var path = StatePath(setup);
+        if (!Present(path))
+        {
+            if (setup) throw new InvalidOperationException("Protected Auth setup record is missing.");
             return null;
-        _ = RequirePrivate(_state, false);
-        if (new FileInfo(_state).Length is < 1 or > 16384)
+        }
+        _ = RequirePrivate(path, false);
+        if (new FileInfo(path).Length is < 1 or > 16384)
             throw new InvalidOperationException("Local administrator authorization state invalid.");
-        var value = JsonSerializer.Deserialize<Pending>(File.ReadAllBytes(_state));
+        var value = JsonSerializer.Deserialize<Pending>(File.ReadAllBytes(path));
         if (value is null || value.StoreId != _id || value.ClientId != _client ||
-            value.Origin != Origin.AbsoluteUri)
+            value.Origin != Origin.AbsoluteUri || setup != (value.SetupSchema is not null))
             throw new InvalidOperationException("Local administrator authorization scope differs.");
         return value;
     }
 
-    private void Save(Pending value)
+    private void Save(Pending value, bool setup = false, bool fresh = false)
     {
         if (!OperatingSystem.IsLinux()) throw new InvalidOperationException("Linux required.");
-        if (File.Exists(_state) || new FileInfo(_state).LinkTarget is not null)
-            _ = RequirePrivate(_state, false);
+        var path = StatePath(setup);
+        if (Present(path)) _ = RequirePrivate(path, false);
         var temporary = Path.Combine(_control, ".admin-" + Guid.NewGuid().ToString("N"));
         using (var stream = new FileStream(temporary, new FileStreamOptions
         {
@@ -123,7 +163,8 @@ public sealed class ProjectAuthLocalAdministrator
             JsonSerializer.Serialize(stream, value);
             stream.Flush(flushToDisk: true);
         }
-        File.Move(temporary, _state, overwrite: true);
+        File.Move(temporary, path, overwrite: !fresh);
+        if (setup) ProjectAuthLocalLifecycle.SyncDirectory(_control);
     }
 
     private static string Hash(string challenge) =>
@@ -136,11 +177,77 @@ public sealed class ProjectAuthLocalAdministrator
         pending is not null && pending.Phase == phase &&
         pending.Expires > now.ToUnixTimeSeconds() &&
         pending.Expires <= now.AddMinutes(10).ToUnixTimeSeconds() &&
-        !Store().HasAnyAccounts();
+        !Store(pending.SetupSchema is not null).HasAnyAccounts();
 
     private void VerifyLocalProof() =>
         ProjectAuthLocalKeyRing.VerifyExisting(_keys, _id, Origin,
             ProjectAuthLocalKeyRing.ReadProofFile(_proof));
+
+    internal void PrepareSetup()
+    {
+        using var fence = Acquire();
+        var schema = ProjectAuthStore.ReadEmptyLocalSetupSchema(_db, _id);
+        Save(new(_id, _client, Origin.AbsoluteUri, "prepared", "", "", 0, null, schema),
+            setup: true, fresh: true);
+    }
+
+    private void RequireFreshSetup(Pending pending)
+    {
+        if (_scope != ProjectAuthLocalLifecycle.SetupScope.From(_config) ||
+            pending.Phase is not ("prepared" or "armed" or "challenged" or "captured") ||
+            pending.PolicyBinding is not null || pending.PolicyVersion is not null ||
+            ProjectAuthStore.ReadEmptyLocalSetupSchema(_db, _id) != pending.SetupSchema)
+            throw new InvalidOperationException("Protected Auth setup is not capture-eligible or its fresh schema changed.");
+        VerifyLocalProof();
+    }
+
+    internal void VerifyCaptureSetup() => RequireFreshSetup(Read(setup: true)!);
+
+    internal void VerifyCompletedSetup(ProjectAuthApplicationPolicy? policy)
+    {
+        var pending = Read(setup: true)!;
+        if (policy is null || pending.Phase != "enrolled" || pending.PolicyBinding != policy.BindingId ||
+            pending.PolicyVersion != policy.Version)
+            throw new InvalidOperationException("Protected local Auth requires completed setup and the exact enrolled policy.");
+    }
+
+    /// <summary>
+    /// Verify completed setup from separate read-only data and control mounts.
+    /// The caller must establish stopped custody; verification never grants it.
+    /// </summary>
+    public static void VerifyEnrolledSetup(IConfiguration configuration, ProjectAuthApplicationPolicy policy)
+    {
+        ProjectAuthStore.ValidateApplicationPolicy(policy);
+        var setup = new ProjectAuthLocalAdministrator(configuration);
+        static void RequireRoot(string path)
+        {
+            for (DirectoryInfo? current = new(path); current is not null; current = current.Parent)
+                if (!current.Exists || current.LinkTarget is not null)
+                    throw new InvalidOperationException("Local Auth verification requires unlinked roots.");
+        }
+        var data = Path.GetDirectoryName(setup._db)!;
+        if (setup._db != Path.Combine(data, "project.sqlite") ||
+            setup._keys != Path.Combine(data, "keys") ||
+            setup._control.StartsWith(data + "/", StringComparison.Ordinal) ||
+            data.StartsWith(setup._control + "/", StringComparison.Ordinal))
+            throw new InvalidOperationException("Local Auth verification requires separate exact data and control roots.");
+        RequireRoot(data);
+        RequireRoot(setup._control);
+        var dataRoot = setup.RequirePrivate(data, true);
+        var controlRoot = setup.RequirePrivate(setup._control, true);
+        if (dataRoot == controlRoot)
+            throw new InvalidOperationException("Local Auth verification requires separate data and control roots.");
+        _ = setup.RequirePrivate(setup._db, false);
+        _ = setup.RequirePrivate(Path.Combine(data, "runtime.lock"), false);
+        _ = setup.RequirePrivate(setup._proof, false);
+        ProjectAuthLocalLifecycle.RefuseSidecars(setup._db);
+        if (!ProjectAuthLocalLifecycle.HasSetupFence(configuration) ||
+            !ProjectAuthStore.HasProtectedLocalIdentity(setup._db, setup._id))
+            throw new InvalidOperationException("Protected Auth setup identity does not match its runtime fence.");
+        setup.VerifyCompletedSetup(policy);
+        setup.VerifyLocalProof();
+        _ = ProjectAuthStore.OpenWithApplicationPolicy(setup._db, policy, setup._id);
+    }
 
     /// <summary>Call only from the explicitly invoked local operator command.</summary>
     public string Arm(DateTimeOffset now)
@@ -149,12 +256,22 @@ public sealed class ProjectAuthLocalAdministrator
         using var lease = Acquire();
         custody.RevalidateAdministrator();
         VerifyLocalProof();
-        _ = Read(); // refuse foreign/corrupt evidence rather than rearm it
-        if (Store().HasAnyAccounts())
+        var setup = custody.ProtectedSetup;
+        var previous = Read(setup);
+        if (setup)
+        {
+            custody.RequireCaptureAdministrator(_scope);
+            RequireFreshSetup(previous!);
+            if (previous!.Phase != "prepared" && previous.Expires > now.ToUnixTimeSeconds())
+                throw new InvalidOperationException("Protected Auth setup already has a live attempt.");
+        }
+        else if (Present(StatePath(setup: true)))
+            throw new InvalidOperationException("Protected Auth setup record has no matching runtime fence.");
+        if (Store(setup).HasAnyAccounts())
             throw new InvalidOperationException("First administrator already provisioned.");
         var challenge = Convert.ToHexString(RandomNumberGenerator.GetBytes(32)).ToLowerInvariant();
         Save(new Pending(_id, _client, Origin.AbsoluteUri, "armed", Hash(challenge), "",
-            now.AddMinutes(10).ToUnixTimeSeconds(), null));
+            now.AddMinutes(10).ToUnixTimeSeconds(), null, previous?.SetupSchema), setup);
         return challenge;
     }
 
@@ -165,11 +282,14 @@ public sealed class ProjectAuthLocalAdministrator
         using var custody = ProjectAuthLocalLifecycle.AcquireAdministrator(_config);
         using var lease = Acquire();
         custody.RevalidateAdministrator();
-        var pending = Read();
+        var setup = custody.ProtectedSetup;
+        if (setup) custody.RequireCaptureAdministrator(_scope);
+        var pending = Read(setup);
+        if (setup) RequireFreshSetup(pending!);
         if (!Live(pending, "armed", now) || pending!.ChallengeHash != Hash(challenge))
             return null;
         var attempt = Convert.ToHexString(RandomNumberGenerator.GetBytes(32)).ToLowerInvariant();
-        Save(pending with { Phase = "challenged", ChallengeHash = "", Attempt = attempt });
+        Save(pending with { Phase = "challenged", ChallengeHash = "", Attempt = attempt }, setup);
         return attempt;
     }
 
@@ -185,10 +305,69 @@ public sealed class ProjectAuthLocalAdministrator
         using var custody = ProjectAuthLocalLifecycle.AcquireAdministrator(_config);
         using var lease = Acquire();
         custody.RevalidateAdministrator();
-        var pending = Read();
+        var setup = custody.ProtectedSetup;
+        if (setup) custody.RequireCaptureAdministrator(_scope);
+        var pending = Read(setup);
+        if (setup) RequireFreshSetup(pending!);
         if (!Live(pending, "challenged", now) || pending!.Attempt != attempt)
             return false;
-        Save(pending with { Phase = "captured", Attempt = "", Identity = identity });
+        Save(pending with { Phase = "captured", Attempt = "", Identity = identity,
+            CaptureId = setup ? Guid.NewGuid().ToString("N") : null }, setup);
+        return true;
+    }
+
+    /// <summary>Get the opaque selection for the captured setup identity; it is not authorization.</summary>
+    public string? GetSetupCaptureId(DateTimeOffset now)
+    {
+        using var custody = ProjectAuthLocalLifecycle.AcquireAdministrator(_config);
+        using var fence = Acquire();
+        custody.RevalidateAdministrator();
+        if (!custody.ProtectedSetup)
+            throw new InvalidOperationException("Protected local Auth setup is required.");
+        var pending = Read(setup: true)!;
+        if (pending.Phase != "captured") return null;
+        RequireFreshSetup(pending);
+        return Live(pending, "captured", now) && pending.Identity is not null ? pending.CaptureId : null;
+    }
+
+    /// <summary>Consume only the selected verified capture under stopped maintenance custody.</summary>
+    public bool ConfirmAndEnroll(ProjectAuthLocalLifecycle maintenance, ProjectAuthApplicationPolicy policy,
+        string expectedCaptureId, ProjectAuthApplicationSchemaProvisioner provision,
+        Func<VerifiedGoogleIdentity, bool> humanConfirm, Func<DateTimeOffset> clock)
+    {
+        ArgumentNullException.ThrowIfNull(maintenance);
+        ArgumentNullException.ThrowIfNull(provision);
+        ArgumentNullException.ThrowIfNull(humanConfirm);
+        ArgumentNullException.ThrowIfNull(clock);
+        ProjectAuthStore.ValidateApplicationPolicy(policy);
+        if (!Guid.TryParseExact(expectedCaptureId, "N", out var captureId) ||
+            captureId == Guid.Empty || captureId.ToString("N") != expectedCaptureId)
+            return false;
+        maintenance.RequireStoppedSetup(_scope);
+        if (!maintenance.ProtectedSetup)
+            throw new InvalidOperationException("Protected local Auth setup is required.");
+        using var fence = Acquire();
+        var pending = Read(setup: true)!;
+        if (pending.Phase != "captured" || pending.CaptureId != expectedCaptureId || pending.Identity is null)
+            return false;
+        RequireFreshSetup(pending);
+        if (!Live(pending, "captured", clock()) || !humanConfirm(pending.Identity)) return false;
+        var now = clock();
+        maintenance.RequireStoppedSetup(_scope);
+        if (Read(setup: true) != pending || !Live(pending, "captured", now)) return false;
+        RequireFreshSetup(pending);
+        var spent = pending with { Phase = "spent", Identity = null, CaptureId = null,
+            Attempt = "", ChallengeHash = "" };
+        Save(spent, setup: true);
+        var identity = pending.Identity;
+        Store(setup: true).BootstrapAdministrator(identity.Issuer, identity.Subject, identity.Email, now);
+        _ = ProjectAuthStore.EnrollLocalApplicationPolicy(_db, _id, policy,
+            identity.Issuer, identity.Subject, provision);
+        maintenance.RequireStoppedSetup(_scope);
+        VerifyLocalProof();
+        _ = ProjectAuthStore.OpenWithApplicationPolicy(_db, policy, _id);
+        Save(spent with { Phase = "enrolled", PolicyBinding = policy.BindingId, PolicyVersion = policy.Version },
+            setup: true);
         return true;
     }
 
@@ -198,6 +377,8 @@ public sealed class ProjectAuthLocalAdministrator
         using var custody = ProjectAuthLocalLifecycle.AcquireAdministrator(_config);
         using var lease = Acquire();
         custody.RevalidateAdministrator();
+        if (custody.ProtectedSetup || Present(StatePath(setup: true)))
+            throw new InvalidOperationException("Protected Auth setup requires stopped application-policy enrollment.");
         VerifyLocalProof();
         var pending = Read();
         if (!Live(pending, "captured", clock()) || pending!.Identity is null)

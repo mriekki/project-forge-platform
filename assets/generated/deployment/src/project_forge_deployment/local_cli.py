@@ -100,6 +100,7 @@ def _add_https_spec(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--runtime-port", type=int, default=8080)
     parser.add_argument("--health-path", default="/api/auth/me")
     parser.add_argument("--run-as", default="1654:1654")
+    parser.add_argument("--enrollment-phase", choices=("capture", "serve"))
     parser.add_argument("--env", action="append", default=[])
     parser.add_argument("--read-only-mount", action="append", default=[], metavar="SOURCE::TARGET")
     parser.add_argument(
@@ -163,6 +164,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="Opt-in WSL2 localhost HTTPS ingress for one Auth Kit workstation application",
     )
     https_actions = https.add_subparsers(dest="https_command", required=True)
+    for action in ("enroll-plan", "enroll-apply"):
+        enrollment = https_actions.add_parser(action, help="Plan or confirm one captured Auth administrator")
+        _add_https_identity(enrollment)
+        enrollment.add_argument("--capture-id", required=True)
+        if action == "enroll-apply":
+            enrollment.add_argument("--plan-sha256", required=True)
+        enrollment.add_argument("--json", action="store_true")
     https_status = https_actions.add_parser("status", help="Inspect local Auth HTTPS resources and trust state")
     _add_https_identity(https_status)
     https_status.add_argument("--json", action="store_true")
@@ -232,6 +240,7 @@ def build_parser() -> argparse.ArgumentParser:
     https_remove.add_argument("--json", action="store_true")
     https_recover = https_actions.add_parser("recover", help="Clean an exact partial or blocked HTTPS lifecycle")
     _add_https_identity(https_recover)
+    https_recover.add_argument("--plan-sha256", help="Reviewed exact stop-only enrollment recovery digest")
     https_recover.add_argument("--json", action="store_true")
     return parser
 
@@ -246,6 +255,18 @@ def _local_https_main(args: argparse.Namespace) -> int:
     }
     if args.https_command == "status":
         _print(local_https_auth.local_https_auth_status_for_identity(**identity), as_json=args.json)
+        return 0
+    owner = {"ownerRepo": args.owner_repo, "appSlug": args.app_slug, "environment": args.environment}
+    if args.https_command in {"enroll-plan", "enroll-apply"}:
+        plan = local_https_auth.plan_local_https_auth_enrollment(owner, args.capture_id)
+        _print(plan, as_json=args.json)
+        if args.https_command == "enroll-plan":
+            return 0
+        if args.plan_sha256 != plan["planSha256"]:
+            raise DeploymentKitError("The reviewed enrollment plan changed.")
+        _confirm(args, local_https_auth.LOCAL_HTTPS_AUTH_ENROLL_WRITE_PHRASE,
+                 f"stop capture and confirm the exact selected Auth administrator for {args.app_slug}")
+        _print(local_https_auth.apply_local_https_auth_enrollment(plan), as_json=args.json)
         return 0
     if args.https_command in {"init-plan", "init-apply", "init-check", "init-reconcile"}:
         maintenance = local_https_auth.normalize_local_https_auth_maintenance_spec(
@@ -386,6 +407,19 @@ def _local_https_main(args: argparse.Namespace) -> int:
         )
         return 0
     if args.https_command == "recover":
+        stop_plan = local_https_auth.plan_local_https_auth_enrollment_stop(owner)
+        if stop_plan is None and args.plan_sha256 is not None:
+            raise DeploymentKitError("The reviewed stop-only digest requires an exact protected enrollment plan.")
+        if stop_plan is not None:
+            _print(stop_plan, as_json=args.json)
+            if args.plan_sha256 is None:
+                return 0
+            if args.plan_sha256 != stop_plan["planSha256"]:
+                raise DeploymentKitError("The reviewed stop-only recovery plan changed.")
+            _confirm(args, local_https_auth.LOCAL_HTTPS_AUTH_RECOVER_PHRASE,
+                     f"stop only the exact interrupted enrollment containers for {args.app_slug}")
+            _print(local_https_auth.apply_local_https_auth_enrollment_stop(stop_plan), as_json=args.json)
+            return 0
         _confirm(
             args,
             local_https_auth.LOCAL_HTTPS_AUTH_RECOVER_PHRASE,
@@ -412,6 +446,7 @@ def _local_https_main(args: argparse.Namespace) -> int:
         environment_variables=_parse_env(args.env),
         read_only_mounts=[_parse_mount(value) for value in args.read_only_mount],
         require_persistence_initialization=args.require_persistence_initialization,
+        enrollment_phase=args.enrollment_phase,
     )
     plan = local_https_auth.plan_local_https_auth(spec)
     plan_view = {key: value for key, value in plan.items() if key not in {"spec", "inventorySnapshot", "materialSnapshot"}}
