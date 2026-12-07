@@ -4,7 +4,7 @@ applyTo: "**"
 
 # Project Forge Local Development Contract
 
-Keep Core stack-neutral and Projects operationally deterministic. Follow `docs/process/LOCAL_DEVELOPMENT_COMMANDS.md` when it exists.
+Keep Core stack-neutral and Projects operationally deterministic. Follow `docs/process/LOCAL_DEVELOPMENT_COMMANDS.md` when it exists, or `docs/project-forge/LOCAL_DEVELOPMENT_COMMANDS.md` in adopted layouts.
 
 A runnable generated recipe establishes the repository-owned developer commands at generation time. For a deliberately deferred scaffold, when an Engineering Enabler or equivalent foundational work item first establishes executable application topology, establish the same contract. Do not require a particular wrapper language or invent placeholder commands before executable topology exists. AI skills invoke these commands; direct execution and editor tasks must work without AI or optional acceleration tools.
 
@@ -25,4 +25,8 @@ Examples include build-system changes, native/container changes, component compo
 
 Prefer the same underlying repository-owned build entry point in CI where practical. Preserve repository-required isolated/disposable test runtimes and databases; never redirect automated tests into mutable developer data merely to reuse the normal developer runtime.
 
+For agent-created disposable validation, distinguish normal Stop/Restart from retirement. Record exact owned resources and intended lifetime; follow the local development contract's Disposable validation resource reconciliation at completion or safe failure before authorized directory removal. Preserve persistence, trust, evidence, primary runtime and other sessions; no global prune, implicit data deletion or new destructive authority. Retain and report uncertain resources.
+
 A failing or stale established build/run command is a Project contract problem. Do not silently bypass it with ecosystem-native inference. Framework-native discovery remains a fallback only while no Project-owned command contract exists yet or when the developer explicitly selects a supported alternative.
+
+When the Developer's next human action is a routine deterministic command and the installed Developer Console supports it, briefly name the exact **Project Forge:** command/sidebar action from the local development contract. If unavailable, use the existing safe task/script/skill. Keep authorized agent execution in the current workflow; do not create extra human handoffs, approval prompts, or routine cost lectures.

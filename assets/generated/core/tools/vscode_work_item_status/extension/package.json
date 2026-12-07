@@ -1,8 +1,8 @@
 {
   "name": "project-forge-work-item-status",
-  "displayName": "Project Forge Work Item Status",
-  "description": "Read-only Project Forge work-item view and Explorer decorations for local documents or GitHub Issues, with review-surface helpers.",
-  "version": "0.4.0",
+  "displayName": "Project Forge",
+  "description": "Native Project Forge Developer Console, work-item status and review-artifact helpers.",
+  "version": "0.5.0",
   "publisher": "project-forge",
   "license": "UNLICENSED",
   "engines": {
@@ -24,7 +24,24 @@
     "workspaceContains:.github/project-forge-workspace.json",
     "onView:projectForge.workItems",
     "onCommand:projectForge.refreshWorkItemStatus",
-    "onCommand:projectForge.workItemDiagnostics"
+    "onCommand:projectForge.workItemDiagnostics",
+    "onView:projectForge.console",
+    "workspaceContains:PROJECT_FORGE_BASELINE.json",
+    "workspaceContains:config/platform-development.json",
+    "onCommand:projectForge.console.build",
+    "onCommand:projectForge.console.run",
+    "onCommand:projectForge.console.stop",
+    "onCommand:projectForge.console.restart",
+    "onCommand:projectForge.console.debug",
+    "onCommand:projectForge.console.test",
+    "onCommand:projectForge.console.status",
+    "onCommand:projectForge.console.setup",
+    "onCommand:projectForge.console.pullLatest",
+    "onCommand:projectForge.console.gitStatus",
+    "onCommand:projectForge.console.ciStatus",
+    "onCommand:projectForge.console.backlog",
+    "onCommand:projectForge.console.refresh",
+    "onCommand:projectForge.console.open"
   ],
   "main": "./extension.js",
   "extensionKind": [
@@ -33,7 +50,7 @@
   "capabilities": {
     "untrustedWorkspaces": {
       "supported": false,
-      "description": "Reads local Git state and optional authenticated GitHub Issue and PR evidence; opens exact workspace-contained review artifacts on explicit commands."
+      "description": "Requires a trusted workspace for explicit repository-owned development actions and read-only work-item evidence."
     }
   },
   "contributes": {
@@ -50,6 +67,75 @@
       {
         "command": "projectForge.workItemDiagnostics",
         "title": "Project Forge: Work Item Diagnostics"
+      },
+      {
+        "command": "projectForge.console.build",
+        "title": "Project Forge: Build",
+        "icon": "$(tools)"
+      },
+      {
+        "command": "projectForge.console.run",
+        "title": "Project Forge: Run",
+        "icon": "$(play)"
+      },
+      {
+        "command": "projectForge.console.stop",
+        "title": "Project Forge: Stop",
+        "icon": "$(debug-stop)"
+      },
+      {
+        "command": "projectForge.console.restart",
+        "title": "Project Forge: Restart",
+        "icon": "$(debug-restart)"
+      },
+      {
+        "command": "projectForge.console.debug",
+        "title": "Project Forge: Debug",
+        "icon": "$(debug-alt)"
+      },
+      {
+        "command": "projectForge.console.test",
+        "title": "Project Forge: Test",
+        "icon": "$(beaker)"
+      },
+      {
+        "command": "projectForge.console.status",
+        "title": "Project Forge: Status",
+        "icon": "$(pulse)"
+      },
+      {
+        "command": "projectForge.console.setup",
+        "title": "Project Forge: Setup",
+        "icon": "$(gear)"
+      },
+      {
+        "command": "projectForge.console.pullLatest",
+        "title": "Project Forge: Pull Latest",
+        "icon": "$(cloud-download)"
+      },
+      {
+        "command": "projectForge.console.gitStatus",
+        "title": "Project Forge: Git Status",
+        "icon": "$(git-branch)"
+      },
+      {
+        "command": "projectForge.console.ciStatus",
+        "title": "Project Forge: PR / CI Status",
+        "icon": "$(checklist)"
+      },
+      {
+        "command": "projectForge.console.backlog",
+        "title": "Project Forge: Open Backlog",
+        "icon": "$(list-tree)"
+      },
+      {
+        "command": "projectForge.console.refresh",
+        "title": "Project Forge: Refresh Developer Console",
+        "icon": "$(refresh)"
+      },
+      {
+        "command": "projectForge.console.open",
+        "title": "Project Forge: Open Developer Console"
       }
     ],
     "languageModelTools": [
@@ -81,6 +167,12 @@
           "id": "projectForge.workItems",
           "name": "Project Forge Work Items"
         }
+      ],
+      "project-forge-console": [
+        {
+          "id": "projectForge.console",
+          "name": "Developer Commands"
+        }
       ]
     },
     "menus": {
@@ -94,6 +186,20 @@
           "command": "projectForge.workItemDiagnostics",
           "when": "view == projectForge.workItems",
           "group": "1_diagnostics"
+        },
+        {
+          "command": "projectForge.console.refresh",
+          "when": "view == projectForge.console",
+          "group": "navigation"
+        }
+      ]
+    },
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "project-forge-console",
+          "title": "Project Forge",
+          "icon": "console.svg"
         }
       ]
     }

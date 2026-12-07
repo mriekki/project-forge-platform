@@ -202,17 +202,21 @@ Inspect the configured/observable PR CI and checks without asking permission for
 
 When the host provides a live, cancelable terminal or GitHub watch facility, prefer **one bounded CI watch** after creating/updating the PR over asking the Builder to invoke /deliver again. The watch is an observation, not a GitHub Actions re-run or workflow_dispatch:
 
-- Capture the exact PR URL/number, head SHA, required check names and current statuses. Use a supported command such as `gh pr checks <PR> --watch --interval 20` in the correct repository, with an actual host-enforced timeout/cancellation (recommended upper bound **8 minutes**) and user-visible progress. For Codex, VS Code Copilot or ChatGPT, use only real available tool capabilities; never promise a background follow-up.
+- Capture the exact PR URL/number, head SHA, required check names and current statuses. Use a supported command such as `gh pr checks <PR> --watch --interval 30` in the correct repository, with an actual host-enforced timeout/cancellation (maximum **10 minutes cumulative** per CI phase, or the lower host limit) and user-visible progress. For Codex, VS Code Copilot or ChatGPT, use only real available tool capabilities; never promise a background follow-up.
 - If the watch turns green while the **same interactive session** is active, re-fetch the PR head SHA, diff/mergeability and observed policy evidence and immediately show the **single** section 8 Merge and finalize delivery gate. Do **not** ask the Builder to rerun /deliver first.
 - If the observed PR head changes, a check fails, a check disappears or branch rules are unclear, stop with a precise explanation and no merge. Do not auto-fix code, auto-merge, rerun expensive CI, or reset the approval gate.
 - If the host cannot safely wait, the session is interrupted, a watch times out, or no CI status is accessible, stop with an exact **DELIVERY RESUME** checkpoint: PR URL/number, head SHA, current CI run/check URL and state, last accepted implementation/diff identity, and the next gate. The next /deliver invocation must revalidate live evidence and continue from there without duplicate commits/PRs or approval requests.
 - If CI is already green on the first check, skip watching entirely and advance to section 8. Use a single watch per unchanged CI phase; do not spam GitHub API or restart failed workflows.
 
-Use bounded read-only polling/rechecks when practical. If CI is still running beyond the practical interaction/tool window, report:
+Use bounded read-only polling/rechecks when practical, approximately 30 seconds apart. For a terminal-capable host, the optional managed `tools/project-forge-core/ci-observe.py` provides a compact exact-phase GitHub Actions observation (Source: `packages/core/tools/package/ci_observe.py`). Supply the verified repository, exact PR/head (or current merged default-branch SHA, omitting `--pr`), and each known applicable workflow/job as `--expect 'Workflow::job'`; use `--wait-seconds` within the remaining 600-second budget and `--prior-seconds` for time already consumed. Zero wait is one bounded read. Prefer the existing native watch when it suffices; do not stack watches. The helper is read-only, not a policy evaluator: PASSED means only the named Actions jobs were observed successful, never merge permission or proof of external checks. Use the normal policy/mergeability inspection separately. If a PR association, pagination, attempt or expected job is ambiguous, inspect GitHub directly; do not infer green. Manual/same-head other-event runs are diagnostic, not automatically interchangeable. Connector-only hosts can use equivalent bounded read-only evidence directly.
+
+Distinguish NOT_TRIGGERED (expected workflow not yet observed), QUEUED, WAITING, FAILED, CANCELLED, STALE_HEAD, UNKNOWN, TIMED_OUT and PASSED. Allow a bounded trigger grace period within the same cumulative budget; check applicability, existing concurrent/manual runs, permissions and exact head before considering any existing separately authorized retry route. Never create empty commits, dispatch duplicate checks, mutate protection, or equate missing evidence with passing. If retry is genuinely needed but unavailable in this host, offer one exact supported command only after checking current evidence.
+
+If CI is still running beyond the practical interaction/tool window, report:
 
 ```text
-PR CI: RUNNING
-Delivery state preserved. Re-run /deliver to resume.
+PR CI: WAITING
+Delivery state preserved. Resume from the recorded exact PR/head/run/attempt, observed state, elapsed budget and next gate.
 ```
 
 Do not insert a new write-authorization prompt merely because CI is pending.
@@ -360,7 +364,7 @@ DELIVERY COMPLETE — BRANCH CLEANUP PENDING
 
 and preserve the branch.
 
-Report engineering completion of the delivered slice separately from work-item completion. If accepted material obligations remain, identify them and their recorded disposition/owner/trigger; the owning work item remains open unless its authorized acceptance contract has actually been satisfied or reconciled under ENGINEERING_BACKLOG.md. A merged PR does not itself complete a work item. After engineering delivery is complete, use the accepted PR/work-item diff to classify optional learning relevance. This classification is read-only and does not create another delivery state.
+Report engineering completion of the delivered slice separately from work-item completion. If accepted material obligations remain, identify them and their recorded disposition/owner/trigger; the owning work item remains open unless its authorized acceptance contract has actually been satisfied or reconciled under ENGINEERING_BACKLOG.md. A merged PR does not itself complete a work item. When completion or historical disposition needs reconciliation, use the canonical Completion reconciliation record and existing closure authority in ENGINEERING_BACKLOG.md; re-read the Issue and evidence before resuming writes, and do not repeat a recorded outcome. After engineering delivery is complete, use the accepted PR/work-item diff to classify optional learning relevance. This classification is read-only and does not create another delivery state.
 
 Database relevance can include observed changes to entities/models, migrations, DDL/schema, SQL/query/repository/persistence code, indexes/constraints, ORM mappings, or transaction/concurrency behavior.
 

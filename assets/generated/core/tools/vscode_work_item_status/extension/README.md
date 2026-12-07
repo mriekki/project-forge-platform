@@ -1,6 +1,6 @@
-# Project Forge Work Item Status
+# Project Forge
 
-This optional VS Code extension provides a read-only **Project Forge Work Items** view, decorates uniquely mapped local work-item folders, and provides read-only helpers for human-review surfaces. It supports the configured `local-docs` and `github-issues` models, including Issue-only Projects.
+This managed VS Code extension provides a native Developer Console and a read-only **Project Forge Work Items** view, decorates uniquely mapped local work-item folders, and provides read-only helpers for human-review surfaces. It supports the configured `local-docs` and `github-issues` models, including Issue-only Projects.
 
 ## Installation and activation
 
@@ -41,3 +41,9 @@ Behavior:
 - opening/previewing an artifact is read-only presentation and never records approval.
 
 Project Forge should foreground only the exact PRIMARY review subject automatically. Supporting CONTEXT and TRACEABILITY documents remain available without stealing focus unless the human chooses to open them. The approval question itself must still identify and link the same artifact; a successful open is presentation evidence only.
+
+## Developer Console (VS Code, no AI required)
+
+Open **Project Forge** in the Activity Bar, or choose **Project Forge: Open Developer Console** from the Command Palette to focus the view. You can also use the **Project Forge:** command palette entries (Build, Run, Stop, Restart, Debug, Test, Status, Setup, Pull Latest, Git Status, PR / CI Status, Open Backlog). Actions use declared folder-owned tasks and debugger configurations; unsupported actions remain unavailable. Choose the exact Project folder and task when more than one is offered. The existing Work Items Explorer and review commands remain separate.
+
+Use normal Project setup/update to install the managed extension, then reload VS Code once if requested. No Copilot subscription is required. Installation files do not establish editor activation: use Project Forge: Work Item Diagnostics and actual command execution. Direct task actions do not invoke a model; failures may be investigated using optional AI assistance. Pull Latest requires an explicit current-branch fast-forward confirmation and never switches branches or discards local work. Existing skills and terminal/task entry points remain supported.

@@ -99,3 +99,5 @@ It must not:
 - stage, commit, push, merge, or clean branches.
 
 A successful `/run` proves only the evidence dimensions actually observed for the selected local runtime in that session.
+
+For future routine runs, when the installed console offers the same established runtime command, the Developer may use **Project Forge: Run**. Otherwise use the existing direct task/command or this skill. Do not interrupt the requested run or substitute setup/recovery/runtime selection.

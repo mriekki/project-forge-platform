@@ -84,13 +84,46 @@ def extension_target(root: Path) -> Path:
 def status(root: Path) -> dict[str, Any]:
     extension_id, version = extension_identity()
     target = extension_target(root)
-    files_present = target.is_dir() and all(
-        (target / name).is_file() for name in ("package.json", "extension.js", "README.md")
-    )
+    # Shared editor hosts may also serve Projects with other package versions.
+    # Never replace a newer managed version merely because this checkout is older.
+    def numeric_version(value: str) -> tuple[int, ...]:
+        parts = value.split(".")
+        return tuple(map(int, parts)) if len(parts) == 3 and all(p.isdigit() for p in parts) else ()
+
+    expected = ("package.json", "extension.js", "console.js", "console.svg", "README.md")
+    wanted = numeric_version(version)
+    newer = []
+    if root.is_dir():
+        for candidate in root.iterdir():
+            if not candidate.is_dir() or not candidate.name.startswith(extension_id + "-"):
+                continue
+            installed = candidate.name[len(extension_id) + 1:]
+            if numeric_version(installed) > wanted:
+                newer.append((numeric_version(installed), candidate, installed))
+    if newer:
+        _, target, version = max(newer, key=lambda row: row[0])
+        try:
+            data = json.loads((target / "package.json").read_text(encoding="utf-8"))
+            commands = data.get("contributes", {}).get("commands", [])
+            files_present = (
+                not target.is_symlink()
+                and (data.get("publisher"), data.get("name"), data.get("version"))
+                == ("project-forge", "project-forge-work-item-status", version)
+                and any(isinstance(c, dict) and c.get("command") == "projectForge.console.build" for c in commands)
+                and all((target / name).is_file() for name in expected)
+            )
+        except (OSError, ValueError, TypeError, AttributeError):
+            files_present = False
+    else:
+        files_present = not target.is_symlink() and target.is_dir() and all(
+            (target / name).is_file() and (target / name).read_bytes() == (SOURCE / name).read_bytes()
+            for name in expected
+        )
     return {
         "extensionId": extension_id,
         "version": version,
-        "status": "files-present" if files_present else "not-installed",
+        "status": "files-present" if files_present else "action-needed" if newer else "not-installed",
+        "newerInstalled": bool(newer),
         "path": str(target),
         "reloadRequired": False,
         "activationStatus": "unverified" if files_present else "not-applicable",
@@ -110,6 +143,8 @@ def install(root: Path) -> dict[str, Any]:
     existing = status(root)
     if existing["status"] == "files-present":
         return existing
+    if existing.get("newerInstalled"):
+        raise RuntimeError("Newer managed extension present but incomplete or unverified; preserve it and reconcile through normal setup/update.")
 
     with tempfile.TemporaryDirectory(prefix="project-forge-vscode-", dir=str(root)) as tmp:
         staged = Path(tmp) / target.name
@@ -154,7 +189,7 @@ def emit(result: dict[str, Any], as_json: bool) -> None:
     if as_json:
         print(json.dumps(result, sort_keys=True))
         return
-    print(f"Project Forge Work Item Status: {result['status'].upper()}")
+    print(f"Project Forge: {result['status'].upper()}")
     print(f"Extension: {result['extensionId']}@{result['version']}")
     if result.get("path"):
         print(f"Path: {result['path']}")

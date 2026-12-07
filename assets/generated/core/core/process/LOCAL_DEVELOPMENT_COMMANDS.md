@@ -40,6 +40,14 @@ An explicit developer selection may authorize a supported alternative within the
 
 Automated tests remain separate: preserve isolated/disposable test databases or runtimes required by the repository's test contract. Never redirect tests into mutable developer data merely to reuse the developer run contract.
 
+## Disposable validation resource reconciliation
+
+Normal Stop preserves the prepared developer runtime and its owned persistence for Restart. Do not reinterpret ordinary Stop as retirement or change the Project's normal lifecycle.
+
+For an agent-created disposable validation runtime, retain enough exact ownership information in the existing work/validation evidence at creation: checkout and Compose/project identity (when applicable), exact resource identifiers, intended lifetime, persistence/evidence to preserve and the existing supported cleanup command. No new registry is needed.
+
+At completion or safe failure/abort, reconcile that exact disposable scope before removing an authorized disposable checkout or directory. Prefer the existing repository-owned cleanup operation or a verified exact scoped native Compose/Docker operation. When already authorized and safe, retire only verified obsolete disposable containers and their owned unattached networks where appropriate; confirm the resources are no longer in use and that removing them cannot remove or orphan needed persistence/evidence or recreate retired host paths. Never use a global prune, a broad name match, or an implicit volume/data deletion. Preserve developer/runtime data, enrollment/backup/control evidence, credentials, trust, primary runtime and other sessions. Do not automatically remove persistent resources. If ownership, active use, evidence disposition or authority is uncertain, retain the resources and report their exact scope, reason and next action. Follow the existing `/deliver` worktree reconciliation and separate recovery/destructive authorization rules; this is not new cleanup permission.
+
 ## Build command lifecycle
 
 `/build` prefers the established Project-owned build command. Once that command exists, it is authoritative for the normal build target; a failing or stale wrapper is a Project contract problem, not permission to silently bypass it with framework-native fallback.
@@ -116,3 +124,9 @@ CI CONTRACT IMPACT
 Update affected Project-owned commands and documentation in the same work item rather than leaving them for rediscovery in a later session.
 
 This is an engineering-interface maintenance rule, not a requirement that every work item touch build/run files.
+
+## Developer Console — routine actions without AI
+
+When the installed, active Project Forge extension supports the Developer Console, open **Project Forge** in the VS Code Activity Bar, or choose **Project Forge: Open Developer Console** from the Command Palette (`Ctrl+Shift+P`, macOS `Cmd+Shift+P`). Use **Project Forge: Build**, **Run**, **Stop**, **Restart**, **Debug**, **Test**, **Status**, **Setup**, **Pull Latest**, **Git Status**, **PR / CI Status**, or **Open Backlog** as applicable. Only declared workspace-owned tasks/debug configurations are available; use conventional `Project: build`, `Foundation: build`, `build` (and corresponding run/stop/restart/test/status/setup) labels or native build/test task groups. A `Foundation: debug preparation` or `Project: debug preparation` task can prepare an existing debugger when no launch pre-task is declared. Do not invent commands for deferred scaffolds. Use actual task labels, explicit target choice and existing safety checks. Pull Latest is current-branch fast-forward only, with confirmation; the existing skill supports broader explicit branch selection.
+
+Use normal setup/update and reload if requested. If the console is absent or an action is unavailable, use the existing safe VS Code task, terminal command or skill. For routine human next actions, AI guidance should name the exact available console command; do not hand routine execution back to the Developer when already authorized within an implementation workflow. Use AI for ambiguity, diagnosis, design and review. Do not imply an unreleased capability is installed. No usage tracking is needed to use direct operations.

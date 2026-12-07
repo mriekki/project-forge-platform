@@ -106,3 +106,17 @@ A learner can be L5 in API design and L2 in distributed consistency, or strong i
 Use `/learning-review` to assess understanding after a walkthrough. Use `/coach` for targeted reinforcement, practice, or deeper exploration. Use `/db-lab` and `/system-lab` when concrete project evidence is the learning material. These activities are optional and do not affect engineering delivery state.
 
 Coach should recommend only a small number of next topics based on the actual repository/work item.
+
+## Optional mastery competency map
+
+Only use this approach when the learner explicitly opts in. Separate diagnostic placement from demonstrated mastery and keep each competency independently assessed. Suggest L4 for independent application unless the learner selects another target; retain L1-L6 and use evidence appropriate to that target.
+
+Example (illustrative, not an actual learner assessment):
+
+| Competency | Current level | Evidence / next focus |
+| --- | --- | --- |
+| Dependency lifetimes | L2 provisional | Explained in diagnostic; independent scenario needed |
+| Constructor injection | L4 demonstrated | Solved two distinct examples, one after intervening practice |
+| Scope-related failures | Unassessed | Next: predict behavior of a scoped dependency |
+
+Two independent level-appropriate demonstrations, including retrieval or application after intervening work, support a demonstrated level. A hinted answer or immediate repetition of teaching does not. Revisit earlier competencies and mark contradicted levels for reassessment; never collapse the map into an unsupported overall percentage. Show the map at useful milestones or on request, not after every answer. Early stop leaves the actual gaps visible. A target-level mixed assessment, including a transfer problem, is optional learning, never engineering acceptance.

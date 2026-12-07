@@ -238,13 +238,15 @@ It does not authorize `/deliver`, merge, npm/Core/Deployment/Bootstrap release p
 
 ## 6. Apply only the exact previewed package
 
+Prefer the existing primary Project workspace and an ordinary short-lived branch, not a new temporary worktree. Before creating or switching a branch, verify the actual working directory, repository/root, current branch, base/HEAD, dirty state, worktree inventory and known active sessions. If the primary workspace is dirty, occupied or otherwise unsafe, preserve it; reuse a suitable authorized existing workspace or isolate only when needed. If selection changes the checkout or its evidence, revalidate the installed baseline, exact target and preview there before apply. Do not silently switch, stash or discard another session's work.
+
 If the consumer is on its default branch, create/switch to a short-lived branch such as:
 
 ```text
 chore/update-project-forge-<target-version>
 ```
 
-Branch setup is routine inside the selected bounded update action when safe and unambiguous.
+Branch setup is routine inside the selected bounded update action when safe and unambiguous. An already-current update creates no branch or worktree. After accepted delivery, follow `/deliver`'s existing exact delivered-branch and temporary-worktree reconciliation rules; no separate blanket cleanup or automatic session deletion.
 
 Apply using the same exact package version that was previewed, for example:
 
@@ -304,6 +306,8 @@ Present the meaningful diff for human review. Continue normal delivery in the ca
 ### Resume a consumer dependency after accepted adoption
 
 When the update was selected to resolve an upstream dependency, preserve the original work-item reference, approved scope and independent work. Verify the exact published target contains the required capability/fix before recommending the preview; do not assume the latest version resolves it. After normal update acceptance/delivery, rerun the original reproduction, managed baseline and affected consumer integration tests. A failed check, conflict or unavailable evidence leaves the dependency unresolved. Record the verified result in the existing work-item authority when authorized; recommend original `/start-work` only after successful verification, without restarting discovery or reapproving unchanged decisions. Do not silently widen the update or bypass normal gates.
+
+When the accepted updated package introduces or updates the Developer Console, recommend normal `/setup` after the Project update is accepted, or the documented direct managed installer (`python tools/project-forge-vscode/work-item-status/install.py install --json`) when the older generated non-AI setup engine does not include it. Use the already installed matching editor version when possible; reload once if requested. Do not install as an implicit package update side effect, overwrite generated setup scripts, or infer activation from file presence.
 
 ## 8. Boundaries
 

@@ -280,6 +280,14 @@
       "destination": "tools/project-forge-vscode/work-item-status/extension/extension.js"
     },
     {
+      "source": "tools/vscode_work_item_status/extension/console.js",
+      "destination": "tools/project-forge-vscode/work-item-status/extension/console.js"
+    },
+    {
+      "source": "tools/vscode_work_item_status/extension/console.svg",
+      "destination": "tools/project-forge-vscode/work-item-status/extension/console.svg"
+    },
+    {
       "source": "tools/vscode_work_item_status/extension/README.md",
       "destination": "tools/project-forge-vscode/work-item-status/extension/README.md"
     },
@@ -598,6 +606,34 @@
     {
       "source": "core/process/CHANGE_AWARE_CI_GUIDANCE.md",
       "destination": "docs/process/CHANGE_AWARE_CI_GUIDANCE.md"
+    },
+    {
+      "source": "tools/copilot_usage/reporting.py",
+      "destination": "tools/project-forge-copilot-usage/reporting.py"
+    },
+    {
+      "source": "tools/copilot_usage/billing.py",
+      "destination": "tools/project-forge-copilot-usage/billing.py"
+    },
+    {
+      "source": "tools/copilot_usage/store.py",
+      "destination": "tools/project-forge-copilot-usage/store.py"
+    },
+    {
+      "source": "tools/copilot_usage/native.py",
+      "destination": "tools/project-forge-copilot-usage/native.py"
+    },
+    {
+      "source": "tools/copilot_usage/usage.py",
+      "destination": "tools/project-forge-copilot-usage/usage.py"
+    },
+    {
+      "source": "tools/copilot_usage/README.md",
+      "destination": "tools/project-forge-copilot-usage/README.md"
+    },
+    {
+      "source": "tools/package/ci_observe.py",
+      "destination": "tools/project-forge-core/ci-observe.py"
     }
   ]
 }

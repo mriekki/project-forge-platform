@@ -872,6 +872,7 @@ async function collectRootSnapshots(folders, compute, readAuthority, ensureWatch
 }
 
 function activate(context, dependencies = {}) {
+  require('./console.js').activateConsole(context, vscode, {command, checkoutEvidence, workspaceSource});
   const provider = new WorkItemDecorationProvider();
   const tree = new WorkItemTree();
   context.subscriptions.push(provider, tree,

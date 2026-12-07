@@ -27,6 +27,7 @@ from typing import Any, Iterable
 
 from .box_platform_assets import CADDY_IMAGE
 from .errors import DeploymentKitError
+from . import local_https_schema_migration as schema_migration
 from .local_extensions import snapshot_material
 from .local_runtime import _preflight_material
 from .local_spec import normalize_workstation_spec
@@ -1012,7 +1013,7 @@ def _run_enrollment_job(
     docker: str, spec: dict[str, Any], state: dict[str, Any], command: str,
     *, capture_id: str | None = None, allowed: dict[str, dict[str, bool]] | None = None,
     capability: dict[str, Any] | None = None, backup: dict[str, str] | None = None,
-) -> None:
+) -> str | None:
     permitted = allowed or {}
     volumes = _enrollment_volumes(docker, spec, state)
     if backup is not None:
@@ -1021,21 +1022,34 @@ def _run_enrollment_job(
     contract = state["persistence"]["maintenanceContract"]
     interactive = command in {"confirmArgs", "household-bootstrap"}
     preparing = command == "prepare"
+    inspecting = command in schema_migration.INSPECTIONS
+    migrating = command in {*schema_migration.COMMANDS, schema_migration.COMPATIBILITY}
+    schema_job = inspecting or migrating
     read_only = command == "compatibilityArgs"
     access = dict.fromkeys(volumes, not read_only)
+    if schema_job:
+        if (
+            capability is None or capability.get("operation") != schema_migration.OPERATION
+            or state.get("lifecycle") != "enrolled-maintenance-intent" or backup is None
+        ):
+            raise DeploymentKitError("Exact stopped schema migration intent and backup are required.")
+        access = (dict.fromkeys(volumes, False) if inspecting else schema_migration.command_access(command))
     nonce = uuid.uuid4().hex
     name = f"pf-local-auth-enroll-{nonce}"
-    image = state["persistence"]["preparationImageId"] if preparing else state["persistence"]["imageId"]
-    entrypoint = "/bin/sh" if preparing else contract["entrypoint"]
-    environment = {} if preparing else _enrollment_environment(state)
-    if backup is not None:
+    image = (state["persistence"]["preparationImageId"] if preparing or inspecting
+             else capability["successorImage"] if migrating else state["persistence"]["imageId"])
+    if inspecting and _resolve_preparation_image(docker) != image:
+        raise DeploymentKitError("The reviewed schema inventory inspection image changed.")
+    entrypoint = "/bin/sh" if preparing or inspecting else contract["entrypoint"]
+    environment = {} if preparing or inspecting else _enrollment_environment(state)
+    if backup is not None and not inspecting:
         environment["ProjectForge__Authentication__LocalBackupRoot"] = "/auth-backup"
     image_info = _maintenance_inspect(docker, "image", image)
     image_env = image_info.get("Config", {}).get("Env") if image_info is not None else None
     if (not isinstance(image_env, list) or any(not isinstance(item, str) for item in image_env)
             or image_info.get("Id") != image):
         raise DeploymentKitError("Exact enrollment job image environment is unavailable.")
-    if not preparing and (
+    if not preparing and not inspecting and (
         sorted(image_env) != sorted(contract.get("imageEnvironment", []))
         or any(key in environment for key, _, _ in (item.partition("=") for item in image_env))
     ):
@@ -1044,7 +1058,11 @@ def _run_enrollment_job(
         "-ec",
         'for path in /data /auth-control; do test -z "$(ls -A "$path")"; '
         'chown 1654:1654 "$path"; chmod 0700 "$path"; done',
-    ] if preparing else list(capability["args"] if capability is not None else contract[command])
+    ] if preparing else (
+        schema_migration.inspection_args(command, state["persistence"]["volumeGeneration"]) if inspecting
+        else schema_migration.command_args(contract, capability, command) if migrating
+        else list(capability["args"] if capability is not None else contract[command])
+    )
     if command == "confirmArgs":
         if capture_id is None or not re.fullmatch(r"[0-9a-f]{32}", capture_id):
             raise DeploymentKitError("Exact selected enrollment capture is required.")
@@ -1054,8 +1072,10 @@ def _run_enrollment_job(
         raise DeploymentKitError("Previous enrollment job requires explicit inspection.")
     expected_env = [*image_env, *(f"{key}={value}" for key, value in environment.items())]
     operation = {"nonce": nonce, "name": name, "image": image, "entrypoint": entrypoint,
-                 "args": args, "writable": not read_only, "command": command, "phase": "create-intent"}
+                 "args": args, "writable": access["/data"], "command": command, "phase": "create-intent"}
     operation["environmentSha256"] = _state_snapshot_hash(sorted(expected_env))
+    if schema_job:
+        operation["access"] = access
     if backup is not None:
         operation["backup"] = backup
     state["persistence"]["job"] = operation
@@ -1120,6 +1140,7 @@ def _run_enrollment_job(
     verify_attachments(permitted)
     del state["persistence"]["job"]
     _safe_state_write(spec, state)
+    return result.stdout if inspecting else None
 
 
 def _verify_enrollment_job(docker: str, cid: str, operation: dict[str, Any]) -> dict[str, Any]:
@@ -1152,6 +1173,24 @@ def _verify_enrollment_job(docker: str, cid: str, operation: dict[str, Any]) -> 
         )
     ):
         raise DeploymentKitError("Enrollment job does not match the reviewed container contract.")
+    command = operation["command"]
+    if command in {*schema_migration.COMMANDS, schema_migration.COMPATIBILITY, *schema_migration.INSPECTIONS}:
+        expected_access = (dict.fromkeys(destinations, False) if command in schema_migration.INSPECTIONS
+                           else schema_migration.command_access(command))
+        mounts = info.get("Mounts", [])
+        if (
+            operation.get("backup") is None or operation.get("access") != expected_access
+            or set(expected_access) != destinations
+            or host.get("PublishAllPorts") is not False
+            or host.get("SecurityOpt") != ["no-new-privileges"]
+            or host.get("Tmpfs") != {"/tmp": "rw,nosuid,nodev,size=64m"}
+            or host.get("Binds") not in (None, [])
+            or (config.get("Healthcheck") or {}).get("Test") != ["NONE"]
+            or any(mount.get("RW") is not expected_access[mount["Destination"]]
+                   for mount in mounts if mount.get("Destination") in expected_access)
+            or len(mounts) != len({mount.get("Destination") for mount in mounts})
+        ):
+            raise DeploymentKitError("Schema maintenance container differs from the exact read/write boundary.")
     return info
 
 
@@ -2371,7 +2410,7 @@ def _enrollment_runtime_scope(spec: dict[str, Any]) -> str:
     })
 
 
-def _start_enrollment_app(docker: str, spec: dict[str, Any], state: dict[str, Any]) -> dict[str, Any]:
+def _create_enrollment_app(docker: str, spec: dict[str, Any], state: dict[str, Any]) -> dict[str, Any]:
     names = _resource_names(spec)
     volumes = _enrollment_volumes(docker, spec, state)
     _assert_enrollment_attachments(docker, volumes, {})
@@ -2402,9 +2441,16 @@ def _start_enrollment_app(docker: str, spec: dict[str, Any], state: dict[str, An
     _assert_enrollment_attachments(docker, _enrollment_volumes(docker, spec, state), {cid: access})
     _maintenance_run(docker, ["network", "connect", state["resourceIds"]["appNetwork"], cid])
     _verify_caddy_peer(docker, spec, state)
+    return _enrollment_app(docker, spec, state)
+
+
+def _start_enrollment_app(docker: str, spec: dict[str, Any], state: dict[str, Any]) -> dict[str, Any]:
+    app = _create_enrollment_app(docker, spec, state)
+    cid = app["Id"]
     _journal(state, "app-container-start-intent")
     _safe_state_write(spec, state)
-    _assert_enrollment_attachments(docker, _enrollment_volumes(docker, spec, state), {cid: access})
+    _assert_enrollment_attachments(docker, _enrollment_volumes(docker, spec, state),
+                                   {cid: _enrollment_access(spec["enrollmentPhase"])})
     _maintenance_run(docker, ["start", cid])
     return _enrollment_app(docker, spec, state)
 
@@ -2486,8 +2532,14 @@ def _verify_enrolled_custody(
         raise DeploymentKitError("Stopped custody requires the enrolled serving profile.")
     app = _enrollment_app(docker, spec, state)
     observed = app["State"]
+    expected_status = ("running" if running else "created" if state.get("custodyCreated") is True else "exited")
+    expected_statuses = {expected_status}
+    if containment and not running and state.get("custodyCreated") is True:
+        # Stop-only containment may have stopped an interrupted explicit
+        # successor resume. It never grants readiness or a second attempt.
+        expected_statuses.add("exited")
     if (
-        observed["Running"] is not running or observed.get("Status") != ("running" if running else "exited")
+        observed["Running"] is not running or observed.get("Status") not in expected_statuses
         or (not running and not containment and (
             observed.get("ExitCode") != 0 or observed.get("OOMKilled") is not False or observed.get("Error") != ""
         ))
@@ -2565,6 +2617,7 @@ def _custody_state_write(
     if lifecycle == "active":
         state.pop("custodyFingerprint", None)
         state.pop("custodyStoppedWindow", None)
+        state.pop("custodyCreated", None)
     _journal(state, lifecycle)
     _safe_state_write(spec, state)
 
@@ -2599,24 +2652,30 @@ def _custody_plan(
         backup_name = capability.get("backupVolume")
         persistence = state["persistence"]
         contract = persistence["maintenanceContract"]
-        fields = {"contractVersion", "enrollmentContractSha256", "image", "operation", "args", "entrypoint"}
-        if operation == "policy-backup":
-            fields.add("backupVolume")
-        if (
-            set(capability) != fields or type(capability.get("contractVersion")) is not int
-            or capability["contractVersion"] != 1
-            or capability.get("enrollmentContractSha256") != persistence.get("contractSha256")
-            or persistence.get("contractSha256") != _state_snapshot_hash(contract)
-            or capability.get("image") != persistence["imageId"]
-            or capability.get("entrypoint") != contract["entrypoint"]
-            or not isinstance(operation, str) or operation not in _CUSTODY_OPERATIONS
-            or args != [*contract["serveArgs"][:-1], _CUSTODY_OPERATIONS[operation]]
-            or any(args[:len(contract[key])] == contract[key] for key in (
-                "firstInstallArgs", "compatibilityArgs", "captureArgs", "confirmArgs", "serveArgs"
-            ))
-            or (operation == "policy-backup" and not isinstance(backup_name, str))
-        ):
-            raise DeploymentKitError("Expected an exact reviewed enrolled capability for the recorded image and contract.")
+        if operation == schema_migration.OPERATION:
+            schema_migration.successor_spec(capability, state)
+            if snapshot_material(capability["runtimeSpec"]) != state.get("materialSnapshot"):
+                raise DeploymentKitError("The reviewed runtime material changed before schema migration.")
+            schema_migration.validate_image(docker, capability, state)
+        else:
+            fields = {"contractVersion", "enrollmentContractSha256", "image", "operation", "args", "entrypoint"}
+            if operation == "policy-backup":
+                fields.add("backupVolume")
+            if (
+                set(capability) != fields or type(capability.get("contractVersion")) is not int
+                or capability["contractVersion"] != 1
+                or capability.get("enrollmentContractSha256") != persistence.get("contractSha256")
+                or persistence.get("contractSha256") != _state_snapshot_hash(contract)
+                or capability.get("image") != persistence["imageId"]
+                or capability.get("entrypoint") != contract["entrypoint"]
+                or not isinstance(operation, str) or operation not in _CUSTODY_OPERATIONS
+                or args != [*contract["serveArgs"][:-1], _CUSTODY_OPERATIONS[operation]]
+                or any(args[:len(contract[key])] == contract[key] for key in (
+                    "firstInstallArgs", "compatibilityArgs", "captureArgs", "confirmArgs", "serveArgs"
+                ))
+                or (operation == "policy-backup" and not isinstance(backup_name, str))
+            ):
+                raise DeploymentKitError("Expected an exact reviewed enrolled capability for the recorded image and contract.")
         if backup_name is not None:
             backup = _custody_backup_volume(docker, spec, backup_name)
     cid, fingerprint, process_window = _verify_enrolled_custody(
@@ -2648,6 +2707,8 @@ def apply_local_https_auth_custody(
         current, spec, state, docker = _custody_plan(plan["identity"], capability_path=capability_path)
         if plan != current:
             raise DeploymentKitError("The reviewed enrolled custody plan changed.")
+        if capability_path is not None and plan["capability"]["operation"] == schema_migration.OPERATION:
+            return schema_migration.apply_under_lock(docker, spec, state, plan)
         cid = plan["appContainerId"]
         if capability_path is None:
             _custody_state_write(spec, state, "enrolled-stop-intent", fingerprint=plan["inventorySnapshot"])
@@ -2771,9 +2832,12 @@ def plan_local_https_auth_enrollment_stop(identity: dict[str, Any]) -> dict[str,
         running = info.get("State", {}).get("Running")
         if type(running) is not bool:
             raise DeploymentKitError("Enrollment job running state is uncertain.")
-        allowed[cid] = {"/data": job["writable"], "/auth-control": job["writable"]}
-        if job.get("backup") is not None:
-            allowed[cid]["/auth-backup"] = True
+        if job.get("command") in {*schema_migration.COMMANDS, schema_migration.COMPATIBILITY, *schema_migration.INSPECTIONS}:
+            allowed[cid] = job["access"]
+        else:
+            allowed[cid] = {"/data": job["writable"], "/auth-control": job["writable"]}
+            if job.get("backup") is not None:
+                allowed[cid]["/auth-backup"] = True
         if running:
             targets.insert(0, cid)
     if state["lifecycle"] in _CUSTODY_INTENTS:
