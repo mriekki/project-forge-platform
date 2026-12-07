@@ -106,3 +106,9 @@ not yet understood
 ```
 
 A code walkthrough or lab can help move AI-assisted implementation toward reviewed/understood code, but it does not by itself prove mastery or professional experience. Generated diagrams and completed exercises must not become false claims of professional experience.
+
+## Optional mastery practice example
+
+If the learner explicitly requests mastery of dependency injection, use a small set of competencies (for example, constructor injection, service lifetimes and scope-related debugging). Start with a brief diagnostic and provisional map; suggest L4 or the learner's chosen target. Ask one question at a time. For instance, ask the learner to predict a lifetime bug, explain the missing concept if needed, then use a different example. After an intervening exercise, revisit the earlier competency without providing the answer. Use at least two independent demonstrations before awarding a demonstrated level. When the target appears supported, use a mixed assessment including a changed constraint or an integrative transfer problem.
+
+Distinguish independent answers from guided practice and verified lab outputs from reported outcomes. Do not mark a partial response, an immediate repeated explanation or a completed exercise as mastery. A learner can ask for a direct explanation or stop at any point; summarize only what was actually demonstrated. Ordinary conceptual explanations, labs, walkthroughs and engineering delivery do not start this session automatically. If the learner requests a portable resume summary, use the existing optional learning progress guidance; never persist or share without explicit consent.

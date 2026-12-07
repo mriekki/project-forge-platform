@@ -72,4 +72,4 @@ Record the command identity, target, timestamps, exit status, explicit artifact 
 - publish a package/image/release;
 - deploy locally or remotely.
 
-A successful build is local machine evidence only.
+A successful build is local machine evidence only. For future routine builds, the Developer may use **Project Forge: Build** if the installed console offers the equivalent established task; otherwise use the existing direct command or this skill. Do not interrupt the requested build.

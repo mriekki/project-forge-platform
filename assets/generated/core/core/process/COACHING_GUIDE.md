@@ -53,6 +53,14 @@ schema / ORM / SQL / plans / migrations / constraints
 
 Generated lab views are disposable projections of current evidence. Invoking a lab means re-discover the current evidence; the learner should not manually maintain or refresh diagrams.
 
+## Teaching approach
+
+The existing depth settings (Light, Focused, Deep, Broad) and L1-L6 levels are unchanged. An explanation-first answer, ordinary guided coaching and an explicitly requested Socratic/mastery session are different approaches, not additional depth levels. Choose mastery only by explicit learner intent; ordinary explanations and development requests retain their normal path.
+
+Example: `/coach mastery dependency injection` starts a small diagnostic, provisional competency map and adaptive one-question-at-a-time practice. The learner chooses the target (L4 independent application is a useful default), demonstrates each competency independently, revisits earlier material and may request a mixed assessment. Use at least two independent demonstrations, including retrieval or application after intervening work, before awarding a demonstrated level. Do not credit answers supplied by the coach. Use existing evidence labs and learning-review when appropriate; no new tool or repository is required for conceptual learning.
+
+The learner can ask for progress, difficulty adjustment, an explanation, a different approach, a stop or a return to engineering at any point. A compact resume summary is optional and requested by the learner; persistence and sharing require explicit consent. Revalidate changed evidence on resume. No tutoring, progress tracking or assessment is a prerequisite for engineering.
+
 ## Levels
 
 ```text
@@ -90,3 +98,31 @@ Explanation-first remains valid when requested.
 None of those learning activities is an engineering delivery gate.
 
 Once a coaching mode starts, continue automatically until stop or natural completion. Use the actual repository as the curriculum whenever possible. Learning trackers/resources remain optional.
+
+## Attribution
+
+The optional mastery approach adapts educational ideas from Jane Street's [Socratic Tutor](https://github.com/janestreet/agent_skills/blob/45a7e47ad18b692e0df94df5619bc38b482f3d51/socratic-tutor/SKILL.md), revision `45a7e47ad18b692e0df94df5619bc38b482f3d51`. Project Forge retains its own learning levels, optional workflows and consent boundaries.
+
+The upstream MIT notice is retained below.
+
+The MIT License
+
+Copyright (c) 2026 Jane Street Group, LLC <opensource-contacts@janestreet.com>
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

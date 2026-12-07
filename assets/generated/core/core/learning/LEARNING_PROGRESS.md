@@ -37,3 +37,16 @@ For database and system-design depth, prefer recording the demonstrated competen
 A walkthrough, generated workbench, or completed lab invocation is evidence of learning/review activity, not automatic proof of mastery. Record demonstrated understanding conservatively.
 
 Do not update automatically.
+
+## Requested mastery resume summary
+
+For an explicitly chosen mastery session, offer a short response-only summary when requested, rather than creating another tracker:
+
+- Topic and learner-selected target (L1-L6).
+- Competencies with unassessed, provisional or demonstrated levels.
+- Brief evidence, whether independently observed or learner-reported, plus any need for reassessment.
+- Misconceptions and next focus.
+
+A demonstrated mastery level needs at least two independent level-appropriate demonstrations, including recall or application after an intervening exercise. An assisted answer or completed activity is not equivalent. Revalidate affected assumptions and evidence freshness when resuming against changed Project code, configuration or requirements; flag uncertain claims rather than restoring mastery automatically.
+
+Do not save to this file, another repository file or external service, or share the summary without explicit consent for that action. Keep summaries secret-free and omit private source excerpts, sensitive paths and unrelated personal history. A requested portable summary is not permission to persist, share or change engineering state.

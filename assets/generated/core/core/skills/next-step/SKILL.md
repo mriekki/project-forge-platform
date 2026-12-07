@@ -10,7 +10,7 @@ disable-model-invocation: true
 
 Purpose: answer `Where am I, and what is the sensible next action?`
 
-Invocation is read-only. `/progress` gives the broader milestone/status view; `/next-step` recommends one useful action from current evidence.
+Invocation is read-only. `/progress` gives the broader milestone/status view; `/next-step` recommends one useful action from current evidence. For a deterministic human next action, name the exact available Developer Console command as described in the shared local development guidance; keep approval, ambiguity, runtime readiness and broader setup boundaries unchanged.
 
 ## 1. Resolve minimum context
 
@@ -206,7 +206,7 @@ Follow HUMAN_GATES.md: after appropriate review and required pre-PR acceptance o
 
 If PR CI failed, recommend inspect/diagnose/targeted fix. Do not silently change code. If PR CI is green and evidence still matches the accepted implementation or the exact reviewed, authorized eligible LIGHT/STANDARD scope, return to `/deliver` for the single merge/finalize gate. Never merge from `/next-step` merely because CI is green.
 
-After merge, return to `/deliver` while required default-branch CI/finalization is incomplete; otherwise report engineering delivery complete for the delivered scope, separately identify any remaining material work-item obligations and their disposition, and offer only optional relevant documentation/learning follow-ups. Do not infer work-item completion from merge.
+After merge, return to `/deliver` while required default-branch CI/finalization is incomplete; otherwise report engineering delivery complete for the delivered scope, separately identify any remaining material work-item obligations and their disposition, and offer only optional relevant documentation/learning follow-ups. Do not infer work-item completion from merge. Where completion is material or uncertain, use the existing ENGINEERING_BACKLOG.md Completion reconciliation dispositions to identify the next action; never write Issue state from this read-only skill.
 
 ## 7. Deployment handoff
 

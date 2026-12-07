@@ -98,6 +98,7 @@ Build/tests ......... READY / STALE / BLOCKED
 Local data .......... READY / NOT APPLICABLE / BLOCKED
 Personal profile .... READY / DEFERRED / BLOCKED
 Work-item Explorer .. READY / NOT INSTALLED / NOT APPLICABLE / ERROR
+Developer Console .. FILES PRESENT / ACTION NEEDED / NOT APPLICABLE
 Remote capability ... READY / PARTIAL / NOT CONFIGURED
 
 NEXT
@@ -156,19 +157,19 @@ A temporary process `PATH` adjustment may prove a diagnosis but does not by itse
 
 Stop before destructive replacement, unrelated machine mutation, secret disclosure, or repair outside the declared setup contract.
 
-### Work-item editor view and Explorer decoration
+### Developer Console and work-item editor view
 
-When `tools/project-forge-vscode/work-item-status/install.py` exists, treat the Project Forge-owned VS Code work-item status extension as routine workstation setup when the workspace uses `github-issues` (including Issue-only Projects) or `local-docs` with local `docs/work-items` folders. Resolve the actual workspace source first; report invalid configuration rather than guessing.
+When `tools/project-forge-vscode/work-item-status/install.py` exists and its packaged extension declares `projectForge.console.build`, treat the Developer Console as normal editor setup independent of the work-item tracker. Preserve existing work-item support for older packages using `github-issues` (including Issue-only Projects) or `local-docs` with local `docs/work-items` folders. Resolve the actual workspace source first; report invalid configuration rather than guessing. The generated non-AI setup may already install this same extension; reuse observed installer results and do not reinstall unnecessarily.
 
-For `/setup status`, remain read-only. For either applicable work-item model, run:
+For `/setup status`, remain read-only. For the supported console or either applicable work-item model, run:
 
 ```text
 python tools/project-forge-vscode/work-item-status/install.py status --json
 ```
 
-Report the returned state as the `Work-item Explorer` setup dimension. If neither tracking model is applicable, report `NOT APPLICABLE`; do not create a local work-item hierarchy merely to enable badges. File presence is not activation; verify the actual host through **Project Forge: Work Item Diagnostics** when available.
+Report the returned file state as the `Developer Console` setup dimension when supported, and report `Work-item Explorer` separately according to the configured tracker. If neither tracking model is applicable, report the work-item view `NOT APPLICABLE` separately from the console; do not create a local work-item hierarchy merely to enable badges. File presence is not activation; verify the actual host through **Project Forge: Work Item Diagnostics** when available.
 
-For normal `/setup` and `/setup local`, when either tracking model is applicable, run the bounded Project Forge installer:
+For normal `/setup` and `/setup local`, when either tracking model is applicable or the packaged Developer Console is supported, run the bounded Project Forge installer if normal setup has not already established file presence:
 
 ```text
 python tools/project-forge-vscode/work-item-status/install.py install --json
@@ -185,7 +186,7 @@ PROJECT FORGE UPDATE NEEDED
 
 Route to `/project-forge-update`; do not clone private Project Forge source repositories or download loose extension files as a workaround.
 
-A decorator installation error does not erase otherwise valid runtime/build readiness. Report the `Work-item Explorer` dimension as `ACTION NEEDED` or `ERROR`, preserve the other independent setup dimensions, and give the smallest repair/update action.
+When the console is available, introduce the Project Forge sidebar and exact applicable commands (see the Local Development Command Contract), especially Build, Run, Test and Status. No Copilot subscription or usage collection is required. A decorator installation error does not erase otherwise valid runtime/build readiness. Report the `Work-item Explorer` dimension as `ACTION NEEDED` or `ERROR`, preserve the other independent setup dimensions, and give the smallest repair/update action.
 
 ## 3A. Optional Modern Web Guidance setup and verification
 
@@ -371,6 +372,10 @@ If the expected private profile repository is missing, explain the intended crea
 Use repository-provided deterministic profile operations when supported. If GitHub is unavailable, otherwise-ready local development remains valid; report profile portability as `DEFERRED`.
 
 Never ask the developer to paste credentials into chat.
+
+### Optional Copilot usage reporting
+
+When the installed package contains `tools/project-forge-copilot-usage/usage.py`, mention its adjacent README and deterministic `status`, `refresh` and `report` commands during normal workstation onboarding if relevant. Collection and household sharing are explicit per-Developer opt-ins. Ordinary setup, update and extension installation must not enable telemetry, initialize a reporting store, or require a Copilot subscription. Native exporter configuration and actual capture/disablement are separate from ordinary setup readiness.
 
 ## 6. Present guided environment setup selection
 
@@ -682,6 +687,7 @@ Local tools/runtime ......... VERIFIED / BLOCKED / NOT APPLICABLE
 Fresh-shell discovery ....... VERIFIED / CAVEAT / BLOCKED
 Build/tests ................. VERIFIED / BLOCKED / NOT RUN
 Work-item Explorer .......... READY / ACTION NEEDED / NOT APPLICABLE
+Developer Console ........... FILES PRESENT / ACTION NEEDED / NOT APPLICABLE
 Remote target access ........ VERIFIED / BLOCKED / NOT CONFIGURED
 Host platform ............... READY / BLOCKED / NOT APPLICABLE
 Deployment path ............. PROVEN / NOT PROVEN / BLOCKED

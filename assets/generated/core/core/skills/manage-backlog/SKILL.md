@@ -127,6 +127,8 @@ When implementation is requested, open the exact Issue and repository state,
 check requirements readiness and scope, and follow `/start-work`. Use applicable risk-based review/CI/human-acceptance/`/deliver` gates in the capable current session. Close ordinary engineering work with exact accepted delivery evidence when its requirements are met, or with an explicit `not planned` rationale. Do not hold closure solely for routine unexercised consumer usage. Keep required material proof explicitly tracked; route actual regressions through the existing owning Issue or linked upstream regression Issue. Distinguish engineering completion, published availability, consumer adoption and Production verification; a board's `Done`
 is derived from documented Issue/PR evidence.
 
+For material completion or historical disposition, use ENGINEERING_BACKLOG.md's Completion reconciliation record. Review is read-only; existing authorized closure or explicit batch preview/revalidation/readback governs any write. Reuse an already recorded outcome instead of duplicating it.
+
 **Never describe feedback as Released solely because its GitHub Issue closed.**
 Preserve the original Issue and distinguish engineering closure from separately
 verified deployment evidence.

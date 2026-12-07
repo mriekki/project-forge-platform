@@ -130,6 +130,8 @@ Do not treat deferred application scaffolding or optional remote environments as
 
 When implementation has begun, summarize the current work item and only delivery states supported by evidence.
 
+When work-item completion or remaining acceptance needs clarification, reuse ENGINEERING_BACKLOG.md's Completion reconciliation dispositions and exact evidence links. Report only observed status and the next action; this remains read-only, not closure authority.
+
 Different workstations may work on independent work items/branches concurrently. Same-branch remote advancement is coordination evidence, not corruption.
 
 If work is delivery-complete and deployment is the next useful action, identify the exact project-defined environment; do not assume Staging unless topology/policy says so.
@@ -212,4 +214,4 @@ Next:
   /deploy demo
 ```
 
-Do not perform that action from `/progress`.
+For routine human actions, use the exact available Developer Console command from the shared local development guidance rather than requiring a new AI conversation. Do not perform that action from `/progress`.

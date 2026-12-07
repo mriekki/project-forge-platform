@@ -43,6 +43,8 @@ After opening/reloading the intended editor workspace:
 - [ ] path-specific instructions are recognized/applied for matching files when the host supports them.
 - [ ] the human controls the routine model/tier; the workspace does not silently pin or upgrade it.
 
+- [ ] when the accepted package declares Developer Console commands, verify its managed installer file status and actual sidebar/command availability after any requested reload. Developer Console is available without Copilot; deferred scaffolds may lack build/run/debug operations. Verify a representative supported action without a model call when appropriate; do not run unrelated runtime or deployment operations simply to qualify the editor.
+
 The work-item Explorer decoration is an evidence-derived editor view, not a workflow authority. Its installation/readiness is reported separately from application runtime/build readiness.
 
 ## Native Codex in VS Code (optional)

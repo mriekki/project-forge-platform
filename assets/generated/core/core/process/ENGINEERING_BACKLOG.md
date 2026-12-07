@@ -244,6 +244,39 @@ closure authority or an approved not-planned/duplicate disposition.
 
 Close ordinary engineering Issues with accepted scoped implementation, appropriate review, required CI and verified delivery, when their acceptance criteria are met. Routine unexercised real-Project use alone need not hold engineering closure open; distinguish published availability and actual consumer adoption. Retain unmet material acceptance obligations explicitly on the owning Issue with evidence needed and trigger, never relabel mandatory proof optional. A coordinating Issue closes only after required cross-repo integration is accepted. If real adoption/use reveals a regression, reconcile an existing related Issue or create a linked regression Issue through the authorized canonical tracker; record affected version/profile, reproduction, observed checks and original delivery reference. Keep private evidence private. Neither a closed Issue nor a merged PR proves the change was deployed. In-app reporter status must reflect actual GitHub state and separately verified deployment facts; do not label a fix Released merely because its Issue was closed.
 
+### Completion reconciliation (when material)
+
+Reuse the owning Issue/PR and existing closure authority; no separate tracker, new approval or mandatory report for routine reads. When completion, remaining obligations or historical disposition actually need reconciliation, record a concise result with:
+
+- Exact canonical Issue URL, observed state and updated timestamp; original accepted criteria and links to explicitly approved changes.
+- Each material criterion, its observed status and exact evidence link (reviewed revision, required review/PR and main CI, receipt, provider or deployment proof only as applicable); distinguish reported, observed and unverified evidence.
+- Engineering delivery versus released availability, consumer adoption and operational/Production completion; disposition, remaining obligation, responsible actor and next action.
+
+Select the disposition for the actual requested scope, not just the delivered PR:
+
+| Disposition | Evidence and action |
+| --- | --- |
+| COMPLETE | All material accepted criteria satisfied, including applicable review and required PR/main CI; close only under existing closure authority. |
+| PARTIAL-FOLLOW-UP | Accepted delivered slice, remaining material criterion explicitly retained on the owning Issue or verified authorized linked follow-up; no automatic closing keyword for incomplete scope. |
+| WAITING-ACCEPTANCE | Pending CI or outstanding required review, security, provider, device, release or Production proof; retain the unmet obligation and its trigger; never waive mandatory proof. |
+| BLOCKED | Observed failure or missing prerequisite that prevents progress; retain evidence and next recovery action. |
+| SUPERSEDED-DUPLICATE | Verified overlapping canonical work or explicitly approved not-planned disposition; preserve original history and link the successor. |
+| INSUFFICIENT-EVIDENCE | Ambiguous identity, inaccessible proof, conflicting or changed accepted criteria/state; no stale write, reconcile first. |
+
+For a historical failed publication/request, identify the exact original requested subject/source/version and observed failure, then link any separately verified successor receipt with its own identity. A later release is not proof the original request succeeded. Retire only with explicit approved not-planned rationale; if already retired and successor proof is unavailable, preserve that disposition without asserting replacement success or rewriting history. Do not start a new publication or create a duplicate follow-up to reconcile historical evidence.
+
+Use the existing batch preview, immediate revalidation and readback for approved cleanup; routine already-authorized delivery finalization does not need another approval. On resume re-read the canonical Issue and current evidence. If scope, state, updated timestamp or criteria changed (including a concurrent close/reopen), reconcile before a write. If the same verified outcome is already recorded, do not repeat the comment or close action. Do not retry an ambiguous write until readback resolves it.
+
+#### Completion scenarios (synthetic guidance examples, not live proof)
+
+- C1: Exact Issue, all accepted criteria and applicable PR/main CI green → COMPLETE under existing authority; repeat → no redundant comment or close.
+- C2: Pending CI or required security/provider/device/Production proof outstanding → WAITING-ACCEPTANCE; no close.
+- C3: Accepted slice, material criterion remaining → PARTIAL-FOLLOW-UP; preserve existing linked obligation.
+- C4: Observed failed required check or absent prerequisite → BLOCKED; retain evidence.
+- C5: Ambiguous ID, changed criteria, concurrent closure/reopen or inaccessible proof → INSUFFICIENT-EVIDENCE; no stale write.
+- C6: Exact failed historical request, verified distinct successor receipt and approved not-planned rationale → SUPERSEDED-DUPLICATE; original failure remains failure.
+- C7: Already retired historical request, replacement receipt unavailable → preserve recorded not-planned state; no assertion of replacement success or repeated write.
+
 GitHub Projects is **explicitly deferred beyond initial release**. When later selected, the Builder may use Inbox/Triage, Now/Next/Later and Ready/In Progress/Blocked/Done views across authorized repositories. Board creation, fields, visibility and automation require their own verification and approval; no absent board or unavailable Projects API may block the Issue workflow.
 
 ## Initial release acceptance

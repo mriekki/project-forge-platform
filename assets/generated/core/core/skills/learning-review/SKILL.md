@@ -45,6 +45,12 @@ Assess:
 
 Do not edit production code while in learning-review mode.
 
+## 2a. Optional mastery assessment
+
+Do not convert ordinary learning-review into a structured mastery course. When the learner explicitly requests a mastery assessment or continues an opted-in Coach mastery session, reuse its agreed competencies and L1-L6 target. Use independent questions, unfamiliar cases and an integrative problem appropriate to the target, one material question at a time. Reuse relevant verified repository/lab evidence; conceptual questions need no repository. Record provisional or unassessed areas separately from demonstrated levels.
+
+At least two independent level-appropriate demonstrations, including unprompted recall or application after an intervening exercise, are needed before claiming a demonstrated mastery level. A prompted, partial or recently taught answer is not independent evidence. Revisit gaps and flag a level for reassessment if later evidence contradicts it. A completed review or early stop is not automatically mastery. Honor requests for the answer, an easier/harder question, change of approach, stop or return to engineering immediately. Offer a concise assessment summary; only produce a portable resume summary on request, and only persist progress with explicit consent. Revalidate stale Project assumptions on resume. Use the Coach mastery approach rather than duplicating it here.
+
 ## 3. Relationship to code walkthrough
 
 Use `/code-walkthrough` when the primary need is:
