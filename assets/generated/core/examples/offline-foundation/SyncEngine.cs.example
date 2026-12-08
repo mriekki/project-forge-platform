@@ -1,0 +1,95 @@
+// Optional reference. The application owns identity, authorization and storage.
+using System.Security.Cryptography;
+using System.Text.Json;
+
+namespace ProjectOfflineReference;
+
+public sealed record Scope(string AccountId, string ScopeId);
+public sealed record Operation(string OperationId, string TargetId, long BaseRevision, string ProposedStateJson);
+public sealed record Snapshot(long Revision, string StateJson);
+public enum OutcomeKind { Applied, Duplicate, Conflict, Unauthorized, Invalid, OperationIdReused }
+public sealed record Outcome(OutcomeKind Kind, Snapshot? Snapshot = null);
+public sealed record RecordedOutcome(string PayloadHash, Outcome Outcome);
+
+public interface IStore
+{
+    // One durable transaction with write serialization/optimistic concurrency.
+    // Commit state and outcome together; rollback both on failure.
+    Task<T> InTransactionAsync<T>(Func<ITransaction, CancellationToken, Task<T>> action, CancellationToken ct);
+}
+
+public interface ITransaction
+{
+    // Scope is derived from current authenticated server context, never request body.
+    // Check target and operation permission, including duplicate replay.
+    Task<bool> IsAuthorizedAsync(Scope scope, string targetId, string permission, CancellationToken ct);
+    Task<RecordedOutcome?> FindAsync(Scope scope, string operationId, CancellationToken ct);
+    Task<Snapshot?> ReadAsync(Scope scope, string targetId, CancellationToken ct);
+    // Application validates domain rules, size and permissible state transitions.
+    Task<bool> ValidateAsync(Scope scope, string targetId, Snapshot current, string proposedJson, CancellationToken ct);
+    Task SaveAsync(Scope scope, string targetId, Snapshot snapshot, CancellationToken ct);
+    Task RecordAsync(Scope scope, string operationId, RecordedOutcome outcome, CancellationToken ct);
+}
+
+public sealed class SyncEngine(IStore store)
+{
+    private const long MaxSafeRevision = 9_007_199_254_740_991L;
+
+    public Task<Outcome> ApplyAsync(Scope trustedScope, Operation op, string permission, CancellationToken ct = default)
+    {
+        if (string.IsNullOrWhiteSpace(trustedScope.AccountId) || string.IsNullOrWhiteSpace(trustedScope.ScopeId)
+            || string.IsNullOrWhiteSpace(op.OperationId) || string.IsNullOrWhiteSpace(op.TargetId)
+            || string.IsNullOrWhiteSpace(permission) || op.BaseRevision < 0 || op.BaseRevision > MaxSafeRevision
+            || !IsJson(op.ProposedStateJson))
+            return Task.FromResult(new Outcome(OutcomeKind.Invalid));
+
+        // Bind the entire payload and server-chosen permission to the durable operation ID.
+        var hash = Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(new
+        {
+            op.TargetId, op.BaseRevision, op.ProposedStateJson, permission
+        })));
+        return store.InTransactionAsync(async (tx, token) =>
+        {
+            if (!await tx.IsAuthorizedAsync(trustedScope, op.TargetId, permission, token))
+                return new Outcome(OutcomeKind.Unauthorized);
+
+            var recorded = await tx.FindAsync(trustedScope, op.OperationId, token);
+            if (recorded is not null)
+            {
+                if (!string.Equals(recorded.PayloadHash, hash, StringComparison.Ordinal))
+                    return new Outcome(OutcomeKind.OperationIdReused);
+                return recorded.Outcome.Kind == OutcomeKind.Applied
+                    ? recorded.Outcome with { Kind = OutcomeKind.Duplicate }
+                    : recorded.Outcome;
+            }
+
+            // A missing target is not implicitly created. The application supplies
+            // an authorized revision-zero initial state if offline creation is permitted.
+            var current = await tx.ReadAsync(trustedScope, op.TargetId, token);
+            if (current is null || current.Revision < 0 || current.Revision > MaxSafeRevision || !IsJson(current.StateJson))
+                return new Outcome(OutcomeKind.Invalid);
+            if (op.BaseRevision != current.Revision)
+            {
+                var conflict = new Outcome(OutcomeKind.Conflict, current);
+                await tx.RecordAsync(trustedScope, op.OperationId, new(hash, conflict), token);
+                return conflict;
+            }
+            if (current.Revision == MaxSafeRevision ||
+                !await tx.ValidateAsync(trustedScope, op.TargetId, current, op.ProposedStateJson, token))
+                return new Outcome(OutcomeKind.Invalid);
+
+            var updated = new Snapshot(current.Revision + 1, op.ProposedStateJson);
+            var applied = new Outcome(OutcomeKind.Applied, updated);
+            await tx.SaveAsync(trustedScope, op.TargetId, updated, token);
+            await tx.RecordAsync(trustedScope, op.OperationId, new(hash, applied), token);
+            return applied;
+        }, ct);
+    }
+
+    private static bool IsJson(string? value)
+    {
+        if (value is null) return false;
+        try { using var document = JsonDocument.Parse(value); return true; }
+        catch (JsonException) { return false; }
+    }
+}

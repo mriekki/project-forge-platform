@@ -157,6 +157,8 @@ A project can be generated, set up, and accepted as an engineering workspace eve
 | CI baseline | CI exists before substantive implementation and becomes reusable evidence throughout delivery. |
 | Provenance | `PROJECT_BOOTSTRAP.json`, `PROJECT_FORGE_BASELINE.json`, component baselines, `DEV_ENVIRONMENT.json`, and `SCAFFOLD_PLAN.json` make generated state inspectable. |
 
+**Optional PWA offline foundation:** for React/TypeScript + .NET/SQLite Projects, the [offline foundation reference](offline-foundation/README.md) provides copy-on-opt-in examples for cached reads and queued edits. The package delivers inert reference files only; application data policy, authorization, conflict handling and integration remain Project-owned. No automatic scaffold or setup action.
+
 **Important distinction:** machine success is evidence, not human acceptance. Setup and doctor checks can prove tools are ready; the human still decides whether the checkout is actually usable.
 
 ---

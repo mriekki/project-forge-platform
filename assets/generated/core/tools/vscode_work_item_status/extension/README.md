@@ -47,3 +47,59 @@ Project Forge should foreground only the exact PRIMARY review subject automatica
 Open **Project Forge** in the Activity Bar, or choose **Project Forge: Open Developer Console** from the Command Palette to focus the view. You can also use the **Project Forge:** command palette entries (Build, Run, Stop, Restart, Debug, Test, Status, Setup, Pull Latest, Git Status, PR / CI Status, Open Backlog). Actions use declared folder-owned tasks and debugger configurations; unsupported actions remain unavailable. Choose the exact Project folder and task when more than one is offered. The existing Work Items Explorer and review commands remain separate.
 
 Use normal Project setup/update to install the managed extension, then reload VS Code once if requested. No Copilot subscription is required. Installation files do not establish editor activation: use Project Forge: Work Item Diagnostics and actual command execution. Direct task actions do not invoke a model; failures may be investigated using optional AI assistance. Pull Latest requires an explicit current-branch fast-forward confirmation and never switches branches or discards local work. Existing skills and terminal/task entry points remain supported.
+
+### Compact Console
+
+Development is expanded initially; Workspace and Project Forge are collapsed.
+Learning & Coaching is optional and initially hidden. Use **Project Forge:
+Configure Console Groups** or **Restore Console Defaults** to change
+Developer-local visibility without editing Project files. All commands remain
+available from the Command Palette.
+
+The Project Forge group shows the installed package/profile from the existing
+baseline (not a fresh stable release or baseline-integrity verification).
+Environment Check uses Source Doctor or declared Project tool maintenance
+inventory and local Core recorded-hash checks. It reports editor/host and
+GitHub access observations, distinguishes version presence from runtime
+readiness, and routes unresolved runtime/dependency evidence to existing Status
+or `/setup status`. A unique declared local Status task is reused as the
+Project's runtime-status operation and its actual terminal output remains
+the runtime evidence. It does not install tools, build, start or probe Production.
+
+Open Documentation and Learning & Coaching pick existing workspace-contained
+documents; opening Markdown uses the existing review-artifact helper. AI skill
+choices copy an explicit command for voluntary use; nothing invokes an AI model
+or writes learning progress automatically.
+
+Usage is also initially hidden. Usage Report selects the exact Project from its
+local GitHub origin and refreshes the explicitly enabled registered local
+reporter before showing the selected UTC period. A failed refresh is visibly
+stale; no observations does not mean zero. Usage Setup offers optional reuse,
+configure from a previously prepared private native export, skip, or disable
+the reporter. Normal Setup offers onboarding only for an unregistered Project
+without a remembered skip. Native exporter settings, activation and disablement
+remain separately controlled and verified by the Developer; no AI call or
+automatic collection is performed.
+
+Update Project Forge is a read-only stable identity check: pin the public
+descriptor commit, verify its immutable documents, compare the exact receipt
+identity and predecessor digest with registry metadata, and show installed
+profile, stable observation and local work status. It never runs the target
+package or applies changes. The existing /project-forge-update workflow
+performs canonical receipt validation, complete installed baseline/target
+preview, generated metadata reconciliation and explicit approved apply.
+Source workspaces use their normal Git/release workflow, not consumer updates.
+
+### Post-update readiness
+
+The shared installed helper at `tools/project-forge-setup/readiness.py` reports
+the applicable local Console, optional Usage and protected follow-up dimensions.
+Environment Check and Update Project Forge use its read-only status; the
+explicit normal Setup operation can run its bounded same-ID Console refresh.
+The canonical update skill handles exact package preview/acceptance/delivery
+and the approved post-delivery follow-up in the actual primary checkout.
+No package update or editor reload runs automatically in the Console.
+The installer reports files, while a matching active extension in the
+selected VS Code host can establish observed activation. An older installed
+package without this helper keeps its existing setup behavior. Usage
+onboarding may be deferred with Later, skipped, or explicitly opened again.

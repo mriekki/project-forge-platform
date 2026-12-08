@@ -116,7 +116,9 @@ def _private(path: Path, *, directory: bool) -> None:
 
 
 class UsageStore:
-    def __init__(self, directory: Path, *, create: bool = False):
+    def __init__(self, directory: Path, *, create: bool = False, read_only: bool = False):
+        if create and read_only:
+            raise UsageError("Read-only status cannot create reporting storage")
         root = Path(directory).expanduser().resolve()
         if any((parent / ".git").exists() for parent in (root, *root.parents)):
             raise UsageError("Usage storage must be outside Git repositories")
@@ -134,7 +136,13 @@ class UsageStore:
         if not path.is_file():
             raise UsageError("Usage reporting is not configured")
         _private(path, directory=False)
-        self.db = sqlite3.connect(path)
+        # Status must not create or recover a database. The reporter uses
+        # rollback-journal mode; refuse unexpected sidecars during discovery.
+        if read_only and any(Path(str(path) + suffix).exists()
+                             for suffix in ("-journal", "-wal", "-shm")):
+            raise UsageError("Usage storage is busy or needs recovery; retry status")
+        self.db = (sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)
+                   if read_only else sqlite3.connect(path))
         try:
             version = self.db.execute("PRAGMA user_version").fetchone()[0]
             if version == 0 and create:

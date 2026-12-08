@@ -105,7 +105,7 @@ NEXT
 /setup local | /setup remote | /setup <environment> | /next-step
 ```
 
-Do not silently repair state during `status`.
+Do not silently repair state during `status`. When the installed shared readiness helper exists, use `python -B tools/project-forge-setup/readiness.py status` for the Console and optional usage dimensions, retaining existing local/runtime/protected status checks. It reports observed local readiness, not accepted package delivery or host activation. Do not run its apply mode during status.
 
 ## 2A. Periodic tool maintenance
 
@@ -161,7 +161,7 @@ Stop before destructive replacement, unrelated machine mutation, secret disclosu
 
 When `tools/project-forge-vscode/work-item-status/install.py` exists and its packaged extension declares `projectForge.console.build`, treat the Developer Console as normal editor setup independent of the work-item tracker. Preserve existing work-item support for older packages using `github-issues` (including Issue-only Projects) or `local-docs` with local `docs/work-items` folders. Resolve the actual workspace source first; report invalid configuration rather than guessing. The generated non-AI setup may already install this same extension; reuse observed installer results and do not reinstall unnecessarily.
 
-For `/setup status`, remain read-only. For the supported console or either applicable work-item model, run:
+For `/setup status`, remain read-only. Reuse the shared readiness status report above; when the helper is absent, for the supported console or either applicable work-item model run:
 
 ```text
 python tools/project-forge-vscode/work-item-status/install.py status --json
@@ -169,7 +169,20 @@ python tools/project-forge-vscode/work-item-status/install.py status --json
 
 Report the returned file state as the `Developer Console` setup dimension when supported, and report `Work-item Explorer` separately according to the configured tracker. If neither tracking model is applicable, report the work-item view `NOT APPLICABLE` separately from the console; do not create a local work-item hierarchy merely to enable badges. File presence is not activation; verify the actual host through **Project Forge: Work Item Diagnostics** when available.
 
-For normal `/setup` and `/setup local`, when either tracking model is applicable or the packaged Developer Console is supported, run the bounded Project Forge installer if normal setup has not already established file presence:
+For normal `/setup` and `/setup local`, when either tracking model is applicable or the packaged Developer Console is supported, reuse the shared readiness helper when installed in the selected trusted primary checkout:
+
+```text
+python -B tools/project-forge-setup/readiness.py apply --setup
+```
+
+This is ordinary explicitly invoked setup authority, not a replacement for
+accepted-update context. It checks the recorded managed helper bytes and
+uses only the existing installer when needed. If the helper reports
+action-needed/unverified, preserve the work and surface its supported
+next action; do not fall back to an unguarded install to bypass refusal.
+Use its report to avoid redundant installer calls. For older packages
+without the helper, run the bounded Project Forge installer if normal setup
+has not already established file presence:
 
 ```text
 python tools/project-forge-vscode/work-item-status/install.py install --json
@@ -375,7 +388,7 @@ Never ask the developer to paste credentials into chat.
 
 ### Optional Copilot usage reporting
 
-When the installed package contains `tools/project-forge-copilot-usage/usage.py`, mention its adjacent README and deterministic `status`, `refresh` and `report` commands during normal workstation onboarding if relevant. Collection and household sharing are explicit per-Developer opt-ins. Ordinary setup, update and extension installation must not enable telemetry, initialize a reporting store, or require a Copilot subscription. Native exporter configuration and actual capture/disablement are separate from ordinary setup readiness.
+When the installed package contains `tools/project-forge-copilot-usage/usage.py`, reuse the shared readiness report's optional Project state on first applicable normal setup (including after a package update). If the shared helper is absent, resolve the exact canonical GitHub origin and run the reporter's read-only `project-status --repository owner/repo`. For unconfigured or unregistered Projects, offer one optional enable/reuse/Later/Skip choice; existing registered, disabled, declined or deferred status does not require another prompt. Reuse the shared readiness helper's optional state when present. Explicit skip uses `skip-project --repository owner/repo`; explicit Later uses `defer-project --repository owner/repo` when supported. Both remember the local decision without creating a reporting database. Older reporters without Later retain their existing skip choice. Never infer consent from dismissal. The optional Console command **Project Forge: Usage Setup** provides the same choice even when its group is hidden. If not using the extension, use the adjacent README, non-storing `probe`, explicit `configure --initial-only` or `register-project` after personal consent; never substitute guessed paths/aliases or change previously approved selection. For a registered Project, `report-project --repository owner/repo --period week` refreshes and reports deterministically. Collection and household sharing are explicit per-Developer opt-ins. Ordinary setup, update and extension installation must not enable telemetry, initialize a reporting store, or require a Copilot subscription. Native exporter configuration and actual capture/disablement are separate from ordinary setup readiness; preserve private paths/content/identity boundaries. Unknown/incompatible exporter or unavailable status is optional action-needed, not a setup blocker.
 
 ## 6. Present guided environment setup selection
 

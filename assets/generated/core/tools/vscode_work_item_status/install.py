@@ -93,6 +93,7 @@ def status(root: Path) -> dict[str, Any]:
     expected = ("package.json", "extension.js", "console.js", "console.svg", "README.md")
     wanted = numeric_version(version)
     newer = []
+    older = []
     if root.is_dir():
         for candidate in root.iterdir():
             if not candidate.is_dir() or not candidate.name.startswith(extension_id + "-"):
@@ -100,6 +101,8 @@ def status(root: Path) -> dict[str, Any]:
             installed = candidate.name[len(extension_id) + 1:]
             if numeric_version(installed) > wanted:
                 newer.append((numeric_version(installed), candidate, installed))
+            elif numeric_version(installed) and numeric_version(installed) < wanted:
+                older.append((numeric_version(installed), installed))
     if newer:
         _, target, version = max(newer, key=lambda row: row[0])
         try:
@@ -124,6 +127,7 @@ def status(root: Path) -> dict[str, Any]:
         "version": version,
         "status": "files-present" if files_present else "action-needed" if newer else "not-installed",
         "newerInstalled": bool(newer),
+        "olderInstalledVersion": max(older)[1] if older else None,
         "path": str(target),
         "reloadRequired": False,
         "activationStatus": "unverified" if files_present else "not-applicable",

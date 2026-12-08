@@ -53,6 +53,8 @@ function failureCode(error) {
   if (error && (error.killed || error.code === 'ETIMEDOUT')) return 'request timed out';
   if (error && error.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') return 'response exceeds limit';
   const stderr = String(error && error.stderr || '');
+  if (/Another local usage operation is active/.test(stderr)) return 'Another local usage operation is active';
+  if (/Usage reporting: (Unsupported native|No supported usage span records|Malformed native JSONL|Content or named identity attribute found)/.test(stderr)) return 'Unsupported native export';
   if (/rate limit/i.test(stderr)) return 'GitHub rate limit';
   if (/not logged|auth login|authentication|HTTP 401|HTTP 403/i.test(stderr)) return 'GitHub authentication or access unavailable';
   if (/HTTP 404/i.test(stderr)) return 'repository or evidence unavailable';
@@ -60,10 +62,10 @@ function failureCode(error) {
   return 'command failed';
 }
 
-async function command(commandName, args, cwd) {
+async function command(commandName, args, cwd, timeout = 15000) {
   try {
     const result = await execFileAsync(commandName, args, {
-      cwd, encoding: 'utf8', timeout: 15000, windowsHide: true, maxBuffer: MAX_OUTPUT,
+      cwd, encoding: 'utf8', timeout, windowsHide: true, maxBuffer: MAX_OUTPUT,
       env: { ...process.env, GH_PROMPT_DISABLED: '1', GIT_TERMINAL_PROMPT: '0', GH_NO_UPDATE_NOTIFIER: '1' },
     });
     return { ok: true, value: (result.stdout || '').trim() };
@@ -872,7 +874,7 @@ async function collectRootSnapshots(folders, compute, readAuthority, ensureWatch
 }
 
 function activate(context, dependencies = {}) {
-  require('./console.js').activateConsole(context, vscode, {command, checkoutEvidence, workspaceSource});
+  require('./console.js').activateConsole(context, vscode, {command, checkoutEvidence, workspaceSource, githubOrigin});
   const provider = new WorkItemDecorationProvider();
   const tree = new WorkItemTree();
   context.subscriptions.push(provider, tree,

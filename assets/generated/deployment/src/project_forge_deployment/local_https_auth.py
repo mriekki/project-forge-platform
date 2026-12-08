@@ -2593,7 +2593,7 @@ def _verify_enrolled_custody(
     image = _maintenance_inspect(docker, "image", app["Image"])
     if not image or image.get("Id") != app["Image"]:
         raise DeploymentKitError("The exact enrolled application image is unavailable.")
-    fingerprint = _state_snapshot_hash({
+    inventory = {
         "runtime": _snapshot_hash(snapshot),
         "containers": {key: {
             field: item[field] for field in ("Image", "Config", "HostConfig", "Mounts")
@@ -2601,9 +2601,33 @@ def _verify_enrolled_custody(
         "storage": {key: value for key, value in volumes.items() if key != "/auth-backup"},
         "caddyStorage": caddy_volumes,
         "ca": state["caSha256"],
-    })
-    if state.get("custodyFingerprint", fingerprint) != fingerprint:
-        raise DeploymentKitError("The recorded stopped custody inventory changed.")
+    }
+    fingerprint = _state_snapshot_hash(inventory)
+    recorded = state.get("custodyFingerprint", fingerprint)
+    if recorded != fingerprint:
+        # Docker can report an explicitly disabled OOM-kill setting as null
+        # after a migration-created successor first starts. Reconstruct only
+        # the recorded value, never normalize the observed inventory.
+        successor = inventory["containers"]["appContainer"]
+        host_config = successor["HostConfig"]
+        if (
+            state.get("lifecycle") == "enrolled-resume-intent"
+            and state.get("custodyCreated") is True
+            and (running or (containment and observed.get("Status") == "exited"))
+            and snapshot["containers"]["appContainer"]["Id"] == app["Id"]
+            and "OomKillDisable" in host_config
+            and host_config["OomKillDisable"] is None
+        ):
+            alternate = {
+                **inventory, "containers": {
+                    **inventory["containers"], "appContainer": {
+                        **successor, "HostConfig": {**host_config, "OomKillDisable": False},
+                    },
+                },
+            }
+            fingerprint = _state_snapshot_hash(alternate)
+        if recorded != fingerprint:
+            raise DeploymentKitError("The recorded stopped custody inventory changed.")
     return app["Id"], fingerprint, process_window
 
 
