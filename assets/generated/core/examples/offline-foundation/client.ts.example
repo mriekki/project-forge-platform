@@ -1,0 +1,266 @@
+// Optional reference. Copy into app-owned code only after reviewing data policy.
+export type Scope = Readonly<{ accountId: string; scopeId: string }>;
+export type Snapshot = { revision: number; stateJson: string };
+export type Operation = {
+  operationId: string; targetId: string; baseRevision: number; proposedStateJson: string;
+};
+export type Reply =
+  | ({ kind: 'applied' | 'duplicate' | 'conflict' } & Snapshot)
+  | { kind: 'unauthorized' | 'invalid' | 'operationIdReused' };
+export type Status = 'offline' | 'pending' | 'conflict' | 'synced';
+type Entry = Operation & { accountId: string; scopeId: string; sequence: number; conflict: boolean };
+type Cached = Snapshot & { accountId: string; scopeId: string; targetId: string };
+export class TransportError extends Error {}
+export class ScopeChanged extends Error {}
+export class ReviewedRevisionChanged extends Error {}
+export type ConflictResolution =
+  | { kind: 'discard' }
+  | { kind: 'replace'; reviewedRevision: number; proposedStateJson: string };
+
+function checkReviewedRevision(revision: number): void {
+  if (!Number.isSafeInteger(revision) || revision < 0)
+    throw new Error('A nonnegative safe integer reviewed revision is required');
+}
+
+function request<T>(r: IDBRequest<T>): Promise<T> {
+  return new Promise((resolve, reject) => {
+    r.onsuccess = () => resolve(r.result);
+    r.onerror = () => reject(r.error);
+  });
+}
+function completion(tx: IDBTransaction): Promise<void> {
+  return new Promise((resolve, reject) => {
+    tx.oncomplete = () => resolve();
+    tx.onabort = () => reject(tx.error ?? new Error('IndexedDB transaction aborted'));
+    tx.onerror = () => reject(tx.error);
+  });
+}
+function checkSnapshot(s: Snapshot): void {
+  if (!Number.isSafeInteger(s.revision) || s.revision < 0 || typeof s.stateJson !== 'string')
+    throw new Error('Invalid server snapshot');
+  JSON.parse(s.stateJson);
+}
+
+export class OfflineClient {
+  private db?: Promise<IDBDatabase>;
+  private closed = false;
+  private replay?: Promise<Status>;
+  private maintenance = false;
+  private readonly scope: Scope;
+  constructor(
+    private readonly databaseName: string,
+    scope: Scope,
+    private readonly currentScope: () => Scope | null,
+    private readonly online: () => boolean = () => navigator.onLine,
+    private readonly factory: IDBFactory = indexedDB,
+  ) {
+    if (!databaseName.trim() || !scope.accountId.trim() || !scope.scopeId.trim())
+      throw new Error('An application database and authenticated scope are required');
+    this.scope = { ...scope };
+  }
+  private assertScope(): void {
+    const current = this.currentScope();
+    if (this.closed || current?.accountId !== this.scope.accountId || current.scopeId !== this.scope.scopeId)
+      throw new ScopeChanged('Offline scope is no longer current');
+  }
+  private get key(): [string, string] { return [this.scope.accountId, this.scope.scopeId]; }
+  private open(): Promise<IDBDatabase> {
+    this.assertScope();
+    if (!this.db) {
+      this.db = new Promise<IDBDatabase>((resolve, reject) => {
+        const req = this.factory.open(this.databaseName, 1);
+        req.onupgradeneeded = () => {
+          const db = req.result;
+          const snapshots = db.createObjectStore('snapshots', { keyPath: ['accountId', 'scopeId', 'targetId'] });
+          snapshots.createIndex('scope', ['accountId', 'scopeId']);
+          const queue = db.createObjectStore('queue', { keyPath: 'sequence', autoIncrement: true });
+          queue.createIndex('scope', ['accountId', 'scopeId']);
+          queue.createIndex('operation', ['accountId', 'scopeId', 'operationId'], { unique: true });
+        };
+        req.onerror = () => reject(req.error);
+        req.onblocked = () => reject(new Error('Offline database upgrade blocked'));
+        req.onsuccess = () => {
+          const db = req.result;
+          db.onversionchange = () => { db.close(); this.closed = true; };
+          if (this.closed) { db.close(); reject(new ScopeChanged('Offline client closed')); }
+          else resolve(db);
+        };
+      });
+    }
+    return this.db;
+  }
+  private async transaction<T>(stores: string[], mode: IDBTransactionMode,
+    work: (tx: IDBTransaction) => Promise<T>): Promise<T> {
+    const db = await this.open();
+    this.assertScope();
+    const tx = db.transaction(stores, mode);
+    const done = completion(tx);
+    // Observe early abort even if a request rejects before completion is awaited.
+    void done.catch(() => {});
+    try {
+      const result = await work(tx);
+      this.assertScope();
+      await done;
+      this.assertScope();
+      return result;
+    } catch (error) {
+      try { tx.abort(); } catch { /* already finished */ }
+      await done.catch(() => {});
+      throw error;
+    }
+  }
+  private async putSnapshot(tx: IDBTransaction, targetId: string, value: Snapshot): Promise<void> {
+    checkSnapshot(value);
+    const store = tx.objectStore('snapshots');
+    const old = await request<Cached | undefined>(store.get([...this.key, targetId]));
+    this.assertScope();
+    if (!old || value.revision > old.revision) {
+      await request(store.put({ ...this.scope, targetId, revision: value.revision, stateJson: value.stateJson }));
+    } else if (value.revision === old.revision && value.stateJson !== old.stateJson) {
+      throw new Error('Different state at the same server revision');
+    }
+  }
+  async saveSnapshot(targetId: string, value: Snapshot): Promise<void> {
+    if (!targetId.trim()) throw new Error('Target required');
+    await this.transaction(['snapshots'], 'readwrite', tx => this.putSnapshot(tx, targetId, value));
+  }
+  async readSnapshot(targetId: string): Promise<Snapshot | undefined> {
+    return this.transaction(['snapshots'], 'readonly', async tx => {
+      const v = await request<Cached | undefined>(tx.objectStore('snapshots').get([...this.key, targetId]));
+      return v && { revision: v.revision, stateJson: v.stateJson };
+    });
+  }
+  async enqueue(targetId: string, reviewedRevision: number, proposedStateJson: string,
+    operationId = crypto.randomUUID()): Promise<string> {
+    checkReviewedRevision(reviewedRevision);
+    if (!targetId.trim() || !operationId.trim()) throw new Error('Target and operation ID required');
+    JSON.parse(proposedStateJson);
+    return this.transaction(['snapshots', 'queue'], 'readwrite', async tx => {
+      const cached = await request<Cached | undefined>(tx.objectStore('snapshots').get([...this.key, targetId]));
+      this.assertScope();
+      if (!cached) throw new Error('A synchronized base snapshot is required');
+      if (cached.revision !== reviewedRevision)
+        throw new ReviewedRevisionChanged('Snapshot changed; retain draft and review the current revision');
+      await request(tx.objectStore('queue').add({
+        ...this.scope, operationId, targetId, baseRevision: reviewedRevision, proposedStateJson, conflict: false,
+      }));
+      return operationId;
+    });
+  }
+  private async entries(): Promise<Entry[]> {
+    return this.transaction(['queue'], 'readonly', async tx =>
+      (await request<Entry[]>(tx.objectStore('queue').index('scope').getAll(this.key)))
+        .sort((a, b) => a.sequence - b.sequence));
+  }
+  async pending(): Promise<Array<Operation & { conflict: boolean }>> {
+    const entries = await this.entries();
+    this.assertScope();
+    return entries.map(({ operationId, targetId, baseRevision, proposedStateJson, conflict }) =>
+      ({ operationId, targetId, baseRevision, proposedStateJson, conflict }));
+  }
+  async status(): Promise<Status> {
+    const entries = await this.entries();
+    this.assertScope();
+    return entries.some(e => e.conflict) ? 'conflict' : !this.online() ? 'offline' : entries.length ? 'pending' : 'synced';
+  }
+  // Serialize replays in this client; other tabs may retry the same ID.
+  // Server transaction + dedup is the authority, not browser locking.
+  sync(send: (operation: Operation) => Promise<Reply>): Promise<Status> {
+    this.assertScope();
+    if (this.maintenance) throw new Error('Offline queue maintenance is in progress');
+    if (!this.replay) this.replay = this.replayOnce(send).finally(() => { this.replay = undefined; });
+    return this.replay;
+  }
+  private async replayOnce(send: (operation: Operation) => Promise<Reply>): Promise<Status> {
+    this.assertScope();
+    if (!this.online()) return 'offline';
+    // Bound one replay to the starting queue length, but read the current head
+    // before each send. Do not replay a stale list after another tab resolves it.
+    const budget = (await this.entries()).length;
+    for (let i = 0; i < budget; i++) {
+      const [entry] = await this.entries();
+      this.assertScope();
+      if (!this.online()) return 'offline';
+      if (!entry) break;
+      if (entry.conflict) return 'conflict';
+      const { operationId, targetId, baseRevision, proposedStateJson } = entry;
+      let reply: Reply;
+      try { reply = await send({ operationId, targetId, baseRevision, proposedStateJson }); }
+      catch (error) {
+        this.assertScope();
+        if (error instanceof TransportError) return 'offline';
+        throw error;
+      }
+      this.assertScope();
+      if (reply.kind === 'unauthorized') return 'pending';
+      if (reply.kind === 'invalid' || reply.kind === 'operationIdReused')
+        throw new Error('Server rejected queued operation; retained for explicit resolution');
+      if (reply.kind !== 'applied' && reply.kind !== 'duplicate' && reply.kind !== 'conflict')
+        throw new Error('Unknown server reply; retained queued operation');
+      checkSnapshot(reply);
+      if (reply.kind === 'conflict' ? reply.revision === baseRevision : reply.revision !== baseRevision + 1)
+        throw new Error('Unexpected server revision; retained queued operation');
+      const result = reply;
+      await this.transaction(['snapshots', 'queue'], 'readwrite', async tx => {
+        const queue = tx.objectStore('queue');
+        const live = await request<Entry | undefined>(queue.get(entry.sequence));
+        this.assertScope();
+        // Another tab may already have acknowledged or replaced the operation.
+        if (!live || live.operationId !== operationId || live.conflict ||
+            live.accountId !== this.scope.accountId || live.scopeId !== this.scope.scopeId) return;
+        await this.putSnapshot(tx, targetId, result);
+        this.assertScope();
+        if (result.kind === 'conflict') await request(queue.put({ ...live, conflict: true }));
+        else await request(queue.delete(entry.sequence));
+      });
+      if (result.kind === 'conflict') return this.status();
+    }
+    return this.status();
+  }
+  private async maintain(work: () => Promise<void>): Promise<void> {
+    this.assertScope();
+    if (this.replay || this.maintenance) throw new Error('Wait for offline replay or maintenance to finish');
+    this.maintenance = true;
+    try { await work(); } finally { this.maintenance = false; }
+  }
+  // Explicit user decision only: discard one conflicted operation or replace it
+  // with a new ID and the revision actually reviewed. No silent merge.
+  async resolveConflict(operationId: string, resolution: ConflictResolution): Promise<void> {
+    if (resolution?.kind !== 'discard' && resolution?.kind !== 'replace')
+      throw new Error('An explicit discard or replacement decision is required');
+    // Capture the caller's decision before any async boundary.
+    const decision = { ...resolution };
+    if (decision.kind === 'replace') {
+      checkReviewedRevision(decision.reviewedRevision);
+      JSON.parse(decision.proposedStateJson);
+    }
+    await this.maintain(() => this.transaction(['snapshots', 'queue'], 'readwrite', async tx => {
+      const queue = tx.objectStore('queue');
+      const entry = await request<Entry | undefined>(queue.index('operation').get([...this.key, operationId]));
+      this.assertScope();
+      if (!entry?.conflict) throw new Error('Conflict not found in current scope');
+      if (decision.kind === 'discard') { await request(queue.delete(entry.sequence)); return; }
+      const latest = await request<Cached | undefined>(tx.objectStore('snapshots').get([...this.key, entry.targetId]));
+      this.assertScope();
+      if (!latest) throw new Error('Refresh authoritative state before resolving');
+      if (latest.revision !== decision.reviewedRevision)
+        throw new ReviewedRevisionChanged('Snapshot changed; retain conflict and review the current revision');
+      await request(queue.put({ ...entry, operationId: crypto.randomUUID(), baseRevision: decision.reviewedRevision,
+        proposedStateJson: decision.proposedStateJson, conflict: false }));
+    }));
+  }
+  // Explicit application retention decision only; call before invalidating scope.
+  async purge(): Promise<void> {
+    await this.maintain(() => this.transaction(['snapshots', 'queue'], 'readwrite', async tx => {
+      for (const name of ['snapshots', 'queue']) {
+        const store = tx.objectStore(name);
+        const keys = await request<IDBValidKey[]>(store.index('scope').getAllKeys(this.key));
+        for (const key of keys) { this.assertScope(); await request(store.delete(key)); }
+      }
+    }));
+  }
+  close(): void {
+    this.closed = true;
+    void this.db?.then(db => db.close(), () => {});
+  }
+}

@@ -944,7 +944,109 @@ inspect_release_for_attestation() {
         "$manifest_hash" "$version" "$actual" "$generation" "$operation_hash"
 }
 
+# Tunnel observation is deliberately read-only. It does not emit release
+# environment values or accept a workstation-supplied container endpoint.
+tunnel_fail() { echo "Managed tunnel ownership or endpoint unavailable." >&2; exit 42; }
+tunnel_directory() {
+    [[ -d "$1" && ! -L "$1" && "$(stat -c '%u' "$1")" == 0 ]] || tunnel_fail
+    local mode
+    mode="$(stat -c '%a' "$1")" || tunnel_fail
+    (( (8#$mode & 022) == 0 )) || tunnel_fail
+}
+tunnel_metadata() {
+    [[ -f "$1" && ! -L "$1" && "$(stat -c '%u:%a' "$1")" == 0:600 ]] || tunnel_fail
+    # No shell sourcing, no duplicate keys (including optional metadata).
+    awk -F= 'NF < 2 || $1 !~ /^[A-Z][A-Z0-9_]*$/ || seen[$1]++ { exit 1 }' "$1" || tunnel_fail
+}
+tunnel_value() {
+    awk -v key="$2" 'index($0,key "=")==1 {print substr($0,length(key)+2); count++} END {if(count!=1)exit 1}' "$1"
+}
+tunnel_endpoint() {
+    local requested_owner="$EXPECTED_SPEC_SHA" requested_app="$DEPLOY_USER" requested_env="$HELD_LOCK_FD"
+    valid_repo "$requested_owner" && valid_slug "$requested_app" && valid_slug "$requested_env" || tunnel_fail
+    tunnel_directory /srv
+    tunnel_directory "$APP_ROOT"
+    local listing links state owner env app current spec release container image port health state_hash release_hash
+    local selected="" selected_state="" selected_hash="" selected_release_hash="" selected_container="" selected_spec="" selected_port="" selected_health="" selected_current=""
+    local -A containers=()
+    links="$(find "$APP_ROOT" -mindepth 1 -maxdepth 2 -type l -print)" || tunnel_fail
+    [[ -z "$links" ]] || tunnel_fail
+    listing="$(find "$APP_ROOT" -mindepth 3 -maxdepth 3 -name deployment.env -print | sort)" || tunnel_fail
+    [[ -n "$listing" ]] || tunnel_fail
+    while IFS= read -r state; do
+        [[ -n "$state" ]] || tunnel_fail
+        tunnel_directory "$(dirname "$(dirname "$state")")"
+        tunnel_directory "$(dirname "$state")"
+        tunnel_metadata "$state"
+        state_hash="$(sha256sum "$state" | cut -d ' ' -f1)" || tunnel_fail
+        owner="$(tunnel_value "$state" OWNER_REPO)" || tunnel_fail
+        app="$(tunnel_value "$state" APP_SLUG)" || tunnel_fail
+        env="$(tunnel_value "$state" ENVIRONMENT)" || tunnel_fail
+        current="$(tunnel_value "$state" CURRENT_RELEASE)" || tunnel_fail
+        spec="$(tunnel_value "$state" SPEC_SHA256)" || tunnel_fail
+        valid_repo "$owner" && valid_slug "$app" && valid_slug "$env" || tunnel_fail
+        [[ "$state" == "$APP_ROOT/$app/$env/deployment.env" &&
+           "$(tunnel_value "$state" SCHEMA_VERSION)" == "$APP_SCHEMA_VERSION" &&
+           "$spec" =~ ^[0-9a-f]{64}$ && "$current" =~ ^sha256-[0-9a-f]{64}-[0-9a-f]{16}$ ]] || tunnel_fail
+        release="$APP_ROOT/$app/$env/releases/$current/release.env"
+        tunnel_directory "$APP_ROOT/$app/$env/releases"
+        tunnel_directory "$(dirname "$release")"
+        tunnel_metadata "$release"
+        release_hash="$(sha256sum "$release" | cut -d ' ' -f1)" || tunnel_fail
+        [[ "$(tunnel_value "$release" OWNER_REPO)" == "$owner" &&
+           "$(tunnel_value "$release" APP_SLUG)" == "$app" &&
+           "$(tunnel_value "$release" ENVIRONMENT)" == "$env" &&
+           "$(tunnel_value "$release" SCHEMA_VERSION)" == "$APP_SCHEMA_VERSION" &&
+           "$(tunnel_value "$release" SPEC_SHA256)" == "$spec" ]] || tunnel_fail
+        container="$(tunnel_value "$release" CONTAINER_NAME)" || tunnel_fail
+        image="$(tunnel_value "$release" IMAGE)" || tunnel_fail
+        port="$(tunnel_value "$release" RUNTIME_PORT)" || tunnel_fail
+        health="$(tunnel_value "$release" HEALTH_PATH_B64)" || tunnel_fail
+        valid_container "$container" && valid_image "$image" || tunnel_fail
+        [[ "$current" == "sha256-${image##*@sha256:}-${spec:0:16}" &&
+           "$port" =~ ^[1-9][0-9]{0,4}$ && "$health" =~ ^[A-Za-z0-9+/]+={0,2}$ ]] || tunnel_fail
+        valid_port "$port" || tunnel_fail
+        [[ ! -v 'containers[$container]' ]] || tunnel_fail
+        containers[$container]=1
+        [[ "$(sha256sum "$state" | cut -d ' ' -f1)" == "$state_hash" &&
+           "$(sha256sum "$release" | cut -d ' ' -f1)" == "$release_hash" ]] || tunnel_fail
+        if [[ "$owner" == "$requested_owner" && "$app" == "$requested_app" && "$env" == "$requested_env" ]]; then
+            [[ -z "$selected" ]] || tunnel_fail
+            selected="$release"; selected_state="$state"; selected_container="$container"
+            selected_spec="$spec"; selected_port="$port"; selected_health="$health"; selected_current="$current"
+            selected_hash="$state_hash"; selected_release_hash="$release_hash"
+        fi
+    done <<< "$listing"
+    [[ -n "$selected" ]] || tunnel_fail
+    container_identity "$selected_container" || tunnel_fail
+    local cid="$CONTAINER_ID" network endpoint member address network_id endpoint_id
+    [[ "$cid" =~ ^[0-9a-f]{64}$ ]] || tunnel_fail
+    container_image_matches_release "$selected" "$cid" "$selected_container" || tunnel_fail
+    [[ "$(docker inspect --format '{{.State.Status}}' "$cid")" == running ]] || tunnel_fail
+    network="$(docker network inspect --format '{{.Id}} {{.Driver}} {{.Scope}}' "$NETWORK_NAME")" || tunnel_fail
+    [[ "$network" =~ ^([0-9a-f]{64})\ bridge\ local$ ]] || tunnel_fail
+    network_id="${BASH_REMATCH[1]}"
+    endpoint="$(docker inspect --format '{{with index .NetworkSettings.Networks "'"$NETWORK_NAME"'"}}{{.NetworkID}} {{.EndpointID}} {{.IPAddress}}{{end}}' "$cid")" || tunnel_fail
+    [[ "$endpoint" =~ ^([0-9a-f]{64})\ ([0-9a-f]{64})\ ([0-9.]+)$ && "${BASH_REMATCH[1]}" == "$network_id" ]] || tunnel_fail
+    endpoint_id="${BASH_REMATCH[2]}"; address="${BASH_REMATCH[3]}"
+    member="$(docker network inspect --format '{{with index .Containers "'"$cid"'"}}{{.Name}} {{.EndpointID}} {{.IPv4Address}}{{end}}' "$network_id")" || tunnel_fail
+    [[ "$member" =~ ^([^[:space:]]+)\ ([0-9a-f]{64})\ ([0-9.]+)/([0-9]{1,2})$ &&
+       "${BASH_REMATCH[1]}" == "$selected_container" && "${BASH_REMATCH[2]}" == "$endpoint_id" &&
+       "${BASH_REMATCH[3]}" == "$address" ]] || tunnel_fail
+    local prefix="${BASH_REMATCH[4]}"
+    [[ "$(sha256sum "$selected_state" | cut -d ' ' -f1)" == "$selected_hash" &&
+       "$(sha256sum "$selected" | cut -d ' ' -f1)" == "$selected_release_hash" ]] || tunnel_fail
+    container_identity "$selected_container" || tunnel_fail
+    [[ "$CONTAINER_ID" == "$cid" ]] || tunnel_fail
+    printf 'TUNNEL\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+        "$requested_owner" "$requested_app" "$requested_env" "$selected_container" "$cid" \
+        "$network_id" "$endpoint_id" "$address/$prefix" "$selected_spec" "$selected_current" "$selected_port" "$selected_health"
+}
+
 case "$ACTION" in
+    tunnel-endpoint)
+        tunnel_endpoint
+        ;;
     inventory)
         inventory
         ;;

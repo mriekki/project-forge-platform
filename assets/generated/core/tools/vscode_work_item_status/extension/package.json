@@ -2,7 +2,7 @@
   "name": "project-forge-work-item-status",
   "displayName": "Project Forge",
   "description": "Native Project Forge Developer Console, work-item status and review-artifact helpers.",
-  "version": "0.5.0",
+  "version": "0.7.0",
   "publisher": "project-forge",
   "license": "UNLICENSED",
   "engines": {
@@ -41,7 +41,15 @@
     "onCommand:projectForge.console.ciStatus",
     "onCommand:projectForge.console.backlog",
     "onCommand:projectForge.console.refresh",
-    "onCommand:projectForge.console.open"
+    "onCommand:projectForge.console.open",
+    "onCommand:projectForge.console.doctor",
+    "onCommand:projectForge.console.docs",
+    "onCommand:projectForge.console.learning",
+    "onCommand:projectForge.console.configureGroups",
+    "onCommand:projectForge.console.restoreGroups",
+    "onCommand:projectForge.console.update",
+    "onCommand:projectForge.console.usageReport",
+    "onCommand:projectForge.console.usageSetup"
   ],
   "main": "./extension.js",
   "extensionKind": [
@@ -136,6 +144,45 @@
       {
         "command": "projectForge.console.open",
         "title": "Project Forge: Open Developer Console"
+      },
+      {
+        "command": "projectForge.console.doctor",
+        "title": "Project Forge: Environment Check",
+        "icon": "$(check-circle)"
+      },
+      {
+        "command": "projectForge.console.docs",
+        "title": "Project Forge: Open Documentation",
+        "icon": "$(book-open)"
+      },
+      {
+        "command": "projectForge.console.learning",
+        "title": "Project Forge: Learning & Coaching",
+        "icon": "$(mortar-board)"
+      },
+      {
+        "command": "projectForge.console.configureGroups",
+        "title": "Project Forge: Configure Console Groups",
+        "icon": "$(settings-gear)"
+      },
+      {
+        "command": "projectForge.console.restoreGroups",
+        "title": "Project Forge: Restore Console Defaults"
+      },
+      {
+        "command": "projectForge.console.update",
+        "title": "Project Forge: Update Project Forge",
+        "icon": "$(cloud-download)"
+      },
+      {
+        "command": "projectForge.console.usageReport",
+        "title": "Project Forge: Usage Report",
+        "icon": "$(graph)"
+      },
+      {
+        "command": "projectForge.console.usageSetup",
+        "title": "Project Forge: Usage Setup",
+        "icon": "$(gear)"
       }
     ],
     "languageModelTools": [
@@ -189,6 +236,11 @@
         },
         {
           "command": "projectForge.console.refresh",
+          "when": "view == projectForge.console",
+          "group": "navigation"
+        },
+        {
+          "command": "projectForge.console.configureGroups",
           "when": "view == projectForge.console",
           "group": "navigation"
         }

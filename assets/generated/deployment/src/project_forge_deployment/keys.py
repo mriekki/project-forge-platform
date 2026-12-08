@@ -23,11 +23,12 @@ def required_tool(name: str) -> str:
     return path
 
 
-def key_fingerprint(path: Path) -> str:
+def key_fingerprint(path: Path, *, timeout: float | None = None) -> str:
     if not path.is_file() or path.is_symlink():
         raise DeploymentKitError(f"SSH key file is missing or unsafe: {path}")
     result = subprocess.run(
         [required_tool("ssh-keygen"), "-lf", str(path)],
+        **({"timeout": timeout} if timeout is not None else {}),
         check=False,
         capture_output=True,
         text=True,
@@ -111,12 +112,13 @@ def public_key_info(profile: dict[str, Any]) -> dict[str, str]:
     }
 
 
-def agent_status(profile: dict[str, Any]) -> dict[str, Any]:
+def agent_status(profile: dict[str, Any], *, timeout: float | None = None) -> dict[str, Any]:
     identity = Path(profile["identityFile"])
     check_identity_security(identity)
-    fingerprint = key_fingerprint(identity)
+    fingerprint = key_fingerprint(identity, timeout=timeout) if timeout is not None else key_fingerprint(identity)
     result = subprocess.run(
         [required_tool("ssh-add"), "-l"],
+        **({"timeout": timeout} if timeout is not None else {}),
         check=False,
         capture_output=True,
         text=True,

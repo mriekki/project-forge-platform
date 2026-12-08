@@ -634,6 +634,26 @@
     {
       "source": "tools/package/ci_observe.py",
       "destination": "tools/project-forge-core/ci-observe.py"
+    },
+    {
+      "source": "tools/setup_maintenance/readiness.py",
+      "destination": "tools/project-forge-setup/readiness.py"
+    },
+    {
+      "source": "examples/offline-foundation/README.md",
+      "destination": "docs/project-forge/offline-foundation/README.md"
+    },
+    {
+      "source": "examples/offline-foundation/client.ts.example",
+      "destination": "docs/project-forge/offline-foundation/client.ts.example"
+    },
+    {
+      "source": "examples/offline-foundation/SyncEngine.cs.example",
+      "destination": "docs/project-forge/offline-foundation/SyncEngine.cs.example"
+    },
+    {
+      "source": "examples/offline-foundation/SyncStatus.tsx.example",
+      "destination": "docs/project-forge/offline-foundation/SyncStatus.tsx.example"
     }
   ]
 }

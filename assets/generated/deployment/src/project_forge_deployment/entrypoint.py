@@ -97,6 +97,9 @@ def main(argv: list[str] | None = None) -> int:
         return teardown_main(args[1:])
     if args and args[0] == "topology":
         return topology_main(args[1:])
+    if args and args[0] == "tunnel":
+        from .tunnel import main as tunnel_main
+        return tunnel_main(args[1:])
     if args[:2] in (["target", "--help"], ["target", "-h"]):
         print("Additional command: inventory  Read app-owned tear-down candidates without writes")
     if not args or args == ["--help"] or args == ["-h"]:
@@ -109,6 +112,7 @@ def main(argv: list[str] | None = None) -> int:
         print("Command group: sqlite  SQLite persistence import/backup/migration/rollback checks")
         print("Command group: tear-down  Scoped destructive Project environment/local cleanup")
         print("Command group: topology  Project-owned logical environment binding")
+        print("Command group: tunnel  Private non-Production SSH loopback forwarding (Linux/WSL2)")
         print("Target command: inventory  Read app-owned tear-down candidates without writes")
         print("Example: project-forge-deploy target agent-session <target> -- environment setup status <target> --json")
         print("After agent-session --, pass the group/subcommand directly; use target agent-run for a local program.")

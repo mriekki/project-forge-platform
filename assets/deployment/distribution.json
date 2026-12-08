@@ -354,6 +354,10 @@
     {
       "source": "docs/images/project-environment-model.svg",
       "destination": "docs/project-forge/images/project-environment-model.svg"
+    },
+    {
+      "source": "src/project_forge_deployment/tunnel.py",
+      "destination": "tools/project-forge-deployment/project_forge_deployment/tunnel.py"
     }
   ]
 }

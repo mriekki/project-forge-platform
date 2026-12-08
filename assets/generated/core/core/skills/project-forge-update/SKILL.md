@@ -129,7 +129,7 @@ selection and exact registry identity before apply and stop on material change.
 Do not use a moving `@latest` reference for the modifying apply after preview.
 Use the same exact package version for preview, apply, and final check.
 
-If the resolved version equals the installed version and the exact-version check passes, report `PROJECT FORGE ALREADY CURRENT` and stop without creating a branch or commit.
+If the resolved version equals the installed version and the exact-version check passes, report `PROJECT FORGE ALREADY CURRENT` without creating a branch or commit. If the installed shared helper exists, run `python -B tools/project-forge-setup/readiness.py status` to report outstanding workstation readiness. Status is read-only; use explicitly invoked normal setup for eligible local preparation when there is no retained accepted-update scope. Do not reapply the package or infer local readiness from its version.
 
 If the resolved target is semantically older than the installed package, report `PROJECT FORGE DOWNGRADE REQUESTED` and stop. Normal `/project-forge-update` does not authorize a downgrade or rollback; that requires a separate explicit recovery/rollback decision with repository-specific evidence.
 
@@ -198,6 +198,33 @@ package authentication profiles before applying changes:
 This is a conditional part of `/project-forge-update`, not a separate
 passkey update command or authorization to publish a Kit/package.
 
+### Preview applicable workstation follow-up
+
+After the exact target package/companion preview, inspect the actual target
+profile's mapped capability evidence already obtained during that preview.
+For the initial Console action, identify the exact target extension manifest
+version and same extension ID; for usage reporting, identify whether the
+target profile contains the reporter. Do not download or execute another
+package just to speculate about readiness. If the current installed helper
+exists, use its read-only preview, supplying only verified facts:
+
+```text
+python -B tools/project-forge-setup/readiness.py preview --target-version <target-version> --target-console-version <verified-extension-version> --target-usage present
+```
+
+Omit unknown optional arguments; use `--target-usage absent` only when
+absence is established. This is local desired-state preview, not package
+verification or a new gate. If the helper is not yet installed, summarize
+the known actions from the existing installer status and exact target
+evidence; unknown target behavior remains unverified. Classify the actions
+as AUTOMATIC (applicable same-ID managed Console refresh), OPTIONAL
+(personal usage setup/reuse/Later/Skip) or MANUAL (actual host reload,
+provider consent, trust, schema/backup/recovery, activation or deployment
+only when the reviewed change impact calls for it). Preview never installs
+an extension or changes telemetry, credentials, data or runtimes.
+Record the known routine automatic follow-up in the existing exact update
+choice; no implied approval for unknown or protected actions.
+
 ## 5. Present one bounded update choice
 
 When the exact target package plan and any generated-consumer companion plan are safe, show the reviewed evidence:
@@ -214,6 +241,7 @@ Core: <old> → <new>
 Deployment: <old> → <new> / unchanged
 Generated consumer metadata: <not present / coherent update planned>
 Managed drift/conflicts: NONE
+Post-delivery readiness: <known eligible automatic Console refresh / optional choices / manual actions / unavailable>
 ```
 
 Then use the host-native **single-select structured choice UI** when available; in VS Code use the native question surface such as `vscode_askQuestions`. Offer:
@@ -232,7 +260,8 @@ Choosing `Apply the exact Project Forge package update` authorizes only:
 - when `PROJECT_BOOTSTRAP.json` is present, update of its exact `generation["project-forge"].version` and `generation["project-forge"].integrity` to the reviewed target while preserving package/profile;
 - migration of a recognized Bootstrap-generated package-verification block from duplicated current literals to the accepted manifest-driven form, only when the existing block still exactly matches the current approved metadata;
 - package/baseline/generated-consumer verification;
-- inspection of the resulting meaningful diff.
+- inspection of the resulting meaningful diff;
+- the exact previewed routine local Console follow-up, **only after normal accepted adoption/delivery** and exact accepted package verification in the actual trusted primary checkout, when that action was included in the reviewed choice. Optional reporting remains a separate explicit Developer choice.
 
 It does not authorize `/deliver`, merge, npm/Core/Deployment/Bootstrap release publication, arbitrary regeneration, or deployment.
 
@@ -305,9 +334,64 @@ Present the meaningful diff for human review. Continue normal delivery in the ca
 
 ### Resume a consumer dependency after accepted adoption
 
-When the update was selected to resolve an upstream dependency, preserve the original work-item reference, approved scope and independent work. Verify the exact published target contains the required capability/fix before recommending the preview; do not assume the latest version resolves it. After normal update acceptance/delivery, rerun the original reproduction, managed baseline and affected consumer integration tests. A failed check, conflict or unavailable evidence leaves the dependency unresolved. Record the verified result in the existing work-item authority when authorized; recommend original `/start-work` only after successful verification, without restarting discovery or reapproving unchanged decisions. Do not silently widen the update or bypass normal gates.
+When the update was selected to resolve an upstream dependency, preserve the original work-item reference, approved scope and independent work. Verify the exact published target contains the required capability/fix before recommending the preview; do not assume the latest version resolves it. After normal update acceptance/delivery, rerun the original reproduction, managed baseline and affected consumer integration tests. A failed check, conflict or unavailable evidence leaves the dependency unresolved. Record the verified result in the existing work-item authority when authorized; recommend original `/start-work` only after successful verification and applicable post-delivery local follow-up below, without restarting discovery or reapproving unchanged decisions. Do not silently widen the update or bypass normal gates.
 
-When the accepted updated package introduces or updates the Developer Console, recommend normal `/setup` after the Project update is accepted, or the documented direct managed installer (`python tools/project-forge-vscode/work-item-status/install.py install --json`) when the older generated non-AI setup engine does not include it. Use the already installed matching editor version when possible; reload once if requested. Do not install as an implicit package update side effect, overwrite generated setup scripts, or infer activation from file presence.
+### Complete approved workstation readiness after delivery
+
+After normal consumer acceptance/delivery and applicable default-branch CI,
+reconcile the actual trusted primary working checkout with the exact delivered
+commit and accepted package/profile/integrity. Preserve dirty work and other
+active sessions; do not switch a checkout or create another worktree merely
+for readiness. Reuse the existing exact-version whole-profile check and
+companion metadata verification in that checkout. Recheck actual Git root,
+HEAD, default branch/tracking state and visible cleanliness. Do not run
+local follow-up from the update review branch, an isolated temporary
+worktree, an unaccepted candidate, or a stale/ambiguous checkout.
+
+When the same-ID automatic Console action was included in the accepted
+update choice and the installed readiness helper is present, run:
+
+```text
+python -B tools/project-forge-setup/readiness.py apply --accepted-version <accepted-version> --accepted-profile <accepted-profile> --accepted-head <exact-delivered-commit> --accepted-integrity <exact-reviewed-registry-integrity>
+```
+
+Omit the integrity argument for a non-generated consumer when it is not
+applicable. Use actual observed values, not placeholders or version/file
+presence alone. This helper consumes the existing accepted-delivery context;
+it does not establish human acceptance or independently verify the published
+receipt. It checks the selected local checkout and recorded managed helper
+bytes and reuses the supported installer. It does not modify the Project,
+apply packages, change Git state, or create another update branch. Do not
+substitute `apply --setup` to bypass an unavailable post-delivery context.
+If the eligible follow-up was not included in the original approval (including
+a first transition from an older skill), recommend normal `/setup` once in the
+accepted primary checkout, or the documented existing installer when the
+older package lacks the helper.
+
+Report package adoption separately from local readiness. Reuse a matching
+installed extension; never downgrade a newer shared editor version. Reload
+the applicable VS Code host once only if requested by the installer, and
+verify discovery/activation using the existing **Project Forge: Work Item
+Diagnostics** or the matching active Console host observation. File presence
+alone is not activation. An interrupted/failed follow-up leaves an accurately
+reported accepted package and outstanding readiness, not an automatic rollback.
+If the helper refuses or the host is unobservable, give the precise existing
+setup/status or host action; do not repeat installation just to obtain a PASS.
+
+Use the helper's optional usage state. Offer Usage Setup, Later or Skip only
+when eligible; reuse a registered compatible configuration, preserve
+declined/disabled/deferred choices, and never implicitly enable collection,
+register another Project, create a usage database, refresh or share data.
+The existing usage setup command owns explicit consent and non-storing
+probe. Optional failure is not a package adoption blocker.
+Protected provider, trust, migration, recovery, activation and deployment
+actions retain their separate existing gates. New availability is not
+activation.
+
+If an upstream dependency motivated the update, complete its applicable
+verification and this relevant readiness before resuming the original work
+item; do not mark unobserved behavior PASS. No new approval or release gate
+is introduced.
 
 ## 8. Boundaries
 

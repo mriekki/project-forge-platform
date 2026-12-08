@@ -1,0 +1,7 @@
+import type { Status } from './client';
+const labels: Record<Status, string> = {
+  offline: 'Offline', pending: 'Pending', conflict: 'Conflict — review changes', synced: 'Synced',
+};
+export function SyncStatus({ status }: { status: Status }) {
+  return <p role="status" aria-live="polite">{labels[status]}</p>;
+}

@@ -25,7 +25,13 @@ chat.agentHost.otel.exporterType (file), chat.agentHost.otel.outfile,
 chat.agentHost.otel.captureContent (false), and
 chat.agentHost.otel.captureIdentity (false). Settings and host restart behavior
 are version- and platform-dependent; verify the actual effective configuration.
-In Remote-WSL, preserve active work before restarting the remote VS Code server.
+For the observed VS Code 1.149.0 Remote-WSL Agent Host, the effective settings
+were in the Remote-WSL **Machine** settings scope, not workspace settings.
+A window reload alone did not change the running exporter destination.
+After correcting that scope, saving work and fully quitting all VS Code
+windows, reopening the Remote-WSL workspace produced the dedicated private
+export. Verify the actual host and file; do not assume this procedure applies
+to every release or platform. Preserve active work before restarting a host.
 To stop the native exporter, disable telemetry AND remove its configured file
 destination and any inherited enabling exporter configuration, then restart the
 relevant host. Verify the process is disabled and the private file stops growing.
@@ -64,13 +70,32 @@ exclusive), --project alias and --format table, json or csv. Use --format json
 explicit files, deduplicates normalized observations and retains 90 days of
 detailed invocation records and 12 months of derived daily totals. Raw provider
 files are not deleted. Report and refresh are deterministic and offline.
-No manual token entry is needed. The supported adapter is the simplified
-native JSONL span format; other envelopes fail explicitly. Use only a dedicated
-VS Code file; the shared Copilot runtime format alone does not prove its client.
+No manual token entry is needed. The adapter supports the flat tagged SDK
+span format, including the mixed JSONL envelope observed on VS Code 1.149.0
+Remote-WSL: tagged spans and metric records plus recognized untagged
+epoch-millisecond interaction/timing records without usage or repository
+attribution. Interaction records are retained only as in-memory structural
+parent evidence when their identifiers match; interaction/metric records
+and wholly non-usage tagged traces are coverage, not token observations. Unknown shapes still fail explicitly. Use only a
+dedicated VS Code file; the shared runtime format alone does not prove its
+client. Synthetic compatibility is not proof of the actual retained export;
+verify with the non-storing probe before configuring reporting.
 
-Reports are observed usage, not a complete billing statement. Incomplete or
-ambiguous traces are excluded with coverage counts. An invocation with missing
-leaf requests uses its aggregate where available rather than summing both.
+Reports are observed usage, not a complete billing statement. Ambiguous
+repository scope and unlinked usage are excluded with coverage counts.
+Sibling invocations linked to the same recognized non-usage interaction
+can contribute observed requests when each invocation has the same approved
+repository and every tagged child is directly linked and time-contained
+by its invocation. The short-lived interaction must precede the invocations;
+it is causal linkage, not their lifecycle duration. Missing parents,
+unlinked spans and ambiguous scope do not qualify. Such traces are counted
+in partial_parent_traces; whole-invocation aggregates and nano-AIU are
+unavailable, never assumed or added from the child spans. Wholly non-usage
+tagged traces are reported separately (nonusage_traces/nonusage_spans). A complete parentless invocation retains existing
+aggregate fallback rather than summing both layers. Unsupported fractional
+or unsafe floating-point counts stay unknown (unavailable_metric_values);
+nothing is rounded or converted to billing cost. Invalid fields and
+conflicting aliases fail with sanitized diagnostics.
 Input and output may already include cache or reasoning subsets. Nano-AIU are
 provider-reported units, not currency or inferred billed credits. Skill
 attribution is unknown unless supported by verified linkage; no invented
@@ -100,3 +125,38 @@ require explicit replacement, overlapping selections require withdrawal first.
 No raw events, session identifiers, private repository identities, personal
 account billing, or individual rankings are included. Missing participants and
 incomplete coverage are not zero usage. No central service is needed.
+
+## Console and ordinary onboarding
+
+The Project-scoped commands use an exact canonical GitHub repository identity,
+not a worktree name or guessed alias:
+
+    python3 -B tools/project-forge-copilot-usage/usage.py project-status --repository owner/demo
+    python3 -B tools/project-forge-copilot-usage/usage.py report-project --repository owner/demo --period week
+
+The latter refreshes before reporting only when reporting is enabled and the
+Project is explicitly registered. Coverage is for the selected local export
+set, not evidence of complete Project billing. A failed refresh labels the
+cached report stale. A shared private OS lock refuses overlapping local
+refresh/configuration operations; retry after the active operation finishes.
+No background process is installed.
+
+After explicit personal consent, reuse an enabled existing configuration
+with `register-project --repository owner/demo --alias demo`. It checks the
+selected export format and retains existing repository/alias choices; use
+`--resume` only when explicitly resuming disabled reporting. A successful
+probe may have no observations yet; this is not native capture verification.
+Initial configuration can use `configure --initial-only` to prevent replacing
+an existing host configuration. `skip-project --repository owner/demo` stores
+only the local onboarding decision (no reporting database or exporter change).
+A registered active Project remains registered if onboarding is skipped;
+use explicit `disable` to stop reporter refresh, and disable the native
+exporter separately as described above. All choices are optional.
+
+`defer-project --repository owner/demo` remembers **Later** using the same
+private onboarding decision file, distinct from Skip. Neither creates a usage
+database, enables collection, registers a Project or refreshes observations.
+Normal setup/update does not prompt again after either choice; use **Usage
+Setup** explicitly when ready. A registered/disabled Project remains governed
+by its actual configuration. Project status reads the existing database in
+read-only mode; a busy/recovery state is reported as unavailable, not repaired.

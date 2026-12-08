@@ -46,7 +46,7 @@ def resolve_addresses(profile: dict[str, Any]) -> list[str]:
     return addresses
 
 
-def _strict_transport_args(profile: dict[str, Any], address: str) -> list[str]:
+def _strict_transport_args(profile: dict[str, Any], address: str, *, forwarding: bool = False) -> list[str]:
     return [
         required_tool("ssh"),
         "-F",
@@ -74,7 +74,7 @@ def _strict_transport_args(profile: dict[str, Any], address: str) -> list[str]:
         "-o",
         "ForwardX11=no",
         "-o",
-        "ClearAllForwardings=yes",
+        "ClearAllForwardings=no" if forwarding else "ClearAllForwardings=yes",
         "-p",
         str(profile["port"]),
     ]
@@ -86,8 +86,9 @@ def ssh_args(
     *,
     command: str = "true",
     verbose: bool = False,
+    forwarding: bool = False,
 ) -> list[str]:
-    args = _strict_transport_args(profile, address)
+    args = _strict_transport_args(profile, address, forwarding=forwarding)
     if verbose:
         args.insert(1, "-vv")
     args.extend(

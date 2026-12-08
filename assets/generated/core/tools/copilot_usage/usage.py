@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import argparse
 import csv
+import hashlib
 import json
 import os
 import sqlite3
 import sys
+import tempfile
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -118,6 +121,176 @@ def configure(store: UsageStore, args: argparse.Namespace) -> dict:
             "projects": sorted(projects.values())}
 
 
+def private_directory(directory: Path, *, create: bool = False) -> Path:
+    root = directory.expanduser().resolve()
+    if any((p / ".git").exists() for p in (root, *root.parents)):
+        raise UsageError("Usage storage must be outside Git repositories")
+    if create:
+        root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    _private(root, directory=True)
+    return root
+
+
+@contextmanager
+def local_operation(directory: Path, *, create: bool = False):
+    """One writer/refresh across worktrees and editor processes; no daemon.
+
+    The OS releases the lock on process exit. Keep the private lock file in
+    place (unlinking a held lock would allow another process to bypass it).
+    """
+    root = private_directory(directory, create=create)
+    lock = root / "operations.lock"
+    if lock.is_symlink():
+        raise UsageError("Invalid local usage lock")
+    fd = os.open(lock, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    try:
+        _private(lock, directory=False)
+        try:
+            if os.name == "nt":
+                import msvcrt
+                if os.fstat(fd).st_size == 0:
+                    os.write(fd, b"\0")
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            raise UsageError("Another local usage operation is active; retry when it finishes") from None
+        yield
+    finally:
+        os.close(fd)
+
+
+def repository_arg(value: str) -> str:
+    repo = repository_identity(value)
+    if repo is None:
+        raise UsageError("Expected an exact GitHub repository identity")
+    return repo
+
+
+def decision_key(repo: str, *, later: bool = False) -> str:
+    # Retain the existing skip hash; older stores remain readable.
+    prefix = "usage-later:" if later else "usage-choice:"
+    return hashlib.sha256((prefix + repo).encode()).hexdigest()
+
+
+def decisions(directory: Path) -> set[str]:
+    marker = directory / "onboarding.json"
+    if marker.is_symlink():
+        raise UsageError("Invalid local usage choice file")
+    if not marker.exists():
+        return set()
+    _private(marker, directory=False)
+    with marker.open("rb") as stream:
+        data = stream.read(MAX_BYTES + 1)
+    if len(data) > MAX_BYTES:
+        raise UsageError("Local usage choice file too large")
+    try:
+        values = json.loads(data)
+    except ValueError:
+        raise UsageError("Invalid local usage choice file") from None
+    if not isinstance(values, list) or not all(
+        isinstance(v, str) and len(v) == 64 and all(c in "0123456789abcdef" for c in v)
+        for v in values
+    ):
+        raise UsageError("Invalid local usage choice file")
+    return set(values)
+
+
+def remember_choice(directory: Path, repo: str, *, later: bool = False) -> None:
+    root = private_directory(directory)
+    values = decisions(root) - {decision_key(repo), decision_key(repo, later=True)}
+    values.add(decision_key(repo, later=later))
+    fd, tmp = tempfile.mkstemp(prefix=".onboarding-", dir=root)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            json.dump(sorted(values), stream)
+        os.replace(tmp, root / "onboarding.json")
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+
+def project_status(directory: Path, repo: str, cfg: dict | None) -> dict:
+    alias = cfg["projects"].get(repo) if cfg else None
+    enabled = bool(cfg and cfg["enabled"])
+    choices = decisions(directory)
+    skipped = decision_key(repo) in choices
+    deferred = decision_key(repo, later=True) in choices
+    if alias and enabled:
+        state = "registered"
+    elif alias and not enabled:
+        state = "disabled"
+    elif skipped:
+        state = "declined"
+    elif cfg and not enabled:
+        state = "disabled"
+    elif deferred:
+        state = "deferred"
+    elif cfg:
+        state = "not-registered"
+    else:
+        state = "not-configured"
+    return {"project_state": state, "project_alias": alias, "host_configured": bool(cfg),
+            "reporting_enabled": enabled, "native_collection": "not-inspected"}
+
+
+def refresh_store(store: UsageStore, cfg: dict) -> dict:
+    if not cfg["enabled"]:
+        raise UsageError("Refresh disabled; configure explicitly to resume")
+    events, coverage, excluded = read_native_files(
+        [Path(path) for path in cfg["paths"]], cfg["projects"]
+    )
+    counts = store.record(events, projects=set(cfg["projects"].values()), excluded_groups=excluded)
+    store.retain(datetime.now(timezone.utc).date())
+    with store.db:
+        store._put_metadata("last_refresh", now())
+        store._put_metadata("coverage", json.dumps(coverage))
+    return {"observations": counts, "coverage": coverage, "native_collection": "not-inspected"}
+
+
+def register_project(store: UsageStore, cfg: dict, args: argparse.Namespace) -> dict:
+    repo = repository_arg(args.repository)
+    alias = _label(args.alias)
+    if not cfg["enabled"] and not args.resume:
+        raise UsageError("Reporting disabled; explicit resume required")
+    projects = dict(cfg["projects"])
+    if repo in projects and projects[repo] != alias:
+        raise UsageError("Existing Project alias cannot be reassigned")
+    projects[repo] = alias
+    if len(set(projects.values())) != len(projects):
+        raise UsageError("Project aliases must be distinct")
+    events, coverage, _ = read_native_files([Path(p) for p in cfg["paths"]], projects)
+    # Use the original configuration API and identity-history checks.
+    configure(store, argparse.Namespace(developer=cfg["developer"],
+              project=[a + "=" + r for r, a in projects.items()], trace=cfg["paths"]))
+    return {"project_state": "registered", "project_alias": alias,
+            "reporting_enabled": True, "native_collection": "not-inspected",
+            "coverage": coverage, "project_observations": sum(e["project"] == alias for e in events)}
+
+
+def report_project(store: UsageStore, cfg: dict, args: argparse.Namespace) -> dict:
+    repo = repository_arg(args.repository)
+    status = project_status(Path(args.directory).expanduser().resolve(), repo, cfg)
+    if status["project_state"] != "registered":
+        return {**status, "refresh_state": "not-run"}
+    refresh_state = "success"
+    diagnostic = None
+    try:
+        refresh_store(store, cfg)
+    except UsageError as error:
+        refresh_state, diagnostic = "failed", str(error)
+    except (OSError, sqlite3.Error, ValueError):
+        refresh_state, diagnostic = "failed", "Local input or storage unavailable"
+    start, end = period(args)
+    report = store.report(start, end, projects={status["project_alias"]})
+    report.update(last_refresh=store._metadata("last_refresh"),
+                  capture_coverage=json.loads(store._metadata("coverage") or "null"))
+    return {**status, "refresh_state": refresh_state, "stale": refresh_state != "success",
+            "diagnostic": diagnostic, "report": report}
+
+
 def snapshot(store: UsageStore, cfg: dict, args: argparse.Namespace) -> bytes:
     start, end = period(args)
     projects = selected_projects(cfg, args)
@@ -141,6 +314,26 @@ def export_file(path: str, payload: bytes) -> None:
 
 
 def run(args: argparse.Namespace) -> dict:
+    directory = Path(args.directory).expanduser().resolve()
+    if args.command in {"skip-project", "defer-project"}:
+        repo = repository_arg(args.repository)
+        later = args.command == "defer-project"
+        with local_operation(directory, create=True):
+            remember_choice(directory, repo, later=later)
+        return {"project_state": "deferred" if later else "declined",
+                "native_collection": "not-inspected"}
+    if args.command in {"project-status", "report-project"} and not (directory / "usage.sqlite3").exists():
+        repo = repository_arg(args.repository)
+        if directory.exists():
+            private_directory(directory)
+        return {**project_status(directory, repo, None), "refresh_state": "not-run"}
+    if args.command in {"configure", "register-project", "refresh", "disable", "report-project"}:
+        with local_operation(directory, create=args.command == "configure"):
+            return _run(args)
+    return _run(args)
+
+
+def _run(args: argparse.Namespace) -> dict:
     if args.command == "probe":
         events, coverage, _ = read_native_files(
             [Path(path) for path in args.trace], project_selections(args.project)
@@ -151,9 +344,15 @@ def run(args: argparse.Namespace) -> dict:
     if args.command == "status" and not (directory / "usage.sqlite3").exists():
         return {"reporting_enabled": False, "native_collection": "not-inspected",
                 "coverage": "not-configured"}
-    with UsageStore(directory, create=args.command in {"configure", "household-import", "billing-import"}) as store:
+    with UsageStore(directory, create=args.command in {"configure", "household-import", "billing-import"},
+                    read_only=args.command in {"status", "project-status"}) as store:
         if args.command == "configure":
+            if args.initial_only and store._metadata("configuration"):
+                raise UsageError("Local reporting already configured; use register-project")
             return configure(store, args)
+        if args.command in {"project-status", "report-project"} and not store._metadata("configuration"):
+            return {**project_status(directory, repository_arg(args.repository), None),
+                    "refresh_state": "not-run"}
         if args.command == "status" and not store._metadata("configuration"):
             return {"reporting_enabled": False, "native_collection": "not-inspected",
                     "coverage": "not-configured"}
@@ -182,6 +381,12 @@ def run(args: argparse.Namespace) -> dict:
                 store._put_metadata("billing", json.dumps(sorted([*remaining, value], key=lambda row: row["start"])))
             return {"imported": True, "scope": value["scope"], "excluded_rows": value["excluded_rows"]}
         cfg = config(store)
+        if args.command == "project-status":
+            return project_status(directory.resolve(), repository_arg(args.repository), cfg)
+        if args.command == "register-project":
+            return register_project(store, cfg, args)
+        if args.command == "report-project":
+            return report_project(store, cfg, args)
         if args.command == "status":
             return {"reporting_enabled": cfg["enabled"], "native_collection": "not-inspected",
                     "projects": sorted(cfg["projects"].values()),
@@ -192,17 +397,7 @@ def run(args: argparse.Namespace) -> dict:
             save(store, "configuration", cfg)
             return {"reporting_enabled": False, "native_collection": "disable separately in VS Code"}
         if args.command == "refresh":
-            if not cfg["enabled"]:
-                raise UsageError("Refresh disabled; configure explicitly to resume")
-            events, coverage, excluded = read_native_files(
-                [Path(path) for path in cfg["paths"]], cfg["projects"]
-            )
-            counts = store.record(events, projects=set(cfg["projects"].values()), excluded_groups=excluded)
-            store.retain(datetime.now(timezone.utc).date())
-            with store.db:
-                store._put_metadata("last_refresh", now())
-                store._put_metadata("coverage", json.dumps(coverage))
-            return {"observations": counts, "coverage": coverage, "native_collection": "not-inspected"}
+            return refresh_store(store, cfg)
         if args.command == "report":
             start, end = period(args)
             projects = selected_projects(cfg, args)
@@ -229,6 +424,17 @@ def arguments(argv: list[str] | None = None) -> argparse.Namespace:
     setup.add_argument("--developer", required=True)
     setup.add_argument("--project", action="append", required=True, help="alias=owner/repository")
     setup.add_argument("--trace", action="append", required=True)
+    setup.add_argument("--initial-only", action="store_true", help="Refuse to replace existing host configuration")
+    for name in ("project-status", "skip-project", "defer-project", "register-project", "report-project"):
+        project = commands.add_parser(name)
+        project.add_argument("--repository", required=True)
+        if name == "register-project":
+            project.add_argument("--alias", required=True)
+            project.add_argument("--resume", action="store_true")
+        if name == "report-project":
+            project.add_argument("--period", choices=("day", "week", "month"), default="week")
+            project.add_argument("--start")
+            project.add_argument("--end")
     probe = commands.add_parser("probe", help="Check selected native files without storing any observations")
     probe.add_argument("--project", action="append", required=True, help="alias=owner/repository")
     probe.add_argument("--trace", action="append", required=True)
