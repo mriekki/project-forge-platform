@@ -33,7 +33,7 @@ Every reusable Project Forge responsibility MUST have one canonical foundational
 
 ### PF-SYS-002 — Core ownership
 
-Core, as a logical canonical component, MUST own reusable engineering-workflow behavior, Human-in-the-Loop semantics, agents/skills/instructions/process guidance, workflow-level deployment orchestration, reusable learning behavior, portable requirements/replatform orchestration, and package-managed consumer update orchestration.
+Core (historical standalone identifier `project-forge-core`), as a logical canonical component, MUST own reusable engineering-workflow behavior, Human-in-the-Loop semantics, agents/skills/instructions/process guidance, workflow-level deployment orchestration, reusable learning behavior, portable requirements/replatform orchestration, and package-managed consumer update orchestration.
 
 ### PF-SYS-003 — Bootstrap ownership
 
@@ -41,7 +41,7 @@ Core, as a logical canonical component, MUST own reusable engineering-workflow b
 
 ### PF-SYS-004 — Deployment Kit ownership
 
-Deployment Kit, as a logical canonical component, MUST own reusable deterministic deployment mechanics and deployment evidence, including placement-specific runtime, target/access, environment proof, isolation, route, persistence, binding, and scoped tear-down behavior.
+Deployment Kit (historical standalone identifier `project-forge-deployment-kit`), as a logical canonical component, MUST own reusable deterministic deployment mechanics and deployment evidence, including placement-specific runtime, target/access, environment proof, isolation, route, persistence, binding, and scoped tear-down behavior.
 
 ### PF-SYS-005 — Adoption Kit ownership
 
