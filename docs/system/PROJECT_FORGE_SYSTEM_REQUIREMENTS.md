@@ -191,7 +191,7 @@ Material scope/requirements decisions MUST remain human-controlled.
 
 ### PF-SYS-041 — Substantive plan gate
 
-A substantive implementation plan, when warranted by the work, MUST remain a meaningful human gate rather than being inferred from unrelated prior approval.
+Substantive plans MUST receive the bounded implementation authorization required by the active risk policy. ELEVATED work requires explicit final plan approval; STANDARD requires a separate plan decision when material choices remain unresolved or stricter policy requires it. A plan or implementation authorization MUST NOT be inferred from unrelated prior approval. LIGHT work does not require a formal plan.
 
 ### PF-SYS-042 — Meaningful implementation acceptance
 
