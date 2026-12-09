@@ -29,11 +29,11 @@ If implementation and a requirement disagree, the discrepancy MUST be surfaced. 
 
 ### PF-SYS-001 — Single canonical owner
 
-Every reusable Project Forge responsibility MUST have one canonical foundational owner. A sibling repository MAY orchestrate or distribute that capability, but MUST NOT silently become a second implementation authority for it.
+Every reusable Project Forge responsibility MUST have one canonical foundational owner. A logical component owner need not occupy a separate repository. Another owner MAY orchestrate or distribute that capability, but MUST NOT silently become a second implementation authority for it.
 
 ### PF-SYS-002 — Core ownership
 
-`project-forge-core` MUST own reusable engineering-workflow behavior, Human-in-the-Loop semantics, agents/skills/instructions/process guidance, workflow-level deployment orchestration, reusable learning behavior, portable requirements/replatform orchestration, and package-managed consumer update orchestration.
+Core (historical standalone identifier `project-forge-core`), as a logical canonical component, MUST own reusable engineering-workflow behavior, Human-in-the-Loop semantics, agents/skills/instructions/process guidance, workflow-level deployment orchestration, reusable learning behavior, portable requirements/replatform orchestration, and package-managed consumer update orchestration.
 
 ### PF-SYS-003 — Bootstrap ownership
 
@@ -41,7 +41,7 @@ Every reusable Project Forge responsibility MUST have one canonical foundational
 
 ### PF-SYS-004 — Deployment Kit ownership
 
-`project-forge-deployment-kit` MUST own reusable deterministic deployment mechanics and deployment evidence, including placement-specific runtime, target/access, environment proof, isolation, route, persistence, binding, and scoped tear-down behavior.
+Deployment Kit (historical standalone identifier `project-forge-deployment-kit`), as a logical canonical component, MUST own reusable deterministic deployment mechanics and deployment evidence, including placement-specific runtime, target/access, environment proof, isolation, route, persistence, binding, and scoped tear-down behavior.
 
 ### PF-SYS-005 — Adoption Kit ownership
 
@@ -49,7 +49,7 @@ Every reusable Project Forge responsibility MUST have one canonical foundational
 
 ### PF-SYS-006 — Platform ownership
 
-`project-forge-platform` MUST own exact accepted reusable-component assembly, the public `@mriekki/project-forge` package, package release/publication mechanics, umbrella package baselines/update engine, and the public ChatGPT contract/descriptor.
+Canonical reusable source MUST own native assembly and umbrella package baseline/update implementation. `project-forge-platform` MUST own the independently verified public distribution mirror, public `@mriekki/project-forge` publication, release receipts and stable public ChatGPT contract/descriptor. Assembly inputs MUST be exact accepted canonical component revisions and descriptors; public verification and publication remain separate from source acceptance. Public evidence MUST NOT disclose private source locations or credentials.
 
 ### PF-SYS-007 — Control Plane ownership
 
@@ -113,11 +113,11 @@ A generated consumer MUST be self-contained for normal development and supported
 
 ### PF-SYS-020 — Exact component provenance
 
-Platform package assembly MUST resolve reusable components from exact accepted canonical component revisions and canonical distribution descriptors.
+Native package assembly MUST resolve reusable components from exact accepted canonical component revisions and canonical distribution descriptors. Platform MUST verify the corresponding public mirror and exact package evidence before publication.
 
 ### PF-SYS-021 — Package is delivery, not canonical implementation ownership
 
-The public npm package MUST be treated as the consumer delivery boundary, not as a replacement canonical source for Core or Deployment Kit implementation.
+The public npm package MUST be treated as the consumer delivery boundary, not as a replacement canonical implementation source for Core, Deployment Kit, Authentication, Feedback, Release Notes or native assembly.
 
 ### PF-SYS-022 — Platform component ledger
 
@@ -191,11 +191,11 @@ Material scope/requirements decisions MUST remain human-controlled.
 
 ### PF-SYS-041 — Substantive plan gate
 
-A substantive implementation plan, when warranted by the work, MUST remain a meaningful human gate rather than being inferred from unrelated prior approval.
+Substantive plans MUST receive the bounded implementation authorization required by the active risk policy. ELEVATED work requires explicit final plan approval; STANDARD requires a separate plan decision when material choices remain unresolved or stricter policy requires it. A plan or implementation authorization MUST NOT be inferred from unrelated prior approval. LIGHT work does not require a formal plan.
 
 ### PF-SYS-042 — Meaningful implementation acceptance
 
-Implementation MUST receive Reviewer/test evidence plus human meaningful-diff acceptance before final delivery/finalization proceeds.
+Implementation MUST receive appropriate risk-based review and applicable test evidence, plus human meaningful-diff acceptance under the active policy. LIGHT uses focused self-review; STANDARD uses proportionate planning and structured self-review by default, with independent review when justified or required; ELEVATED requires genuine independent implementation review and independent plan challenge where consequential decisions remain unresolved or stricter policy requires it. Eligible explicitly authorized LIGHT/STANDARD work MAY combine meaningful-diff acceptance with the exact PR merge decision after green applicable CI. ELEVATED retains explicit plan/code-write approval and meaningful pre-PR acceptance. Self-review MUST NOT be represented as independent review.
 
 ### PF-SYS-043 — Bounded routine mechanics
 
@@ -203,7 +203,7 @@ Once a bounded implementation or delivery action is authorized, routine safe mec
 
 ### PF-SYS-044 — Single merge/finalize gate
 
-Normal `/deliver` flow MUST stop at one explicit final merge/finalize decision after PR/CI evidence is available. Materially changed evidence MUST reopen the relevant review gate.
+Normal `/deliver` flow MUST stop at one explicit final merge/finalize decision after PR/CI evidence is available. Only the existing narrowly scoped, owner-authorized ordinary mechanical release integration exception in active policy MAY omit a fresh per-PR merge decision, for verified release-only PRs with unchanged authorized scope and exact evidence; it does not authorize publication, authored engineering changes or protected operations. Materially changed evidence MUST reopen the relevant review gate.
 
 ### PF-SYS-045 — Merge is not Production authorization
 

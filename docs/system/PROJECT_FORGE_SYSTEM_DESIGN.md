@@ -10,22 +10,16 @@ The companion [`PROJECT_FORGE_SYSTEM_REQUIREMENTS.md`](PROJECT_FORGE_SYSTEM_REQU
 
 ## Scope
 
-Foundational Project Forge repositories:
+Foundational Project Forge responsibilities are organized by logical owner, not by a requirement for separate repositories:
 
-- `mriekki/project-forge-core`
-- `mriekki/project-forge-bootstrap`
-- `mriekki/project-forge-deployment-kit`
-- `mriekki/project-forge-adoption-kit`
-- `mriekki/project-forge-platform`
-- `mriekki/project-forge-control-plane`
+- Core — reusable engineering workflow;
+- Deployment Kit — reusable deployment mechanics;
+- Bootstrap — discovery, catalog and greenfield generation;
+- Adoption Kit — existing-repository adoption and its update engine;
+- Platform — public distribution verification, publication and stable descriptor;
+- Control Plane — authorization and exact-target orchestration.
 
-**Optional capability source repositories** are not foundational workflow owners, but participate in approved package assembly and consumer integration:
-
-- `mriekki/project-forge-auth-kit` — reusable application authentication and candidate passkey source;
-- `mriekki/project-forge-feedback-kit` — GitHub-Issues-backed feedback adapter;
-- `mriekki/project-forge-release-notes-kit` — manifest validation, trusted-activation helpers and user-facing What's New assets.
-
-Each Kit remains the canonical owner for its implementation. Platform controls exact, optional package distribution. Bootstrap separately owns whether a new Project may select a supported capability; a consumer owns its configuration, runtime integration, data and Production acceptance. Package presence is not runtime activation.
+The canonical reusable source also owns native package assembly and the optional components: Authentication (accounts and candidate passkeys), Feedback (GitHub Issues adapter), and Release Notes (manifest validation, trusted-activation helpers and What's New). Each component remains the logical owner of its implementation. Former standalone component repositories are historical provenance, not current engineering authorities. For interpreting older evidence, their historical identifiers are `project-forge-core` (Core), `project-forge-deployment-kit` (Deployment), `project-forge-auth-kit` (Authentication), `project-forge-feedback-kit` (Feedback), and `project-forge-release-notes-kit` (Release Notes). These identifiers are not current source locations or routing instructions. Public Platform records exact opaque revisions and verifies distribution; private source locations are intentionally not public metadata. Bootstrap separately owns whether a new Project may select a supported capability; a consumer owns its configuration, runtime integration, data and Production acceptance. Package presence is not runtime activation.
 
 Generated or adopted software repositories are **consumers**, not foundational repositories. They are described here only at their boundary with Project Forge. A consumer remains authoritative for its own product requirements, application architecture, code/tests, deployment values, work items, accepted baselines, and delivery history.
 
@@ -59,7 +53,7 @@ An implementation does not silently override a system requirement merely because
 
 ### Detailed implementation authority
 
-Each foundational repository owns the detailed contracts and mechanics inside its responsibility boundary. Its checked-in code, tests, schemas, distributions, workflows, and machine-readable state are the source for what is implemented now.
+Each foundational owner owns the detailed contracts and mechanics inside its responsibility boundary. Its canonical code, tests, schemas, distributions, workflows, and machine-readable state are the source for what is implemented now. Resolve current owner evidence through authorized access; public distribution evidence does not grant access to private source.
 
 ### Explanatory authority
 
@@ -87,13 +81,13 @@ Briefings, migration handoffs, old consumer examples, issue discussions, and ret
 
 ## 2. Foundational ownership map
 
-### `project-forge-core` — reusable engineering workflow
+### Core — reusable engineering workflow
 
 Owns reusable Project Forge workflow behavior and Human-in-the-Loop semantics, including agents/skills/instructions/process guidance, setup orchestration, implementation/review/delivery behavior, learning flows, package-update orchestration, upstream-defect handoff, portable requirements export/replatform orchestration, deployment orchestration, and destructive-operation policy.
 
 Core owns **human-facing orchestration and gates**, not the deployment implementation itself and not product/application-specific architecture. For adopted Projects, reusable setup/build/run/validation skills consume a confirmed repository-owned operations profile when one exists rather than rediscovering or guessing commands on each invocation.
 
-Canonical detail entrypoints:
+Canonical detail entrypoints (logical Core source-relative paths, resolved by authorized maintainers; not former repository URLs):
 
 - `README.md`
 - `core/instructions/project-forge-workflow.instructions.md`
@@ -134,13 +128,13 @@ Canonical detail entrypoints:
 - `tools/generate.py`
 - `tools/generate_snapshot.py`
 
-### `project-forge-deployment-kit` — deterministic deployment mechanics
+### Deployment Kit — deterministic deployment mechanics
 
 Owns reusable deployment mechanics: workstation runtime, remote targets and strict access, host-platform state, environment proof, application runtime, isolation/collision preflight, routes, persistence, target binding mechanics, evidence, and scoped tear-down.
 
 Deployment Kit owns **mechanics and deterministic evidence**. Core decides how those mechanics are conversationally orchestrated and which human authorizations are required. Bootstrap decides whether a deployment choice is cataloged/supported.
 
-Canonical detail entrypoints:
+Canonical detail entrypoints (logical Deployment source-relative paths):
 
 - `README.md`
 - `docs/DEPLOYMENT_TOPOLOGY.md`
@@ -171,11 +165,11 @@ Canonical detail entrypoints:
 - `manifests/`
 - Adoption-owned schemas and validators for remote adoption authority
 
-### `project-forge-platform` — public assembly and umbrella contract
+### `project-forge-platform` — verified public distribution and umbrella contract
 
-Owns the public `@mriekki/project-forge` package, exact accepted reusable-component assembly, package profiles/distribution descriptors, umbrella package update/check behavior, release automation, and public ChatGPT contract/descriptor.
+Owns the verified public distribution mirror, public `@mriekki/project-forge` publication, distribution verification, release receipts and public ChatGPT contract/descriptor. Native assembly and umbrella package update/check implementation are owned by canonical reusable source. Public distribution descriptors and update/check assets are verified delivery outputs, not a second implementation authority.
 
-Platform is the appropriate home for this cross-repository system reference because it is the umbrella assembly/public-contract boundary, not because it owns the internal mechanics of the sibling repositories.
+Platform is the appropriate home for this cross-owner system reference because it is the public distribution and contract boundary, not because it owns the internal mechanics of other owners.
 
 Canonical detail entrypoints:
 
@@ -184,8 +178,7 @@ Canonical detail entrypoints:
 - `docs/RELEASE_PROCESS.md`
 - `chatgpt/current.json`
 - `chatgpt/contracts/`
-- `scripts/prepare-package-update.mjs`
-- `scripts/prepare-release.mjs`
+- `scripts/prepare-package-update.mjs` and `scripts/prepare-release.mjs` (historical preparation references; see the current release process before use)
 - `.github/workflows/npm-publish.yml`
 
 ### `project-forge-control-plane` — GitHub-first authorization and orchestration
@@ -222,7 +215,8 @@ flowchart TB
   AUTH[Authentication Kit\noptional accounts and candidate passkeys]
   FEEDBACK[Feedback Kit\noptional GitHub Issues adapter]
   NOTES[Release Notes Kit\noptional manifests and What's New]
-  PLATFORM[Platform / @mriekki/project-forge\nexact accepted reusable assembly]
+  ASSEMBLY[Native assembly\nexact accepted component inputs]
+  PLATFORM[Platform / @mriekki/project-forge\nverified public distribution]
   CONSUMER[Generated or adopted consumer]
 
   HUMAN --> CHAT
@@ -230,11 +224,12 @@ flowchart TB
   CHAT --> CP
   CP --> BOOT
   CP --> ADOPT
-  CORE --> PLATFORM
-  DEPLOY --> PLATFORM
-  AUTH --> PLATFORM
-  FEEDBACK --> PLATFORM
-  NOTES --> PLATFORM
+  CORE --> ASSEMBLY
+  DEPLOY --> ASSEMBLY
+  AUTH --> ASSEMBLY
+  FEEDBACK --> ASSEMBLY
+  NOTES --> ASSEMBLY
+  ASSEMBLY --> PLATFORM
   CORE --> ADOPT
   BOOT -. approved adoption discovery .-> ADOPT
   BOOT -. exact package/profile selection .-> PLATFORM
@@ -246,7 +241,7 @@ flowchart TB
   NOTES -. qualified opt-in and verified activation .-> CONSUMER
 ```
 
-The arrows represent **contract, assembly, orchestration, or delivery relationships**, not repository ownership transfer. In particular, canonical Core, Deployment, Authentication, Feedback and Release Notes sources flow into Platform assembly only when selected; Platform does not own those component implementations. Optional Kit source distribution does not grant runtime capability or Production approval. Bootstrap discovery can hand approved existing-repository evidence to Adoption Kit without gaining write authority over the target.
+The arrows represent **contract, assembly, orchestration, or delivery relationships**, not separate repository locations or ownership transfer. Canonical Core, Deployment, Authentication, Feedback and Release Notes sources flow into native assembly as selected; Platform independently verifies the public distribution and does not own the component implementations. Optional Kit source distribution does not grant runtime capability or Production approval. Bootstrap discovery can hand approved existing-repository evidence to Adoption Kit without gaining write authority over the target.
 
 ---
 
@@ -305,18 +300,18 @@ Generation success, setup success, and doctor success are evidence. None substit
 /start-work <ID>
 → bounded implementation
 → tests
-→ Reviewer evidence
-→ human meaningful-diff acceptance
+→ risk-appropriate review and applicable tests
+→ human meaningful-diff acceptance (before PR where required)
 → optional learning
 → /deliver
 → selective stage / staged-diff check / commit / push / PR / CI
-→ one merge/finalize gate
+→ one explicit merge/finalize gate (combined acceptance only when authorized and eligible)
 → merge
 → post-merge default-branch CI
 → safe delivered-branch cleanup
 ```
 
-Core owns these workflow semantics. The consumer owns its actual code, tests, product decisions, and work-item state.
+Core owns these workflow semantics. LIGHT uses focused self-review; STANDARD uses structured self-review by default and independent review when warranted; ELEVATED requires genuine independent implementation review, explicit final plan/code approval and pre-PR acceptance, with independent plan challenge when unresolved consequential decisions or stricter policy require it. The consumer owns its actual code, tests, product decisions, and work-item state. Ordinary consumer delivery does not inherit the narrow mechanical release integration exception.
 
 ### Phase E — deployment when selected
 
@@ -351,15 +346,15 @@ A package publication does not automatically update consumers.
 
 ## 5. Public package assembly and provenance
 
-Platform assembles the public reusable package from exact accepted component revisions declared in:
+Native assembly builds from exact accepted component revisions. Platform verifies the corresponding public distribution; published component identities are declared in:
 
 ```text
 project-forge-platform/assets/components.json
 ```
 
-The package profile determines which reusable components/distributions are included. Canonical component repositories remain the implementation source; the npm package is the public delivery boundary.
+The package profile determines which reusable components/distributions are included. Canonical reusable source remains the implementation authority; the npm package is the public delivery boundary.
 
-Release preparation verifies that Platform's packaged distribution descriptors match the descriptors from the exact accepted component revisions. Publication is a separate human gate and uses the exact approved Platform source/version/component tuple.
+Native preparation and public verification establish exact accepted component revisions, descriptors, mapped bytes and mirror evidence. Publication is a separate human gate using the exact approved Platform source/version/component tuple. Use the current [release process](../RELEASE_PROCESS.md), not retired standalone component preparation. The active owner-authorized mechanical release integration exception is limited to verified release-only mirror/selection, receipt and eligible package-version-only alignment changes; it does not authorize publication, other changes or Production.
 
 Do **not** put current component SHAs in this design. Resolve them from `assets/components.json` when current analysis requires them.
 
@@ -620,7 +615,8 @@ A foundational change should be classified by the boundary it changes:
 | Existing-repository discovery/routing | Bootstrap + Adoption interface | Adoption proposal/manifest input; Platform ChatGPT contract |
 | Deployment mechanics/evidence/CLI | Deployment Kit | Core orchestration; Platform package; Bootstrap support evidence |
 | Existing-repo adoption mechanics/provenance | Adoption Kit | Control Plane adoption orchestration; adopted repo baseline/update behavior; Platform adoption pointer |
-| Package assembly/release/public ChatGPT descriptor | Platform | Generated/adopted consumer delivery and new-session bootstrap |
+| Native assembly and umbrella package implementation | Canonical reusable source | Platform verification and consumer delivery |
+| Public package verification/publication/receipt and stable ChatGPT descriptor | Platform | Generated/adopted consumer delivery and new-session bootstrap |
 | Authorization/GitHub orchestration | Control Plane | Builder onboarding; generation/adoption request behavior; Bootstrap/Adoption invocation |
 
 A change that alters a **cross-repository invariant or responsibility boundary** requires review against the system requirements and, when needed, a companion Platform system-reference change. Routine internal implementation work that preserves the documented boundary should update only its owning repo.
@@ -653,7 +649,7 @@ The exact wording/mechanics live in Core and owning workflows, but the system pr
 - adoption Apply authorization for an existing repository;
 - human workspace/setup acceptance before substantive work;
 - meaningful implementation/diff acceptance;
-- final merge/finalize delivery;
+- final merge/finalize delivery (the existing narrow owner-authorized mechanical release integration exception is separate from ordinary authored work);
 - public package/release publication;
 - Production deployment;
 - destructive Production/persistent-data operations;
