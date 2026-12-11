@@ -134,6 +134,7 @@ Use a numbered text list only when structured choice UI is unavailable. For LIGH
 For STANDARD/ELEVATED work:
 - use the current host's planning capability;
 - plan approach, affected areas, key decisions, risks, non-scope, and verification;
+- when behavior materially changes, surface likely documentation impact using the existing documentation instructions and optional change-to-docs review in `/docs check`; include affected owned guidance in scope where appropriate, without a separate plan or gate;
 - do not auto-launch implementation subagents while planning;
 - do not create mandatory `spec.md` or `tasks.md`;
 - save a durable plan only when it is useful across sessions or for genuinely complex/risky work;

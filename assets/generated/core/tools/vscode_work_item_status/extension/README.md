@@ -77,7 +77,7 @@ reporter before showing the selected UTC period. A failed refresh is visibly
 stale; no observations does not mean zero. Usage Setup offers optional reuse,
 configure from a previously prepared private native export, skip, or disable
 the reporter. Normal Setup offers onboarding only for an unregistered Project
-without a remembered skip. Native exporter settings, activation and disablement
+without a remembered Later or Skip choice. Native exporter settings, activation and disablement
 remain separately controlled and verified by the Developer; no AI call or
 automatic collection is performed.
 
