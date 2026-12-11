@@ -57,6 +57,18 @@ Do not open a browser. Inspect:
 
 Do not treat a missing optional Project Forge-managed document as project corruption when Bootstrap generation and reusable-package application are still distinct phases.
 
+### Optional change-to-docs review
+
+When the Developer asks to review documentation against a change (for example, `/docs check` for a PR or recent changes), extend the existing read-only check with a bounded consistency review. The default check above remains unchanged. No new command or report is required.
+
+1. Resolve the actual diff, accepted decision or explicit commit/date window from repository evidence. Report the reviewed scope and any unavailable evidence; do not imply a full audit from a sample.
+2. Identify material changes to behavior, commands, public contracts, ownership, compatibility, architecture, configuration, testing, operations or recovery. Inspect the affected documentation and relevant neighboring entry points (README, setup/help, architecture, operational guidance, or existing skill instructions as applicable). Skip unrelated documents and unchanged historical evidence.
+3. Verify claims against the owning source, accepted decision, tests or actual release/installation evidence. Check changed local links in their intended distribution layout; distinguish merged, released, installed and observed behavior. Treat unverified claims as unknown, not as supported.
+4. For a discrepancy, give the document/path, concrete evidence, canonical owner and disposition: update in the already authorized scope, propose a bounded follow-up on the existing owning work item, or retain historical/generated content unchanged. Correct material owned prose in the same PR only when authorized; a read-only check does not authorize edits. Do not edit managed consumer copies, generated mirrors or immutable snapshots as source.
+5. Return only material findings and the next useful action (or no material discrepancy observed). For an owner-requested retrospective, use the chosen window and report coverage; do not schedule a recurring scan, create duplicate issues or require a separate approval or delivery gate.
+
+Examples: a changed setup command may require an update to its README and onboarding entry point, not an entire documentation rebuild. A merged but unpublished optional reference should be described as unreleased; it must not be advertised as automatic generation or installed behavior. A historical release record is retained, not rewritten to match the latest version.
+
 ### `/docs build`
 
 Generate the disposable site without serving it:

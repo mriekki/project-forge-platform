@@ -139,7 +139,7 @@ Feedback merely by being installed.
 
 ### Optional components and activation boundaries
 
-The public package can distribute **Authentication**, **GitHub Issues Feedback**, and **Release Notes** as independent, explicitly selected, default-off components. Components are sourced from their own canonical Kit repositories; publishing the umbrella package does not automatically enable a feature, configure its providers, modify existing Projects or deploy Production. Check the exact accepted package's `assets/components.json`, the owning Kit's support marker and Bootstrap's current catalog before presenting a capability as supported for a new Project.
+The public package can distribute **Authentication**, **GitHub Issues Feedback**, and **Release Notes** as independent, explicitly selected, default-off components. Components are assembled from their canonical Kit sources, with exact component revisions recorded in the verified distribution evidence; publishing the umbrella package does not automatically enable a feature, configure its providers, modify existing Projects or deploy Production. Check the exact accepted package's `assets/components.json`, the owning Kit's support marker and Bootstrap's current catalog before presenting a capability as supported for a new Project.
 
 | Component | What package installation provides | What remains Project-owned |
 | --- | --- | --- |

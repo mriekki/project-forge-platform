@@ -1,10 +1,10 @@
 {
   "schemaVersion": 2,
   "package": "@mriekki/project-forge",
-  "version": "4.38.0",
+  "version": "4.39.0",
   "components": {
     "core": {
-      "revision": "4e999690d6067d3822318ac2822fe9518ed731ef",
+      "revision": "605fe3628c2dac6183ca214a491198c0ecf5e2c3",
       "distribution": "greenfield-workspace",
       "files": [
         {
@@ -65,12 +65,12 @@
         {
           "source": "core/skills/start-work/SKILL.md",
           "destination": ".github/skills/start-work/SKILL.md",
-          "sha256": "27e658c3a5a89b8d603004405b6e4ac5f69e940b274af721755f44776c42013b"
+          "sha256": "5c11526696aae9d92cb0f1f49be9a05cb223207164423e0a34fa77e6a41fa83a"
         },
         {
           "source": "core/skills/setup/SKILL.md",
           "destination": ".github/skills/setup/SKILL.md",
-          "sha256": "6f4d34f58d7e0e53aeae81273b0eeefd109c552b95a838f5b07556eff1a86577"
+          "sha256": "52d75a34717ed6d01baa678e53791e384c2bb2229ed3c3ab386cb515e58a0946"
         },
         {
           "source": "core/skills/build/SKILL.md",
@@ -105,7 +105,7 @@
         {
           "source": "core/skills/deliver/SKILL.md",
           "destination": ".github/skills/deliver/SKILL.md",
-          "sha256": "fcf99f4b14b3ea7faa455326862b10ac4e2794ddfa2a3b7294729075450228cb"
+          "sha256": "2de5d4c93a6892bc24a906d0681c42ed8d3ecc172b360f8a6e87928aa95593c8"
         },
         {
           "source": "core/skills/work-item-status/SKILL.md",
@@ -170,7 +170,7 @@
         {
           "source": "core/skills/docs/SKILL.md",
           "destination": ".github/skills/docs/SKILL.md",
-          "sha256": "25016d90af1a6f94b72f46b41dbb59bb7179d7c4c01348ea897efae5b571a85c"
+          "sha256": "8a9f068e58c50d5c77adf87513c4a42c8273110d78a7c41866898119ce0fa2a9"
         },
         {
           "source": "core/skills/code-walkthrough/SKILL.md",
@@ -370,7 +370,7 @@
         {
           "source": "tools/vscode_work_item_status/extension/README.md",
           "destination": "tools/project-forge-vscode/work-item-status/extension/README.md",
-          "sha256": "03fc606d909f4f3bafb983b5a1bf32b8a2a02f7a672408379bd206bb9971a4d7"
+          "sha256": "24cf95c6aaf41537bd7ecc412e9e3ed104a04816bbe905c48fe157e25f89d77d"
         },
         {
           "source": "tools/package/check_baseline.py",
@@ -465,7 +465,7 @@
         {
           "source": "core/skills/start-work/SKILL.md",
           "destination": ".agents/skills/start-work/SKILL.md",
-          "sha256": "27e658c3a5a89b8d603004405b6e4ac5f69e940b274af721755f44776c42013b"
+          "sha256": "5c11526696aae9d92cb0f1f49be9a05cb223207164423e0a34fa77e6a41fa83a"
         },
         {
           "source": "core/codex/explicit-only.openai.yaml",
@@ -475,7 +475,7 @@
         {
           "source": "core/skills/setup/SKILL.md",
           "destination": ".agents/skills/setup/SKILL.md",
-          "sha256": "6f4d34f58d7e0e53aeae81273b0eeefd109c552b95a838f5b07556eff1a86577"
+          "sha256": "52d75a34717ed6d01baa678e53791e384c2bb2229ed3c3ab386cb515e58a0946"
         },
         {
           "source": "core/codex/explicit-only.openai.yaml",
@@ -545,7 +545,7 @@
         {
           "source": "core/skills/deliver/SKILL.md",
           "destination": ".agents/skills/deliver/SKILL.md",
-          "sha256": "fcf99f4b14b3ea7faa455326862b10ac4e2794ddfa2a3b7294729075450228cb"
+          "sha256": "2de5d4c93a6892bc24a906d0681c42ed8d3ecc172b360f8a6e87928aa95593c8"
         },
         {
           "source": "core/codex/explicit-only.openai.yaml",
@@ -675,7 +675,7 @@
         {
           "source": "core/skills/docs/SKILL.md",
           "destination": ".agents/skills/docs/SKILL.md",
-          "sha256": "25016d90af1a6f94b72f46b41dbb59bb7179d7c4c01348ea897efae5b571a85c"
+          "sha256": "8a9f068e58c50d5c77adf87513c4a42c8273110d78a7c41866898119ce0fa2a9"
         },
         {
           "source": "core/codex/explicit-only.openai.yaml",
@@ -826,6 +826,16 @@
           "source": "examples/offline-foundation/SyncStatus.tsx.example",
           "destination": "docs/project-forge/offline-foundation/SyncStatus.tsx.example",
           "sha256": "5a95a53e32510319c00e5d1f05e5245dbbfe911b082496771d8a753080391091"
+        },
+        {
+          "source": "tools/branding/branding.py",
+          "destination": "tools/project-forge-branding/branding.py",
+          "sha256": "6785a7f4050b0b99e1854dc109f5fd3e3c7739d42f47d076d8f6a3eea9582b77"
+        },
+        {
+          "source": "tools/branding/README.md",
+          "destination": "tools/project-forge-branding/README.md",
+          "sha256": "fb00dc2a900ab4a4f04817e61b9150bc36effda211f53b60f831deb65a043e5f"
         }
       ],
       "version": "4.5.1",
@@ -1289,7 +1299,7 @@
       ]
     },
     "authentication": {
-      "revision": "73feb93790c7bd17723547224fee58818e71576c",
+      "revision": "605fe3628c2dac6183ca214a491198c0ecf5e2c3",
       "distribution": "greenfield-project",
       "files": [
         {
@@ -1345,7 +1355,7 @@
         {
           "source": "src/ProjectForge.Auth.Runtime/ProjectForge.Auth.Runtime.csproj",
           "destination": "tools/project-forge-auth-kit/src/ProjectForge.Auth.Runtime/ProjectForge.Auth.Runtime.csproj",
-          "sha256": "04d236895682427c2ebae1f5832f167989bdf6732b635b42c5e153f3d57a55ec"
+          "sha256": "60d2d6099f2269a9032240d425c7ef263d309554318641966059cce2a5cd8b40"
         },
         {
           "source": "src/ProjectForge.Auth.Runtime/ProjectForgeAuthRuntimeExtensions.cs",
@@ -1405,7 +1415,7 @@
         {
           "source": "samples/ProjectForgeAuth.Api/ProjectForgeAuth.Api.csproj",
           "destination": "tools/project-forge-auth-kit/samples/ProjectForgeAuth.Api/ProjectForgeAuth.Api.csproj",
-          "sha256": "5f77a342dbfd3f062705f77f42285d41ee7ded2122533045d54de8d66cacb93b"
+          "sha256": "0d032db10a35fd9803cfc9b79c0834497703a74de2dc4327731d1a6289516de5"
         },
         {
           "source": "samples/ProjectForgeAuth.Api/wwwroot/index.html",

@@ -95,6 +95,8 @@ Examples:
 - PR exists + CI pending → inspect/recheck CI;
 - PR merged + post-merge CI pending → resume observation/finalization rather than starting over.
 
+When the actual change materially affects documented behavior, check relevant affected and neighboring documentation against the accepted diff using the existing documentation instructions and `/docs check` guidance. Include authorized corrections in the same delivery where practical, or record a material remaining discrepancy and canonical owner on the existing work item. Do not create a separate documentation gate: follow the existing acceptance criteria, risk and authorization boundaries. No extra report is needed for changes without material documentation impact.
+
 ### Material residual acceptance
 
 Compare the authoritative work item's accepted criteria (including approved requirements/plan changes) with the actual diff, review findings, observed checks and dependencies. Identify material residual acceptance gaps: unmet accepted outcomes or evidence that matters to accepting the work. Do not invent requirements or perform exhaustive consumer feature exercises. Accepted non-scope, optional improvements, ordinary unexercised consumer usage, and checks not yet due at their applicable gate are not gaps by themselves. Report unverified behavior truthfully. If no newly unresolved material gap exists, continue without an additional question. Reuse an explicitly recorded disposition only while its scope, risk, evidence and obligations remain applicable.

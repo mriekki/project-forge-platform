@@ -7,8 +7,10 @@
   </PropertyGroup>
   <ItemGroup>
     <PackageReference Include="Fido2" Version="4.3.3" />
-    <PackageReference Include="Microsoft.Data.Sqlite" Version="10.0.14" />
-    <PackageReference Include="Microsoft.AspNetCore.Authentication.OpenIdConnect" Version="10.0.14" />
+    <!-- IdentityModel permits the affected 10.0.2 transitive version; service it explicitly. -->
+    <PackageReference Include="Microsoft.Bcl.Cryptography" Version="10.0.16" />
+    <PackageReference Include="Microsoft.Data.Sqlite" Version="10.0.16" />
+    <PackageReference Include="Microsoft.AspNetCore.Authentication.OpenIdConnect" Version="10.0.16" />
     <FrameworkReference Include="Microsoft.AspNetCore.App" />
     <ProjectReference Include="../ProjectForge.Auth/ProjectForge.Auth.csproj" />
     <ProjectReference Include="../ProjectForge.Transport/ProjectForge.Transport.csproj" />

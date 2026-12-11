@@ -654,6 +654,14 @@
     {
       "source": "examples/offline-foundation/SyncStatus.tsx.example",
       "destination": "docs/project-forge/offline-foundation/SyncStatus.tsx.example"
+    },
+    {
+      "source": "tools/branding/branding.py",
+      "destination": "tools/project-forge-branding/branding.py"
+    },
+    {
+      "source": "tools/branding/README.md",
+      "destination": "tools/project-forge-branding/README.md"
     }
   ]
 }
