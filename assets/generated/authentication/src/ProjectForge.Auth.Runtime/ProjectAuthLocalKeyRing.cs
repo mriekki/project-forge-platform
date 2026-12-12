@@ -91,6 +91,14 @@ public static class ProjectAuthLocalKeyRing
     public static string InitializeFresh(string keysPath, string storeId, Uri origin)
     {
         RequireLocalIdentity(storeId, origin);
+        return InitializeFreshBound(keysPath, origin, Purpose, storeId);
+    }
+
+    internal static string InitializeFreshBound(
+        string keysPath, Uri origin, string purpose, string binding)
+    {
+        if (string.IsNullOrWhiteSpace(purpose) || string.IsNullOrWhiteSpace(binding))
+            throw new InvalidOperationException("Exact Auth keyring proof scope required.");
         var directory = RequirePrivateDirectory(keysPath);
         if (directory.EnumerateFileSystemInfos().Any())
             throw new InvalidOperationException("Fresh keyring initialization requires an empty owned directory.");
@@ -99,9 +107,9 @@ public static class ProjectAuthLocalKeyRing
         services.GetRequiredService<IKeyManager>().CreateNewKey(now.AddMinutes(-1), now.AddDays(90));
         var inventory = Inventory(directory);
         var protectedProof = services.GetRequiredService<IDataProtectionProvider>()
-            .CreateProtector(Purpose).Protect(storeId + ":" + inventory);
+            .CreateProtector(purpose).Protect(binding + ":" + inventory);
         var proof = inventory + "." + protectedProof;
-        VerifyExisting(keysPath, storeId, origin, proof);
+        _ = VerifyBound(keysPath, origin, proof, purpose, binding, maintenance: false);
         return proof;
     }
 
@@ -118,10 +126,23 @@ public static class ProjectAuthLocalKeyRing
     private static DateTimeOffset Verify(string keysPath, string storeId, Uri origin, string proof, bool maintenance)
     {
         RequireLocalIdentity(storeId, origin);
+        return VerifyBound(keysPath, origin, proof, Purpose, storeId, maintenance);
+    }
+
+    internal static DateTimeOffset VerifyBound(
+        string keysPath, Uri origin, string proof, string purpose, string binding, bool maintenance) =>
+        VerifyBoundInventory(keysPath, origin, proof, purpose, binding, maintenance).EarliestExpiry;
+
+    internal static (DateTimeOffset EarliestExpiry, int KeyCount) VerifyBoundInventory(
+        string keysPath, Uri origin, string proof, string purpose, string binding, bool maintenance)
+    {
+        if (string.IsNullOrWhiteSpace(purpose) || string.IsNullOrWhiteSpace(binding))
+            throw new InvalidOperationException("Exact Auth keyring proof scope required.");
         if (string.IsNullOrWhiteSpace(proof) || proof.Length > 8192)
             throw new InvalidOperationException("Independently retained local Auth keyring proof required.");
         var directory = RequirePrivateDirectory(keysPath);
-        var inventory = Inventory(directory);
+        var entries = Entries(directory);
+        var inventory = Digest(entries);
         // Reject changed bytes before asking the key manager to parse them.
         // The clear digest is only a precheck; the encrypted proof below
         // authenticates the expected digest and store identity.
@@ -137,14 +158,14 @@ public static class ProjectAuthLocalKeyRing
             if (!maintenance && active.Length == 0)
                 throw new InvalidOperationException("Local Auth keyring requires explicit key maintenance.");
             var actual = services.GetRequiredService<IDataProtectionProvider>()
-                .CreateProtector(Purpose).Unprotect(proof[65..]);
-            if (!string.Equals(actual, storeId + ":" + inventory, StringComparison.Ordinal) ||
+                .CreateProtector(purpose).Unprotect(proof[65..]);
+            if (!string.Equals(actual, binding + ":" + inventory, StringComparison.Ordinal) ||
                 !string.Equals(inventory, Inventory(directory), StringComparison.Ordinal))
                 throw new InvalidOperationException("Local Auth keyring identity or inventory mismatch.");
             // Conservative deadline: stop accepting new requests before any
             // active key in the verified set expires. Maintenance may verify
             // an expired but still authentic old proof for explicit rotation.
-            return active.Length == 0 ? now : active.Min();
+            return (active.Length == 0 ? now : active.Min(), entries.Count);
         }
         catch (CryptographicException)
         {
@@ -177,6 +198,15 @@ public static class ProjectAuthLocalKeyRing
     /// </summary>
     public static void RotateExisting(string keysPath, string storeId, Uri origin, string proofPath)
     {
+        RequireLocalIdentity(storeId, origin);
+        _ = RotateBound(keysPath, origin, proofPath, Purpose, storeId);
+    }
+
+    // Shared additive algorithm; the remote caller must retain exact stopped
+    // lifecycle custody and a verified independent backup before entering.
+    internal static (DateTimeOffset EarliestExpiry, int KeyCount) RotateBound(
+        string keysPath, Uri origin, string proofPath, string purpose, string binding)
+    {
         if (!OperatingSystem.IsLinux())
             throw new InvalidOperationException("Local Auth key maintenance requires Linux.");
         var directory = RequirePrivateDirectory(keysPath);
@@ -185,7 +215,7 @@ public static class ProjectAuthLocalKeyRing
         if (relative != ".." && !relative.StartsWith("../", StringComparison.Ordinal))
             throw new InvalidOperationException("Keyring proof must be outside the replaceable keyring directory.");
         var oldProof = ReadProofFile(file.FullName);
-        _ = Verify(keysPath, storeId, origin, oldProof, maintenance: true);
+        _ = VerifyBound(keysPath, origin, oldProof, purpose, binding, maintenance: true);
         var before = Entries(directory);
         if (before.Count >= 128)
             throw new InvalidOperationException("Local Auth keyring requires reviewed retention maintenance.");
@@ -198,14 +228,21 @@ public static class ProjectAuthLocalKeyRing
         if (after.Count != before.Count + 1 ||
             before.Any(item => !after.TryGetValue(item.Key, out var hash) || hash != item.Value))
             throw new InvalidOperationException("Local Auth rotation did not preserve prior keys.");
+        // Persist the new key before replacing its independently retained
+        // proof. A partial write remains a recovery HOLD, never a repair.
+        var added = after.Keys.Single(name => !before.ContainsKey(name));
+        using (var key = new FileStream(Path.Combine(directory.FullName, added),
+            FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+            key.Flush(flushToDisk: true);
+        ProjectAuthLocalLifecycle.SyncDirectory(directory.FullName);
         var inventory = Digest(after);
         string proof;
         using (var services = Provider(directory, origin))
         {
             proof = inventory + "." + services.GetRequiredService<IDataProtectionProvider>()
-                .CreateProtector(Purpose).Protect(storeId + ":" + inventory);
+                .CreateProtector(purpose).Protect(binding + ":" + inventory);
         }
-        VerifyExisting(keysPath, storeId, origin, proof);
+        _ = VerifyBound(keysPath, origin, proof, purpose, binding, maintenance: false);
         if (!string.Equals(ReadProofFile(file.FullName), oldProof, StringComparison.Ordinal))
             throw new InvalidOperationException("Local Auth proof changed during maintenance; recovery required.");
 
@@ -224,7 +261,10 @@ public static class ProjectAuthLocalKeyRing
             // Same directory rename, never truncate the prior proof in place.
             // Not a cross-volume transaction: crash recovery must compare both.
             File.Move(temporary, file.FullName, overwrite: true);
-            VerifyExisting(keysPath, storeId, origin, ReadProofFile(file.FullName));
+            ProjectAuthLocalLifecycle.SyncDirectory(file.DirectoryName!);
+            var expiry = VerifyBound(keysPath, origin, ReadProofFile(file.FullName),
+                purpose, binding, maintenance: false);
+            return (expiry, after.Count);
         }
         finally
         {

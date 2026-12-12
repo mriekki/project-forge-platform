@@ -16,10 +16,11 @@ public sealed class ProjectAuthLocalAdministrator
 {
     private const string Prefix = "ProjectForge:Authentication:";
     private const string SetupFile = "enrollment-setup.json";
-    private static readonly Uri Origin = new("https://localhost/");
     private const UnixFileMode PrivateFile = UnixFileMode.UserRead | UnixFileMode.UserWrite;
     private readonly string _id, _client, _db, _keys, _proof, _control, _lock, _state;
     private readonly IConfiguration _config;
+    private readonly ProjectAuthRemoteScope? _remoteScope;
+    private readonly Uri _origin;
     private readonly ProjectAuthLocalLifecycle.SetupScope _scope;
     private readonly uint _uid;
 
@@ -32,11 +33,23 @@ public sealed class ProjectAuthLocalAdministrator
         [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] int? PolicyVersion = null);
 
     public ProjectAuthLocalAdministrator(IConfiguration config)
+        : this(config, null)
+    {
+    }
+
+    private ProjectAuthLocalAdministrator(
+        IConfiguration config, ProjectAuthRemoteScope? remoteScope)
     {
         if (!OperatingSystem.IsLinux() || (_uid = ProjectAuthRecoveryAdmission.EffectiveUid()) == 0)
             throw new InvalidOperationException("Local administrator authorization requires a nonroot Linux owner.");
         _config = config;
-        _scope = ProjectAuthLocalLifecycle.SetupScope.From(config);
+        _remoteScope = remoteScope;
+        if (remoteScope is null && ProjectAuthRemoteScope.IsSelected(config))
+            throw new InvalidOperationException("Use the explicit remote Auth administrator entrypoint.");
+        _scope = remoteScope is null
+            ? ProjectAuthLocalLifecycle.SetupScope.From(config)
+            : ProjectAuthLocalLifecycle.SetupScope.FromRemote(config,
+                ProjectAuthRemoteScope.FromConfiguration(config));
         _id = _scope.StoreId ?? "";
         _client = _scope.ClientId ?? "";
         _db = _scope.DatabasePath ?? "";
@@ -50,7 +63,13 @@ public sealed class ProjectAuthLocalAdministrator
             config.GetValue<bool>(Prefix + "Passkeys:Enabled") ||
             config.GetSection(Prefix + "Recovery").GetChildren().Any())
             throw new InvalidOperationException("Exact local administrator authorization scope required.");
-        ProjectAuthLocalKeyRing.RequireLocalIdentity(_id, origin);
+        _origin = origin;
+        if (remoteScope is null)
+            ProjectAuthLocalKeyRing.RequireLocalIdentity(_id, origin);
+        else if (_scope.RemoteScopeSha256 != remoteScope.IdentitySha256 ||
+                 _id != remoteScope.StoreId ||
+                 config["ProjectForge:Authentication:PublicOrigin"] != remoteScope.PublicOrigin)
+            throw new InvalidOperationException("Exact remote administrator scope required.");
         _control = Path.GetDirectoryName(_proof)!;
         if (_proof != Path.Combine(_control, "keyring.proof") ||
             _db == _proof || _control == Path.GetDirectoryName(_db))
@@ -60,6 +79,10 @@ public sealed class ProjectAuthLocalAdministrator
         RequirePrivate(_control, true);
         RequirePrivate(_lock, false);
     }
+
+    internal static ProjectAuthLocalAdministrator CreateRemote(
+        IConfiguration configuration, ProjectAuthRemoteScope scope) =>
+        new(configuration, scope);
 
     private ProjectAuthRecoveryAdmission.Inode RequirePrivate(string path, bool directory)
     {
@@ -81,13 +104,17 @@ public sealed class ProjectAuthLocalAdministrator
         var stream = new FileStream(_lock, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
         try
         {
+            var fenceIdentity = _remoteScope is null
+                ? _id
+                : $"{_remoteScope.IdentitySha256}:{_id}";
+            var fenceBytes = Encoding.UTF8.GetBytes(fenceIdentity);
             if (ProjectAuthRecoveryAdmission.ReadIdentity(
                     stream.SafeFileHandle.DangerousGetHandle().ToInt32(), "", 0x1000) != expected ||
-                RequirePrivate(_lock, false) != expected || stream.Length != 32)
+                RequirePrivate(_lock, false) != expected || stream.Length != fenceBytes.Length)
                 throw new InvalidOperationException("Local administrator fence substituted.");
-            var bytes = new byte[32];
+            var bytes = new byte[fenceBytes.Length];
             stream.ReadExactly(bytes);
-            if (Encoding.UTF8.GetString(bytes) != _id)
+            if (!CryptographicOperations.FixedTimeEquals(bytes, fenceBytes))
                 throw new InvalidOperationException("Local administrator fence belongs to another store.");
             return stream;
         }
@@ -100,10 +127,14 @@ public sealed class ProjectAuthLocalAdministrator
     internal static IDisposable AcquireMaintenanceFence(IConfiguration config) =>
         new ProjectAuthLocalAdministrator(config).Acquire();
 
-    private ProjectAuthStore Store(bool setup = false) => ProjectAuthStore.OpenLocalStore(_db, _id, setup);
+    private ProjectAuthStore Store(bool setup = false) => _remoteScope is null
+        ? ProjectAuthStore.OpenLocalStore(_db, _id, setup)
+        : ProjectAuthStore.OpenRemoteStore(_db, _remoteScope);
 
     internal static void VerifyNormalRegistration(IConfiguration config, ProjectAuthApplicationPolicy? policy)
     {
+        if (ProjectAuthRemoteScope.IsSelected(config))
+            throw new InvalidOperationException("Use the explicit remote Auth administrator entrypoint.");
         var scope = ProjectAuthLocalLifecycle.SetupScope.From(config);
         ProjectAuthLocalLifecycle.RefuseSidecars(scope.DatabasePath!);
         var protectedIdentity = ProjectAuthStore.HasProtectedLocalIdentity(scope.DatabasePath!, scope.StoreId!);
@@ -121,6 +152,13 @@ public sealed class ProjectAuthLocalAdministrator
     internal static bool HasSetupRecord(IConfiguration config)
     {
         var proof = config[Prefix + "LocalKeyRingProofFile"];
+        return proof is not null && Path.IsPathFullyQualified(proof) &&
+            Present(Path.Combine(Path.GetDirectoryName(proof)!, SetupFile));
+    }
+
+    internal static bool HasRemoteSetupRecord(IConfiguration config)
+    {
+        var proof = config["ProjectForge:Authentication:Remote:ProofFile"];
         return proof is not null && Path.IsPathFullyQualified(proof) &&
             Present(Path.Combine(Path.GetDirectoryName(proof)!, SetupFile));
     }
@@ -143,7 +181,7 @@ public sealed class ProjectAuthLocalAdministrator
             throw new InvalidOperationException("Local administrator authorization state invalid.");
         var value = JsonSerializer.Deserialize<Pending>(File.ReadAllBytes(path));
         if (value is null || value.StoreId != _id || value.ClientId != _client ||
-            value.Origin != Origin.AbsoluteUri || setup != (value.SetupSchema is not null))
+            value.Origin != _origin.AbsoluteUri || setup != (value.SetupSchema is not null))
             throw new InvalidOperationException("Local administrator authorization scope differs.");
         return value;
     }
@@ -179,26 +217,72 @@ public sealed class ProjectAuthLocalAdministrator
         pending.Expires <= now.AddMinutes(10).ToUnixTimeSeconds() &&
         !Store(pending.SetupSchema is not null).HasAnyAccounts();
 
-    private void VerifyLocalProof() =>
-        ProjectAuthLocalKeyRing.VerifyExisting(_keys, _id, Origin,
-            ProjectAuthLocalKeyRing.ReadProofFile(_proof));
+    private void VerifyLocalProof()
+    {
+        var proof = ProjectAuthLocalKeyRing.ReadProofFile(_proof);
+        if (_remoteScope is null)
+            ProjectAuthLocalKeyRing.VerifyExisting(_keys, _id, _origin, proof);
+        else
+            ProjectAuthRemoteKeyRing.VerifyExisting(_keys, _remoteScope, proof);
+    }
 
     internal void PrepareSetup()
     {
         using var fence = Acquire();
-        var schema = ProjectAuthStore.ReadEmptyLocalSetupSchema(_db, _id);
-        Save(new(_id, _client, Origin.AbsoluteUri, "prepared", "", "", 0, null, schema),
+        var schema = _remoteScope is null
+            ? ProjectAuthStore.ReadEmptyLocalSetupSchema(_db, _id)
+            : ProjectAuthStore.ReadEmptyRemoteSetupSchema(_db, _remoteScope);
+        Save(new(_id, _client, _origin.AbsoluteUri, "prepared", "", "", 0, null, schema),
             setup: true, fresh: true);
     }
 
     private void RequireFreshSetup(Pending pending)
     {
-        if (_scope != ProjectAuthLocalLifecycle.SetupScope.From(_config) ||
+        var current = _remoteScope is null
+            ? ProjectAuthLocalLifecycle.SetupScope.From(_config)
+            : ProjectAuthLocalLifecycle.SetupScope.FromRemote(_config,
+                ProjectAuthRemoteScope.FromConfiguration(_config));
+        if (_scope != current ||
             pending.Phase is not ("prepared" or "armed" or "challenged" or "captured") ||
             pending.PolicyBinding is not null || pending.PolicyVersion is not null ||
-            ProjectAuthStore.ReadEmptyLocalSetupSchema(_db, _id) != pending.SetupSchema)
+            (_remoteScope is null
+                ? ProjectAuthStore.ReadEmptyLocalSetupSchema(_db, _id)
+                : ProjectAuthStore.ReadEmptyRemoteSetupSchema(_db, _remoteScope)) != pending.SetupSchema)
             throw new InvalidOperationException("Protected Auth setup is not capture-eligible or its fresh schema changed.");
         VerifyLocalProof();
+    }
+
+    // Read-only observation for the host-held lifecycle driver. It does not
+    // acquire or grant write custody and never exposes captured identity data.
+    internal ProjectAuthRemoteEvidence ObserveRemoteEvidence(bool maintenance)
+    {
+        if (_remoteScope is null)
+            throw new InvalidOperationException("Explicit remote Auth scope is required.");
+        var data = Path.GetDirectoryName(_db)!;
+        _ = RequirePrivate(data, true);
+        _ = RequirePrivate(_db, false);
+        _ = RequirePrivate(Path.Combine(data, "runtime.lock"), false);
+        _ = RequirePrivate(_keys, true);
+        _ = RequirePrivate(_proof, false);
+        ProjectAuthLocalLifecycle.RefuseSidecars(_db);
+        if (!ProjectAuthLocalLifecycle.HasRemoteSetupFence(_config, _remoteScope) ||
+            !ProjectAuthStore.HasProtectedRemoteIdentity(_db, _remoteScope))
+            throw new InvalidOperationException("Remote Auth evidence has an inconsistent runtime fence or store.");
+        var pending = Read(setup: true)!;
+        var proof = ProjectAuthLocalKeyRing.ReadProofFile(_proof);
+        var verified = ProjectAuthRemoteKeyRing.Observe(_keys, _remoteScope, proof, maintenance);
+        using var connection = new Microsoft.Data.Sqlite.SqliteConnection(
+            new Microsoft.Data.Sqlite.SqliteConnectionStringBuilder
+            {
+                DataSource = _db, Mode = Microsoft.Data.Sqlite.SqliteOpenMode.ReadOnly, Pooling = false,
+            }.ToString());
+        connection.Open();
+        using var command = connection.CreateCommand();
+        command.CommandText = "SELECT COUNT(*) FROM main.accounts;";
+        var accounts = Convert.ToInt32(command.ExecuteScalar(),
+            System.Globalization.CultureInfo.InvariantCulture);
+        return new ProjectAuthRemoteEvidence(_remoteScope.IdentitySha256, accounts,
+            pending.Phase, _remoteScope.StoreId, verified.EarliestExpiry, verified.KeyCount);
     }
 
     internal void VerifyCaptureSetup() => RequireFreshSetup(Read(setup: true)!);
@@ -209,6 +293,15 @@ public sealed class ProjectAuthLocalAdministrator
         if (policy is null || pending.Phase != "enrolled" || pending.PolicyBinding != policy.BindingId ||
             pending.PolicyVersion != policy.Version)
             throw new InvalidOperationException("Protected local Auth requires completed setup and the exact enrolled policy.");
+    }
+
+    internal void VerifyRemoteEnrolledSetup(ProjectAuthApplicationPolicy policy)
+    {
+        if (_remoteScope is null)
+            throw new InvalidOperationException("Explicit remote Auth scope is required.");
+        VerifyCompletedSetup(policy);
+        VerifyLocalProof();
+        _ = ProjectAuthStore.OpenRemoteWithApplicationPolicy(_db, _remoteScope, policy);
     }
 
     /// <summary>
@@ -252,7 +345,7 @@ public sealed class ProjectAuthLocalAdministrator
     /// <summary>Call only from the explicitly invoked local operator command.</summary>
     public string Arm(DateTimeOffset now)
     {
-        using var custody = ProjectAuthLocalLifecycle.AcquireAdministrator(_config);
+        using var custody = AcquireCustody();
         using var lease = Acquire();
         custody.RevalidateAdministrator();
         VerifyLocalProof();
@@ -270,7 +363,7 @@ public sealed class ProjectAuthLocalAdministrator
         if (Store(setup).HasAnyAccounts())
             throw new InvalidOperationException("First administrator already provisioned.");
         var challenge = Convert.ToHexString(RandomNumberGenerator.GetBytes(32)).ToLowerInvariant();
-        Save(new Pending(_id, _client, Origin.AbsoluteUri, "armed", Hash(challenge), "",
+        Save(new Pending(_id, _client, _origin.AbsoluteUri, "armed", Hash(challenge), "",
             now.AddMinutes(10).ToUnixTimeSeconds(), null, previous?.SetupSchema), setup);
         return challenge;
     }
@@ -279,7 +372,7 @@ public sealed class ProjectAuthLocalAdministrator
     public string? Begin(string challenge, DateTimeOffset now)
     {
         if (!ChallengeFormat(challenge)) return null;
-        using var custody = ProjectAuthLocalLifecycle.AcquireAdministrator(_config);
+        using var custody = AcquireCustody();
         using var lease = Acquire();
         custody.RevalidateAdministrator();
         var setup = custody.ProtectedSetup;
@@ -302,7 +395,7 @@ public sealed class ProjectAuthLocalAdministrator
             identity.Email.Length > 254 || identity.Subject.Any(char.IsControl) ||
             identity.Email.Any(char.IsControl))
             return false;
-        using var custody = ProjectAuthLocalLifecycle.AcquireAdministrator(_config);
+        using var custody = AcquireCustody();
         using var lease = Acquire();
         custody.RevalidateAdministrator();
         var setup = custody.ProtectedSetup;
@@ -319,7 +412,7 @@ public sealed class ProjectAuthLocalAdministrator
     /// <summary>Get the opaque selection for the captured setup identity; it is not authorization.</summary>
     public string? GetSetupCaptureId(DateTimeOffset now)
     {
-        using var custody = ProjectAuthLocalLifecycle.AcquireAdministrator(_config);
+        using var custody = AcquireCustody();
         using var fence = Acquire();
         custody.RevalidateAdministrator();
         if (!custody.ProtectedSetup)
@@ -329,6 +422,29 @@ public sealed class ProjectAuthLocalAdministrator
         RequireFreshSetup(pending);
         return Live(pending, "captured", now) && pending.Identity is not null ? pending.CaptureId : null;
     }
+
+    // Read the exact captured identity only under an existing stopped remote
+    // maintenance lease. No account or grant is created by this observation.
+    internal ProjectAuthRemoteCaptureSelection? ReadStoppedRemoteCapture(
+        ProjectAuthLocalLifecycle maintenance, DateTimeOffset now)
+    {
+        if (_remoteScope is null)
+            throw new InvalidOperationException("Explicit remote Auth scope is required.");
+        maintenance.RequireStoppedSetup(_scope);
+        if (!maintenance.ProtectedSetup)
+            throw new InvalidOperationException("Protected remote Auth setup is required.");
+        using var fence = Acquire();
+        var pending = Read(setup: true)!;
+        if (pending.Phase != "captured") return null;
+        RequireFreshSetup(pending);
+        if (!Live(pending, "captured", now) || pending.Identity is null || pending.CaptureId is null)
+            return null;
+        return new ProjectAuthRemoteCaptureSelection(pending.CaptureId, pending.Identity);
+    }
+
+    internal static FileStream AcquireRemoteMaintenanceFence(
+        IConfiguration configuration, ProjectAuthRemoteScope scope) =>
+        CreateRemote(configuration, scope).Acquire();
 
     /// <summary>Consume only the selected verified capture under stopped maintenance custody.</summary>
     public bool ConfirmAndEnroll(ProjectAuthLocalLifecycle maintenance, ProjectAuthApplicationPolicy policy,
@@ -361,11 +477,18 @@ public sealed class ProjectAuthLocalAdministrator
         Save(spent, setup: true);
         var identity = pending.Identity;
         Store(setup: true).BootstrapAdministrator(identity.Issuer, identity.Subject, identity.Email, now);
-        _ = ProjectAuthStore.EnrollLocalApplicationPolicy(_db, _id, policy,
-            identity.Issuer, identity.Subject, provision);
+        if (_remoteScope is null)
+            _ = ProjectAuthStore.EnrollLocalApplicationPolicy(_db, _id, policy,
+                identity.Issuer, identity.Subject, provision);
+        else
+            _ = ProjectAuthStore.EnrollRemoteApplicationPolicy(_db, _remoteScope, policy,
+                identity.Issuer, identity.Subject, provision);
         maintenance.RequireStoppedSetup(_scope);
         VerifyLocalProof();
-        _ = ProjectAuthStore.OpenWithApplicationPolicy(_db, policy, _id);
+        if (_remoteScope is null)
+            _ = ProjectAuthStore.OpenWithApplicationPolicy(_db, policy, _id);
+        else
+            _ = ProjectAuthStore.OpenRemoteWithApplicationPolicy(_db, _remoteScope, policy);
         Save(spent with { Phase = "enrolled", PolicyBinding = policy.BindingId, PolicyVersion = policy.Version },
             setup: true);
         return true;
@@ -374,7 +497,7 @@ public sealed class ProjectAuthLocalAdministrator
     /// <summary>Local terminal confirmation only, with exclusive one-shot consumption.</summary>
     public bool Confirm(Func<VerifiedGoogleIdentity, bool> humanConfirm, Func<DateTimeOffset> clock)
     {
-        using var custody = ProjectAuthLocalLifecycle.AcquireAdministrator(_config);
+        using var custody = AcquireCustody();
         using var lease = Acquire();
         custody.RevalidateAdministrator();
         if (custody.ProtectedSetup || Present(StatePath(setup: true)))
@@ -395,4 +518,8 @@ public sealed class ProjectAuthLocalAdministrator
         Store().BootstrapAdministrator(identity.Issuer, identity.Subject, identity.Email, now);
         return true;
     }
+
+    private ProjectAuthLocalLifecycle AcquireCustody() => _remoteScope is null
+        ? ProjectAuthLocalLifecycle.AcquireAdministrator(_config)
+        : ProjectAuthLocalLifecycle.AcquireRemoteAdministrator(_config, _remoteScope);
 }

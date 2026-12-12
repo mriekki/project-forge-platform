@@ -2,6 +2,7 @@
 
 REMOTE_SCRIPT = r'''#!/usr/bin/env bash
 set -Eeuo pipefail
+__REMOTE_AUTH_RESERVATION_GUARD__
 
 ACTION="$1"
 EXPECTED_SPEC_SHA="${2:-}"
@@ -607,6 +608,7 @@ record_evidence() {
 acquire_deployment_lock() {
     local lock_file="$1"
     if [[ -z "$HELD_LOCK_FD" ]]; then
+        umask 077
         exec 9>>"$lock_file"
         flock -n 9 || {
             echo "Another application deployment holds the lock for $D_APP--$D_ENV." >&2
@@ -642,9 +644,7 @@ acquire_deployment_lock() {
 }
 
 deploy() {
-    platform_ready || { echo "Kit shared platform is not ready." >&2; exit 34; }
     decode_desired
-    configure_registry_auth
 
     local root releases state current_release="" previous_release="" current_spec="" current_container="" current_id="" next_previous=""
     local digest release_id release_dir release_file lock_file tmp recorded_image_id
@@ -659,6 +659,9 @@ deploy() {
     release_file="$release_dir/release.env"
 
     acquire_deployment_lock "$lock_file"
+    remote_auth_refuse_reserved "$D_APP" "$D_ENV"
+    platform_ready || { echo "Kit shared platform is not ready." >&2; exit 34; }
+    configure_registry_auth
     material_probe true || { echo "Read-only material preflight failed." >&2; exit 40; }
 
     for path in "$root" "$releases" "$state" "$root/data" "$root/deployment-evidence.jsonl"; do

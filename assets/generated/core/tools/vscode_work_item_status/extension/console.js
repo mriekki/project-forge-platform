@@ -5,7 +5,15 @@
 const fs = require('fs');
 const path = require('path');
 
+// Exact repository-declared task labels; never synthesize or infer a test command.
+const TEST_ACTIONS = new Map([["testAll","test all"],["testUnit","test unit"],["testIntegration","test integration"],["testBrowser","test browser"],["testCoverage","test coverage"],["testAccessibility","test accessibility"]]);
 const ACTIONS = [
+  ['testAll', 'Run All Tests', 'checklist'],
+  ['testUnit', 'Run Unit Tests', 'beaker'],
+  ['testIntegration', 'Run Integration Tests', 'beaker'],
+  ['testBrowser', 'Run Browser Tests', 'globe'],
+  ['testCoverage', 'Generate Coverage Report', 'graph'],
+  ['testAccessibility', 'Run Accessibility Tests', 'accessibility'],
   ['build', 'Build', 'tools'], ['run', 'Run', 'play'], ['stop', 'Stop', 'debug-stop'],
   ['restart', 'Restart', 'debug-restart'], ['debug', 'Debug', 'debug-alt'],
   ['test', 'Test', 'beaker'], ['status', 'Status', 'pulse'], ['setup', 'Setup', 'gear'],
@@ -17,9 +25,10 @@ const ACTIONS = [
   ['usageSetup','Usage Setup','gear'],
 ];
 const prefix = 'projectForge.console.';
-const taskActions = new Set(['build', 'run', 'stop', 'restart', 'test', 'status', 'setup', 'debug preparation']);
+const taskActions = new Set(['build', 'run', 'stop', 'restart', 'test', 'status', 'setup', 'debug preparation', ...TEST_ACTIONS.keys()]);
 const GROUPS = [
   {name:'Development', actions:['build','run','stop','restart','debug','test']},
+  {name:'Testing', actions:[...TEST_ACTIONS.keys()]},
   {name:'Workspace', actions:['status','gitStatus','pullLatest','ciStatus','backlog']},
   {name:'Project Forge', actions:['doctor','setup','update','docs']},
   {name:'Usage', actions:['usageReport','usageSetup']},
@@ -166,6 +175,9 @@ function matchingTasks(tasks, folder, action) {
     const label = String(t.name || '').trim().toLowerCase();
     if (label.startsWith('source: ') && !isSource(folder.uri.fsPath)) return false;
     const short = label.replace(knownPrefix, '');
+    if (TEST_ACTIONS.has(action)) return short === TEST_ACTIONS.get(action);
+    // Keep the legacy Test operation separate from specialized test tasks.
+    if (action === 'test' && [...TEST_ACTIONS.values()].includes(short)) return false;
     return short === action || (['build','test'].includes(action) && t.group?.id === action) ||
       (label.startsWith('source: ') && short.startsWith(action + ' '));
   });
@@ -286,10 +298,15 @@ function activateConsole(context, vscode, deps) {
       ((vscode.workspace.workspaceFolders || []).length===1 && contained(f.uri.fsPath,path.join(f.uri.fsPath,'.vscode/launch.json')) ? declared?.workspaceValue : undefined);
     return (Array.isArray(local)?local:[]).filter(c => typeof c?.name === 'string' && c.name && typeof c.type === 'string' && ['launch','attach'].includes(c.request));
   };
-  async function chooseFolder() {
+  async function chooseFolder(action) {
     if (vscode.workspace.isTrusted !== true) throw Error('A trusted Project workspace is required');
-    const roots = folders();
+    let roots = folders();
     if (!roots.length) throw Error('Open a supported Project Forge workspace');
+    if (TEST_ACTIONS.has(action)) {
+      const tasks = await getTasks();
+      roots = roots.filter(f => matchingTasks(tasks,f,action).length > 0);
+      if (!roots.length) throw Error('No declared '+TEST_ACTIONS.get(action)+' task. Use the Project local command contract or Tasks: Run Task.');
+    }
     if (roots.length === 1) return roots[0];
     const pick = await vscode.window.showQuickPick(roots.map(folder => ({label:folder.name,description:folder.uri.fsPath,folder})),{placeHolder:'Select exact Project folder'});
     return pick?.folder;
@@ -605,7 +622,7 @@ function activateConsole(context, vscode, deps) {
   async function dispatch(action) {
     let key;
     try {
-      const folder = await chooseFolder();
+      const folder = await chooseFolder(action);
       if (!folder) return;
       ensureSelected(folder);
       const root = folder.uri.fsPath;
@@ -682,13 +699,21 @@ function activateConsole(context, vscode, deps) {
     async getChildren(node) {
       if (vscode.workspace.isTrusted!==true || !folders().length) return [];
       const roots=folders(), single=roots.length===1?roots[0]:null;
+      let testingTasks=[];
+      if (!node || node.group==='Testing') {
+        try {testingTasks=await getTasks();} catch {}
+      }
+      const hasTesting=id=>roots.some(f=>matchingTasks(testingTasks,f,id).length>0);
       if (!node) {
         const hidden=hiddenGroups(context.globalState?.get(GROUP_STATE));
-        return GROUPS.filter(g=>!hidden.includes(g.name)).map(g=>({group:g.name,
+        return GROUPS.filter(g=>!hidden.includes(g.name) && (g.name!=='Testing' || g.actions.some(hasTesting))).map(g=>({group:g.name,
           description:g.name==='Project Forge'&&single?installedVersion(single.uri.fsPath)+(stableByRoot.has(single.uri.toString())?' · stable observed '+stableByRoot.get(single.uri.toString()):''):undefined}));
       }
       const group=GROUPS.find(g=>g.name===node.group);
       if(!group) return [];
+      if(group.name==='Testing') return group.actions.filter(hasTesting).map(id=>({
+        action:ACTIONS.find(a=>a[0]===id), available:true,
+      }));
       let tasks=[],configs=[];
       if(single) {try {tasks=await getTasks();configs=launchConfigs(single);} catch {}}
       function available(id) {

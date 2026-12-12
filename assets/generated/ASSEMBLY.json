@@ -1,10 +1,10 @@
 {
   "schemaVersion": 2,
   "package": "@mriekki/project-forge",
-  "version": "4.39.0",
+  "version": "4.40.0",
   "components": {
     "core": {
-      "revision": "605fe3628c2dac6183ca214a491198c0ecf5e2c3",
+      "revision": "fef8b7764f2a3e74883e2c1c1be1d9b0e2ca1cbd",
       "distribution": "greenfield-workspace",
       "files": [
         {
@@ -35,7 +35,7 @@
         {
           "source": "core/instructions/project-forge-workflow.instructions.md",
           "destination": ".github/instructions/project-forge-workflow.instructions.md",
-          "sha256": "2e0896b2652595c3fa6706ef6de8012c0a210effee45a05ce6197d5bbab0ca3a"
+          "sha256": "7f625f59e99bb684d441251bf195a8a75794611aad34ddb2fac7eeb46499dc22"
         },
         {
           "source": "core/instructions/project-forge-local-development.instructions.md",
@@ -125,7 +125,7 @@
         {
           "source": "core/skills/project-forge-update/SKILL.md",
           "destination": ".github/skills/project-forge-update/SKILL.md",
-          "sha256": "ac29aaf5b673aa61060d8bf01850d25fd77eb88dce0888b2d07595918dd8e89f"
+          "sha256": "d6fe5e1a8666b592b9dd5527b6ca25fe888c8350d2f92331c6b0b41e5ddc47d1"
         },
         {
           "source": "core/skills/upstream-fix/SKILL.md",
@@ -260,7 +260,7 @@
         {
           "source": "core/process/LOCAL_DEVELOPMENT_COMMANDS.md",
           "destination": "docs/process/LOCAL_DEVELOPMENT_COMMANDS.md",
-          "sha256": "e308e664124e25f253d6130b9b1d0f2fabba533276dbd380747ad8eaacfce150"
+          "sha256": "4b4c1b1550e5081ad28ece754a8f339a60fbfa8dffea0e3c8f8bdd42ab6f9952"
         },
         {
           "source": "core/templates/PULL_REQUEST_TEMPLATE.md",
@@ -350,7 +350,7 @@
         {
           "source": "tools/vscode_work_item_status/extension/package.json",
           "destination": "tools/project-forge-vscode/work-item-status/extension/package.json",
-          "sha256": "65d97c1d8434cdccf00f1e6482a2c5f3f216f979b864bbdfbbd4247ea44501c9"
+          "sha256": "c174bdad76a25855ca5546f16f6567da0b7d37d319d995897ffbf85ed56ee094"
         },
         {
           "source": "tools/vscode_work_item_status/extension/extension.js",
@@ -360,7 +360,7 @@
         {
           "source": "tools/vscode_work_item_status/extension/console.js",
           "destination": "tools/project-forge-vscode/work-item-status/extension/console.js",
-          "sha256": "3a8e5937edf500e612f108569a78ef4f4b0cce41ab1dc1d4f4001d9e9af8409b"
+          "sha256": "bb6ff0cbd31bb50e95166e5c6e26cbcc544a3767d2ccde8defdff886265edaf7"
         },
         {
           "source": "tools/vscode_work_item_status/extension/console.svg",
@@ -370,7 +370,7 @@
         {
           "source": "tools/vscode_work_item_status/extension/README.md",
           "destination": "tools/project-forge-vscode/work-item-status/extension/README.md",
-          "sha256": "24cf95c6aaf41537bd7ecc412e9e3ed104a04816bbe905c48fe157e25f89d77d"
+          "sha256": "7cd8fd464c085cae9ad0c554a94c911eeffde6c75b7d74b704c9b1b0550c04af"
         },
         {
           "source": "tools/package/check_baseline.py",
@@ -585,7 +585,7 @@
         {
           "source": "core/skills/project-forge-update/SKILL.md",
           "destination": ".agents/skills/project-forge-update/SKILL.md",
-          "sha256": "ac29aaf5b673aa61060d8bf01850d25fd77eb88dce0888b2d07595918dd8e89f"
+          "sha256": "d6fe5e1a8666b592b9dd5527b6ca25fe888c8350d2f92331c6b0b41e5ddc47d1"
         },
         {
           "source": "core/codex/explicit-only.openai.yaml",
@@ -848,7 +848,7 @@
       }
     },
     "deployment": {
-      "revision": "4e999690d6067d3822318ac2822fe9518ed731ef",
+      "revision": "fef8b7764f2a3e74883e2c1c1be1d9b0e2ca1cbd",
       "distribution": "greenfield-project",
       "files": [
         {
@@ -899,17 +899,17 @@
         {
           "source": "src/project_forge_deployment/app_runtime.py",
           "destination": "tools/project-forge-deployment/project_forge_deployment/app_runtime.py",
-          "sha256": "90babbf87c8a16cbffd2aa4ef1132664755c32c95ede6abcd09d473701288207"
+          "sha256": "1a1d3287a7f3ec34f581df2f69d3ead5d9cdbd2e272cc3b43a112d8bb7c56ae7"
         },
         {
           "source": "src/project_forge_deployment/app_runtime_remote.py",
           "destination": "tools/project-forge-deployment/project_forge_deployment/app_runtime_remote.py",
-          "sha256": "7a3d3dd97b42eb065071a612727d3a49a4c8fd38b7e05fce0e6b72764522e87e"
+          "sha256": "6095bb38d42ebcf925ed50b69ee054a6e61394ecc98eeea93ff55bfb9ef9b76f"
         },
         {
           "source": "src/project_forge_deployment/app_runtime_workstation.py",
           "destination": "tools/project-forge-deployment/project_forge_deployment/app_runtime_workstation.py",
-          "sha256": "94cb73a768a7356b301853ce6f916c0716ad98d959341ea8d712e3e5e9e0029d"
+          "sha256": "e4344291813f85ed01bc3d0f9c1ac314aef34e79eb4b3d9bf936a410bb69c652"
         },
         {
           "source": "src/project_forge_deployment/box_platform.py",
@@ -934,12 +934,12 @@
         {
           "source": "src/project_forge_deployment/cloudflare_ingress.py",
           "destination": "tools/project-forge-deployment/project_forge_deployment/cloudflare_ingress.py",
-          "sha256": "31541e115f474fd3bd2a426eac1ca1beea429633c6ecc48afeace025a85054a9"
+          "sha256": "73060361b82f04bd53fcf0883dd88559ba0432f697ebf37ede1d61cc543576e6"
         },
         {
           "source": "src/project_forge_deployment/cloudflare_ingress_remote.py",
           "destination": "tools/project-forge-deployment/project_forge_deployment/cloudflare_ingress_remote.py",
-          "sha256": "5c8f0611cdeb18cffd108cc77bee6f43f72c01b8d5e9579c635a6494733784ec"
+          "sha256": "61946634ea21c4f730350ba0a708e206a9188fc9b2b3d062263b4e74d4a441f8"
         },
         {
           "source": "src/project_forge_deployment/cloudflare_route_apply.py",
@@ -959,7 +959,7 @@
         {
           "source": "src/project_forge_deployment/entrypoint.py",
           "destination": "tools/project-forge-deployment/project_forge_deployment/entrypoint.py",
-          "sha256": "b45b82b2cd9bb39fa4afe55f9e344005da96d169e7cb67242b8df14bd13313e6"
+          "sha256": "d1dfe094cb72bf66f47ad653472756cf38fb81bf7802177d942d2c86c74bbdd4"
         },
         {
           "source": "src/project_forge_deployment/environment_cli.py",
@@ -1157,6 +1157,21 @@
           "sha256": "1773369f26dea95795eb971a8433699897db74d6c38223c0d93c8626c3b9f2aa"
         },
         {
+          "source": "src/project_forge_deployment/remote_auth_reservation.py",
+          "destination": "tools/project-forge-deployment/project_forge_deployment/remote_auth_reservation.py",
+          "sha256": "0428ecb842fb7209897683f5e571c72f7ad50869afbc42852a6621f101d4491f"
+        },
+        {
+          "source": "src/project_forge_deployment/remote_auth_driver.py",
+          "destination": "tools/project-forge-deployment/project_forge_deployment/remote_auth_driver.py",
+          "sha256": "3ddd25f92e6187c58ec93f568f9ec7d012ae4cdbbed56ae0706ea61fddbc358a"
+        },
+        {
+          "source": "src/project_forge_deployment/remote_auth_state.py",
+          "destination": "tools/project-forge-deployment/project_forge_deployment/remote_auth_state.py",
+          "sha256": "5b8ff526a0cdf6427c9bc3fff4e88e8989fce2ff3d989e17f3bc51372344d8c8"
+        },
+        {
           "source": "src/project_forge_deployment/registry_access.py",
           "destination": "tools/project-forge-deployment/project_forge_deployment/registry_access.py",
           "sha256": "1f582f1b5da656579625748b13c779f6d67ed6a6049f0ebb104ce8c3f9185a4b"
@@ -1169,12 +1184,12 @@
         {
           "source": "src/project_forge_deployment/route_registry.py",
           "destination": "tools/project-forge-deployment/project_forge_deployment/route_registry.py",
-          "sha256": "ea08753878e9e6b59a8986aac7e40e40f66651cc704fff50842badf956705744"
+          "sha256": "17ac3595656dea76362cf2270a4206f54c10bd0c6ff5a15f9fb466b93b0170ed"
         },
         {
           "source": "src/project_forge_deployment/route_registry_remote.py",
           "destination": "tools/project-forge-deployment/project_forge_deployment/route_registry_remote.py",
-          "sha256": "c8f397a09ff9efc904230eeec68aa85bab9c21529e44dd925e5db0f02f406b6f"
+          "sha256": "26f37e0ba1ba72bef07efca46364ac59753ea1fe85f2056bf7b1702ed19c2866"
         },
         {
           "source": "src/project_forge_deployment/safe_diagnostics.py",
@@ -1189,12 +1204,12 @@
         {
           "source": "src/project_forge_deployment/sqlite_adapter.py",
           "destination": "tools/project-forge-deployment/project_forge_deployment/sqlite_adapter.py",
-          "sha256": "e52e7a1bf981b24856af13046a727aabf0cf6582871ab8d92bdf636d2e11253b"
+          "sha256": "f607a2c54c56e73ce07b9bc2084a05018cee6b91d5df7fb371e19bc2c7560933"
         },
         {
           "source": "src/project_forge_deployment/sqlite_adapter_remote.py",
           "destination": "tools/project-forge-deployment/project_forge_deployment/sqlite_adapter_remote.py",
-          "sha256": "a86b2d6ce1a687259e378019b049d41c7548f98df61cc15458b5e6d7e5746d84"
+          "sha256": "a06bff47ad7e8b00a6871bb24a8f94859820eb1e539026ddb02b57f330fc3934"
         },
         {
           "source": "src/project_forge_deployment/sqlite_image_conformance.py",
@@ -1209,7 +1224,7 @@
         {
           "source": "src/project_forge_deployment/sqlite_import_recovery.py",
           "destination": "tools/project-forge-deployment/project_forge_deployment/sqlite_import_recovery.py",
-          "sha256": "b047494e403963120d8667e189f20ed6310526870b56adb1f433a9b0154c7636"
+          "sha256": "df01de85d05952f7b37b9d09ba43bfcb981675ee914f87709cf27ccbc868131a"
         },
         {
           "source": "src/project_forge_deployment/ssh.py",
@@ -1219,7 +1234,7 @@
         {
           "source": "src/project_forge_deployment/teardown.py",
           "destination": "tools/project-forge-deployment/project_forge_deployment/teardown.py",
-          "sha256": "4c4516c06f8b8aa13c125fc06e47633197c50f0301fb20d0005d79952a8e92d6"
+          "sha256": "fd790615f6419f6376f98b980410aed8f22b72e73a2271efaecff97f358ff3ef"
         },
         {
           "source": "src/project_forge_deployment/teardown_cli.py",
@@ -1229,7 +1244,7 @@
         {
           "source": "src/project_forge_deployment/teardown_remote.py",
           "destination": "tools/project-forge-deployment/project_forge_deployment/teardown_remote.py",
-          "sha256": "5a898ee8ce981c60839d12c63a776bf742e2c32bc409fbb29cdfd798cf9baa19"
+          "sha256": "622cc872afdb1989df26698386fe67563e1a98980e650e20430e7080758de866"
         },
         {
           "source": "src/project_forge_deployment/topology_cli.py",
@@ -1249,7 +1264,7 @@
         {
           "source": "docs/DEVELOPER_ENVIRONMENTS.md",
           "destination": "docs/project-forge/DEVELOPER_ENVIRONMENTS.md",
-          "sha256": "00a5026c57eeefbaf34036b2f2a626f2fb7114d53b6a2b52743f996bfd1a4c24"
+          "sha256": "826a13e53163b1b96be32a7c36c4f2a348b948daf50af2a34a1cd531f1c9e280"
         },
         {
           "source": "docs/LOCAL_WORKSTATION_EXTENSIONS.md",
@@ -1294,12 +1309,12 @@
         {
           "source": "src/project_forge_deployment/tunnel.py",
           "destination": "tools/project-forge-deployment/project_forge_deployment/tunnel.py",
-          "sha256": "6e26ae073b0de105a4119ade587dea1bdc9be27ff78eaf1bc145a670c0bf7e70"
+          "sha256": "39aebcef3c3a66c93b9b38194cc27a3bb0f147a77158acde3130c9357fc292fc"
         }
       ]
     },
     "authentication": {
-      "revision": "605fe3628c2dac6183ca214a491198c0ecf5e2c3",
+      "revision": "fef8b7764f2a3e74883e2c1c1be1d9b0e2ca1cbd",
       "distribution": "greenfield-project",
       "files": [
         {
@@ -1325,7 +1340,7 @@
         {
           "source": "src/ProjectForge.Auth.Runtime/ProjectAuthStore.cs",
           "destination": "tools/project-forge-auth-kit/src/ProjectForge.Auth.Runtime/ProjectAuthStore.cs",
-          "sha256": "37f0b9bef74da7602f772cdc717acfa89d512ac3226c5bd123cff7aca0928ded"
+          "sha256": "0164153c00f1196b29dfa55c76c1e8cc0832b5c12310a218062a7c50edeca1f3"
         },
         {
           "source": "src/ProjectForge.Auth.Runtime/PasskeyVisibility.cs",
@@ -1360,27 +1375,47 @@
         {
           "source": "src/ProjectForge.Auth.Runtime/ProjectForgeAuthRuntimeExtensions.cs",
           "destination": "tools/project-forge-auth-kit/src/ProjectForge.Auth.Runtime/ProjectForgeAuthRuntimeExtensions.cs",
-          "sha256": "6862aa48e9f7711fce921b3e2b7e11899f08a3d9925fda82a662045f9942f441"
+          "sha256": "d0838b68c7c3c8aeb19869db01be34c874670108439b8d43e7b056b3e89f0d1b"
         },
         {
           "source": "src/ProjectForge.Auth.Runtime/ProjectAuthLocalAdministrator.cs",
           "destination": "tools/project-forge-auth-kit/src/ProjectForge.Auth.Runtime/ProjectAuthLocalAdministrator.cs",
-          "sha256": "9d7898fac6cf3db32c831cd52407dbf4c4fa580a40e166dc81e48cff0132066a"
+          "sha256": "d75b2af5e0d53f02e6511541163e2a1b1eda96b64fcc8cc9ef87360799b51f3e"
         },
         {
           "source": "src/ProjectForge.Auth.Runtime/ProjectAuthLocalLifecycle.cs",
           "destination": "tools/project-forge-auth-kit/src/ProjectForge.Auth.Runtime/ProjectAuthLocalLifecycle.cs",
-          "sha256": "deaaa960ae3cb845a187b048af2f31955b270d03dc47b617ff4adc7bff50369e"
+          "sha256": "ad2be240d2e3f46af7ddf88985701ecf50b83ea2cd3035ae6b5df0f62b11c5d2"
         },
         {
           "source": "src/ProjectForge.Auth.Runtime/ProjectAuthLocalKeyRing.cs",
           "destination": "tools/project-forge-auth-kit/src/ProjectForge.Auth.Runtime/ProjectAuthLocalKeyRing.cs",
-          "sha256": "cdd84c484eac95040135f8867f3c68fa55fcf36f00ef9b30a0d97fb5e8691995"
+          "sha256": "ff48ae916b9a7a5dcded1f6548d859f60d8e8d35e3fe5a4f2f21283a57abeeae"
         },
         {
           "source": "src/ProjectForge.Auth.Runtime/ProjectAuthRecoveryAdmission.cs",
           "destination": "tools/project-forge-auth-kit/src/ProjectForge.Auth.Runtime/ProjectAuthRecoveryAdmission.cs",
           "sha256": "5fde8d0a7e122936676cca4f1bdbd1f18f6b527a0a6b82aa9432123f33375689"
+        },
+        {
+          "source": "src/ProjectForge.Auth.Runtime/ProjectAuthRemoteAdministrator.cs",
+          "destination": "tools/project-forge-auth-kit/src/ProjectForge.Auth.Runtime/ProjectAuthRemoteAdministrator.cs",
+          "sha256": "6102c12acb729d299f3c09a02b6ee7f2b3a38a11256a01bc8c69cd1a903aaaa0"
+        },
+        {
+          "source": "src/ProjectForge.Auth.Runtime/ProjectAuthRemoteKeyRing.cs",
+          "destination": "tools/project-forge-auth-kit/src/ProjectForge.Auth.Runtime/ProjectAuthRemoteKeyRing.cs",
+          "sha256": "38cc9e7a482b741521064fe5eb6d067786af974bae2937536b00cc8b4d003a53"
+        },
+        {
+          "source": "src/ProjectForge.Auth.Runtime/ProjectAuthRemoteLifecycle.cs",
+          "destination": "tools/project-forge-auth-kit/src/ProjectForge.Auth.Runtime/ProjectAuthRemoteLifecycle.cs",
+          "sha256": "767f2db489f735efeccd3a0d27ecf65548d22ead89d4db020b4dd2a1180f7e78"
+        },
+        {
+          "source": "src/ProjectForge.Auth.Runtime/ProjectAuthRemoteScope.cs",
+          "destination": "tools/project-forge-auth-kit/src/ProjectForge.Auth.Runtime/ProjectAuthRemoteScope.cs",
+          "sha256": "490d00466d9de8153be6a6d66addeadf2a2ed45b883ae9b38bfcdcdf959d68e1"
         },
         {
           "source": "tools/household_connect.py",
@@ -1410,7 +1445,7 @@
         {
           "source": "samples/ProjectForgeAuth.Api/Program.cs",
           "destination": "tools/project-forge-auth-kit/samples/ProjectForgeAuth.Api/Program.cs",
-          "sha256": "26fb42ead749224a75a0de4e1621dcd3a1ce62a8b4a9c7b2baaabb7e3b2c7772"
+          "sha256": "a0ef9c92e0e4efaef3670a3d35148ca84746f26020fb3668f8155bf16235d14f"
         },
         {
           "source": "samples/ProjectForgeAuth.Api/ProjectForgeAuth.Api.csproj",

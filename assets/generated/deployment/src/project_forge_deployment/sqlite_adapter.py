@@ -16,6 +16,7 @@ from .box_platform import platform_status
 from .errors import DeploymentKitError
 from .image_transfer import remote_image_present, transfer_image, verify_local_image
 from .profiles import load_profile
+from .remote_auth_reservation import render_remote_auth_reservation_guard
 from .recovery_scope import normalize_recovery_scope, public_recovery_scope, recovery_evidence, recovery_readiness
 from .sqlite_adapter_remote import REMOTE_SCRIPT
 from .ssh import ssh_args, verify_access
@@ -184,6 +185,7 @@ def build_remote_script(spec: dict[str, Any] | None = None) -> str:
     env = spec.get("maintenanceEnvironment", {})
     recovery_payload = json.dumps(spec.get("recoveryEvidence", {}), sort_keys=True, separators=(",", ":"))
     replacements = {
+        "__REMOTE_AUTH_RESERVATION_GUARD__": render_remote_auth_reservation_guard(),
         "__APP_ROOT__": APP_ROOT,
         "__SQLITE_SCHEMA_VERSION__": str(SQLITE_SCHEMA_VERSION),
         "__OWNER_B64__": _b64(spec.get("ownerRepo", "")),
@@ -204,12 +206,15 @@ def build_remote_script(spec: dict[str, Any] | None = None) -> str:
         "__ENV_VALUES__": " ".join(f"'{_b64(v)}'" for v in env.values()),
         "__RECOVERY_EVIDENCE_B64__": _b64(recovery_payload),
     }
-    script = REMOTE_SCRIPT
-    for placeholder, value in replacements.items():
-        script = script.replace(placeholder, value)
-    if "__" in script:
+    # Validate the template before inserting reviewed values. A legitimate
+    # directory name may contain double underscores or resemble a marker.
+    # Substitute once, never interpret inserted data as template syntax.
+    marker = re.compile(r"__[A-Z][A-Z0-9_]*?__")
+    if (set(marker.findall(REMOTE_SCRIPT)) != set(replacements) or
+            "__" in marker.sub("", REMOTE_SCRIPT) or
+            "__" in replacements["__REMOTE_AUTH_RESERVATION_GUARD__"]):
         raise DeploymentKitError("Internal SQLite adapter script contains an unresolved placeholder.")
-    return script
+    return marker.sub(lambda match: replacements[match.group(0)], REMOTE_SCRIPT)
 
 
 def _parse_inventory(output: str) -> dict[str, Any]:

@@ -49,7 +49,13 @@
     "onCommand:projectForge.console.restoreGroups",
     "onCommand:projectForge.console.update",
     "onCommand:projectForge.console.usageReport",
-    "onCommand:projectForge.console.usageSetup"
+    "onCommand:projectForge.console.usageSetup",
+    "onCommand:projectForge.console.testAll",
+    "onCommand:projectForge.console.testUnit",
+    "onCommand:projectForge.console.testIntegration",
+    "onCommand:projectForge.console.testBrowser",
+    "onCommand:projectForge.console.testCoverage",
+    "onCommand:projectForge.console.testAccessibility"
   ],
   "main": "./extension.js",
   "extensionKind": [
@@ -183,6 +189,36 @@
         "command": "projectForge.console.usageSetup",
         "title": "Project Forge: Usage Setup",
         "icon": "$(gear)"
+      },
+      {
+        "command": "projectForge.console.testAll",
+        "title": "Project Forge: Run All Tests",
+        "icon": "$(checklist)"
+      },
+      {
+        "command": "projectForge.console.testUnit",
+        "title": "Project Forge: Run Unit Tests",
+        "icon": "$(beaker)"
+      },
+      {
+        "command": "projectForge.console.testIntegration",
+        "title": "Project Forge: Run Integration Tests",
+        "icon": "$(beaker)"
+      },
+      {
+        "command": "projectForge.console.testBrowser",
+        "title": "Project Forge: Run Browser Tests",
+        "icon": "$(globe)"
+      },
+      {
+        "command": "projectForge.console.testCoverage",
+        "title": "Project Forge: Generate Coverage Report",
+        "icon": "$(graph)"
+      },
+      {
+        "command": "projectForge.console.testAccessibility",
+        "title": "Project Forge: Run Accessibility Tests",
+        "icon": "$(accessibility)"
       }
     ],
     "languageModelTools": [

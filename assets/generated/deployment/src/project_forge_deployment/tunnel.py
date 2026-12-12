@@ -260,7 +260,7 @@ def socket_path(directory: Path, receipt: dict) -> Path:
     return directory / ("s" + token)
 
 
-def read_receipt(directory: Path, scope: dict) -> dict | None:
+def read_receipt(directory: Path, scope: dict, *, binding_validator=checked_binding) -> dict | None:
     path = directory / "receipt.json"
     if not path.exists() and not path.is_symlink():
         if any(p.name != "lock" for p in directory.iterdir()):
@@ -282,7 +282,7 @@ def read_receipt(directory: Path, scope: dict) -> dict | None:
                 or not HEX.fullmatch(obs["trust"])):
             raise ValueError
         _runtime_port(obs["sshPort"])
-        checked_binding(obs["binding"])
+        binding_validator(obs["binding"])
         # A stopped receipt cannot license an unexpected socket; ambiguous
         # temporary master sockets likewise remain untouched.
         if any(p.name not in ("lock", "receipt.json", sock.name) for p in directory.iterdir()):

@@ -2,6 +2,7 @@
 
 REMOTE_SCRIPT = r'''#!/usr/bin/env bash
 set -Eeuo pipefail
+__REMOTE_AUTH_RESERVATION_GUARD__
 
 APP_ROOT="/srv/project-forge-apps"
 OWNER="$1"
@@ -34,6 +35,28 @@ append_unique_image() {
 valid_repo "$OWNER" || { echo "Invalid owner repository." >&2; exit 20; }
 valid_slug "$APP" || { echo "Invalid application slug." >&2; exit 20; }
 valid_slug "$ENVIRONMENT" || { echo "Invalid environment slug." >&2; exit 20; }
+
+LOCK_FILE="/run/lock/project-forge-app-$APP--$ENVIRONMENT.lock"
+[[ -d /run/lock && ! -L /run/lock && "$(stat -c '%u:%g' /run/lock)" == "0:0" ]] || {
+    echo "Shared application lock directory is unavailable or unsafe." >&2; exit 24;
+}
+[[ ! -L "$LOCK_FILE" ]] || { echo "Shared application lock path is a symbolic link." >&2; exit 24; }
+umask 077
+exec 9>>"$LOCK_FILE"
+[[ -f "$LOCK_FILE" && ! -L "$LOCK_FILE" &&
+   "$(stat -c '%u:%g:%h' "$LOCK_FILE")" == "0:0:1" ]] || {
+    echo "Shared application lock inode is unsafe." >&2; exit 24;
+}
+LOCK_MODE="$(stat -c '%a' "$LOCK_FILE")"
+[[ "$LOCK_MODE" =~ ^[0-7]{3,4}$ ]] && (( (8#$LOCK_MODE & 0022) == 0 )) || {
+    echo "Shared application lock permissions are unsafe." >&2; exit 24;
+}
+flock -n 9 || { echo "Another app/persistence operation holds the application lock." >&2; exit 75; }
+LOCK_FD_ID="$(stat -Lc '%d:%i' /proc/self/fd/9)"
+[[ "$LOCK_FD_ID" == "$(stat -Lc '%d:%i' "$LOCK_FILE")" ]] || {
+    echo "Shared application lock path changed during acquisition." >&2; exit 24;
+}
+remote_auth_refuse_reserved "$APP" "$ENVIRONMENT"
 
 ROOT="$APP_ROOT/$APP/$ENVIRONMENT"
 STATE="$ROOT/deployment.env"
