@@ -35,10 +35,17 @@ def _preloaded_script(
 ) -> str:
     runtime_image = _runtime_image_id(runtime_image_id)
     script = build_remote_script(spec, expected_materials=expected_materials)
-    registry_block = "    decode_desired\n    configure_registry_auth\n"
-    if registry_block not in script:
-        raise DeploymentKitError("Application runtime template no longer contains the expected registry-auth hook.")
-    script = script.replace(registry_block, "    decode_desired\n", 1)
+    # Preserve the shared deployment lock, protected Auth reservation guard
+    # and readiness/material checks. Only skip the registry credential setup
+    # for the exact preloaded image path.
+    registry_block = (
+        '    remote_auth_refuse_reserved "$D_APP" "$D_ENV"\n'
+        '    platform_ready || { echo "Kit shared platform is not ready." >&2; exit 34; }\n'
+        '    configure_registry_auth\n'
+    )
+    if script.count(registry_block) != 1 or script.count("    configure_registry_auth\n") != 1:
+        raise DeploymentKitError("Application runtime template no longer contains the expected guarded registry-auth hook.")
+    script = script.replace(registry_block, registry_block.removesuffix("    configure_registry_auth\n"), 1)
 
     pull = (
         '    docker pull "$D_IMAGE" >/dev/null\n'

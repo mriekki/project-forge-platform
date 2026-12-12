@@ -71,6 +71,22 @@
       "destination": "tools/project-forge-auth-kit/src/ProjectForge.Auth.Runtime/ProjectAuthRecoveryAdmission.cs"
     },
     {
+      "source": "src/ProjectForge.Auth.Runtime/ProjectAuthRemoteAdministrator.cs",
+      "destination": "tools/project-forge-auth-kit/src/ProjectForge.Auth.Runtime/ProjectAuthRemoteAdministrator.cs"
+    },
+    {
+      "source": "src/ProjectForge.Auth.Runtime/ProjectAuthRemoteKeyRing.cs",
+      "destination": "tools/project-forge-auth-kit/src/ProjectForge.Auth.Runtime/ProjectAuthRemoteKeyRing.cs"
+    },
+    {
+      "source": "src/ProjectForge.Auth.Runtime/ProjectAuthRemoteLifecycle.cs",
+      "destination": "tools/project-forge-auth-kit/src/ProjectForge.Auth.Runtime/ProjectAuthRemoteLifecycle.cs"
+    },
+    {
+      "source": "src/ProjectForge.Auth.Runtime/ProjectAuthRemoteScope.cs",
+      "destination": "tools/project-forge-auth-kit/src/ProjectForge.Auth.Runtime/ProjectAuthRemoteScope.cs"
+    },
+    {
       "source": "tools/household_connect.py",
       "destination": "tools/project-forge-auth-kit/household_connect.py"
     },

@@ -2,6 +2,7 @@
 
 REMOTE_SCRIPT = r'''#!/usr/bin/env bash
 set -Eeuo pipefail
+__REMOTE_AUTH_RESERVATION_GUARD__
 
 ACTION="$1"
 EXPECTED_RESERVATION_SHA="${2:-}"
@@ -274,6 +275,7 @@ verify_reserved_dirs() {
 
 acquire_operation_lock() {
     if [[ -z "$HELD_LOCK_FD" ]]; then
+        umask 077
         exec 9>>"$LOCK_FILE"
         flock -n 9 || { echo "Another app/persistence operation holds the lock for $APP_SLUG--$ENVIRONMENT." >&2; exit 75; }
         return 0
@@ -645,9 +647,10 @@ select_execution_image() {
 
 operate() {
     decode_spec
-    if [[ "$STANDALONE_IMAGE_SOURCE" != workstation ]]; then configure_registry_auth; fi
     set_paths
     acquire_operation_lock
+    remote_auth_refuse_reserved "$APP_SLUG" "$ENVIRONMENT"
+    if [[ "$STANDALONE_IMAGE_SOURCE" != workstation ]]; then configure_registry_auth; fi
     assert_reviewed_footprint
 
     local db="$DATA/$DATABASE_FILE" stamp backup_name source_real source_parent

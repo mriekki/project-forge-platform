@@ -248,6 +248,18 @@
       "destination": "tools/project-forge-deployment/project_forge_deployment/recovery_scope.py"
     },
     {
+      "source": "src/project_forge_deployment/remote_auth_reservation.py",
+      "destination": "tools/project-forge-deployment/project_forge_deployment/remote_auth_reservation.py"
+    },
+    {
+      "source": "src/project_forge_deployment/remote_auth_driver.py",
+      "destination": "tools/project-forge-deployment/project_forge_deployment/remote_auth_driver.py"
+    },
+    {
+      "source": "src/project_forge_deployment/remote_auth_state.py",
+      "destination": "tools/project-forge-deployment/project_forge_deployment/remote_auth_state.py"
+    },
+    {
       "source": "src/project_forge_deployment/registry_access.py",
       "destination": "tools/project-forge-deployment/project_forge_deployment/registry_access.py"
     },

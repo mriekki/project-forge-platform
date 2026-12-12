@@ -21,6 +21,7 @@ from .cloudflare_ingress import (
 )
 from .errors import DeploymentKitError
 from .profiles import load_profile
+from .remote_auth_reservation import render_remote_auth_reservation_guard
 from .route_registry import apply_route_change, plan_route_removal, route_inventory
 from .ssh import ssh_args, verify_access
 from .teardown_remote import REMOTE_SCRIPT
@@ -385,7 +386,10 @@ def _tear_down_remote_environment(
     )
     completed = subprocess.run(
         command,
-        input=REMOTE_SCRIPT.encode("utf-8"),
+        input=REMOTE_SCRIPT.replace(
+            "__REMOTE_AUTH_RESERVATION_GUARD__",
+            render_remote_auth_reservation_guard(),
+        ).encode("utf-8"),
         capture_output=True,
         check=False,
     )

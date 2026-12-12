@@ -129,7 +129,7 @@ selection and exact registry identity before apply and stop on material change.
 Do not use a moving `@latest` reference for the modifying apply after preview.
 Use the same exact package version for preview, apply, and final check.
 
-If the resolved version equals the installed version and the exact-version check passes, report `PROJECT FORGE ALREADY CURRENT` without creating a branch or commit. If the installed shared helper exists, run `python -B tools/project-forge-setup/readiness.py status` to report outstanding workstation readiness. Status is read-only; use explicitly invoked normal setup for eligible local preparation when there is no retained accepted-update scope. Do not reapply the package or infer local readiness from its version.
+If the resolved version equals the installed version and the exact-version check passes, report `PROJECT FORGE ALREADY CURRENT` without creating a branch or commit. Verify the actual trusted primary checkout, coherent companion metadata, default branch/tracking and visible cleanliness before offering local follow-up; preserve other active sessions. If the installed shared helper exists, run `python -B tools/project-forge-setup/readiness.py status` and use **Present optional usage choice** below before the final summary. Do not require a separate setup invocation to present an eligible choice in an ordinary already-current update. An explicitly read-only request reports status only. Do not reapply the package, reinstall the Console, infer local readiness from its version, or substitute setup apply without its own authority. If local preparation is unavailable or unsafe, report the exact outstanding action and safe resume point.
 
 If the resolved target is semantically older than the installed package, report `PROJECT FORGE DOWNGRADE REQUESTED` and stop. Normal `/project-forge-update` does not authorize a downgrade or rollback; that requires a separate explicit recovery/rollback decision with repository-specific evidence.
 
@@ -330,7 +330,7 @@ Use accessible existing release/change-impact records and accepted test evidence
 
 Carry the applicable evidence and any remaining gaps into the existing update review surface. Distinguish evidence unavailable, confirmed missing coverage, observed reproducible regression and local execution/environment failure; do not infer an upstream defect or a missing test merely because evidence is unavailable. Reuse verified applicable upstream proof instead of repeating it; focus additional checks on genuinely missing material coverage and consumer-specific integration. If required evidence remains unavailable, keep the affected acceptance unresolved. Preserve required security, compatibility, recovery, provider and consumer acceptance; isolated or synthetic upstream proof does not establish live provider, application recovery or Production readiness. No new approval, tracker or standalone validation cycle is introduced.
 
-Present the meaningful diff for human review. Continue normal delivery in the capable current session when authorized; use `/deliver` and the current repository's acceptance/merge policy.
+Present the meaningful diff for human review. Continue normal delivery in the capable current session when authorized; use `/deliver` and the current repository's acceptance/merge policy. After successful delivery and applicable default-branch CI, return to this update workflow in the same capable session for the readiness continuation below before the final update summary or consumer-dependency resume. If interrupted, report package delivery and outstanding local readiness separately; resume from verified evidence without another package apply.
 
 ### Resume a consumer dependency after accepted adoption
 
@@ -363,10 +363,24 @@ receipt. It checks the selected local checkout and recorded managed helper
 bytes and reuses the supported installer. It does not modify the Project,
 apply packages, change Git state, or create another update branch. Do not
 substitute `apply --setup` to bypass an unavailable post-delivery context.
-If the eligible follow-up was not included in the original approval (including
-a first transition from an older skill), recommend normal `/setup` once in the
-accepted primary checkout, or the documented existing installer when the
-older package lacks the helper.
+If Console refresh is still needed but was not included in the original
+approval (including a first transition from an older skill), report that
+outstanding Console action and recommend normal `/setup` in the accepted
+primary checkout, or the documented existing installer when the older
+package lacks the helper. This does not defer the independent optional usage
+choice below.
+
+Always obtain the current optional readiness state in the verified delivered
+primary checkout, independent of Console refresh. Reuse the applicable
+accepted apply result when available; otherwise run the installed
+`python -B tools/project-forge-setup/readiness.py status`. This includes a
+current Console, a refresh not included in the update approval, or an
+interrupted automatic follow-up. Preserve any observed failure or outstanding
+Console action; a later read-only status is not proof that apply succeeded.
+Do not require a successful Console refresh to inspect optional readiness.
+If the helper is absent, unavailable, or its checkout/package identity is
+unverified, report the outstanding readiness and the existing safe setup
+action; do not guess eligibility.
 
 Report package adoption separately from local readiness. Reuse a matching
 installed extension; never downgrade a newer shared editor version. Reload
@@ -378,15 +392,38 @@ reported accepted package and outstanding readiness, not an automatic rollback.
 If the helper refuses or the host is unobservable, give the precise existing
 setup/status or host action; do not repeat installation just to obtain a PASS.
 
-Use the helper's optional usage state. Offer Usage Setup, Later or Skip only
-when eligible; reuse a registered compatible configuration, preserve
-declined/disabled/deferred choices, and never implicitly enable collection,
-register another Project, create a usage database, refresh or share data.
-The existing usage setup command owns explicit consent and non-storing
-probe. Optional failure is not a package adoption blocker.
-Protected provider, trust, migration, recovery, activation and deployment
-actions retain their separate existing gates. New availability is not
-activation.
+### Present optional usage choice
+
+Use this same rule after accepted delivery and on the ordinary already-current
+path. From the verified applicable helper result, when
+`actions.usage.offer == true` and the state is `not-configured` or
+`not-registered`, present one optional Developer choice before the final
+summary. Use the host-native single-select question surface when available
+(e.g. `vscode_askQuestions` in VS Code); otherwise use a numbered text menu:
+
+- **Enable/Reuse — Usage Setup**: continue with the existing supported
+  `Project Forge: Usage Setup` flow (or the installed reporter README's
+  documented opt-in/probe/configure or register flow where that host command
+  is unavailable). Keep its explicit consent and compatibility checks.
+- **Later**: record the explicit choice through the existing
+  `defer-project --repository owner/repo` operation for the verified canonical
+  Project identity, when supported.
+- **Skip**: record the explicit choice through the existing
+  `skip-project --repository owner/repo` operation for that identity.
+
+An explicitly read-only request reports the eligible choice as outstanding
+without invoking setup or persisting a decision. Dismissal or no response
+does not imply a choice or consent. Do not offer again for registered or
+disabled status; preserve declined/disabled/deferred choices. Do not infer
+eligibility from unknown or unavailable status; never implicitly enable collection,
+register another Project, create a usage database, refresh or share data. The existing usage setup command owns explicit consent and
+non-storing probe; retain its privacy and native-exporter boundaries. If an
+existing host operation cannot be executed, state the exact remaining action
+and keep it outstanding rather than inventing a result. Report the actual
+choice/outcome (or outstanding state) in the final readiness summary.
+Optional failure is not a package adoption blocker. Protected provider,
+trust, migration, recovery, activation and deployment actions
+retain their separate existing gates. New availability is not activation.
 
 If an upstream dependency motivated the update, complete its applicable
 verification and this relevant readiness before resuming the original work

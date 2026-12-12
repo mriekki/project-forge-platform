@@ -15,6 +15,7 @@ from .box_platform import platform_status
 from .box_platform_assets import CADDY_CONTAINER, NETWORK_NAME
 from .errors import DeploymentKitError
 from .profiles import load_profile
+from .remote_auth_reservation import render_remote_auth_reservation_guard
 from .ssh import ssh_args, verify_access
 from .app_runtime_remote import REMOTE_SCRIPT
 
@@ -314,6 +315,7 @@ def build_remote_script(
             material_expected.append((expected_materials or {}).get(item["name"], ""))
 
     replacements = {
+        "__REMOTE_AUTH_RESERVATION_GUARD__": render_remote_auth_reservation_guard(),
         "__APP_ROOT__": APP_ROOT,
         "__MATERIAL_ROOT__": REMOTE_MATERIAL_ROOT,
         "__AUTH_EPOCH_ROOT__": AUTH_EPOCH_ROOT,

@@ -48,6 +48,10 @@ Open **Project Forge** in the Activity Bar, or choose **Project Forge: Open Deve
 
 Use normal Project setup/update to install the managed extension, then reload VS Code once if requested. No Copilot subscription is required. Installation files do not establish editor activation: use Project Forge: Work Item Diagnostics and actual command execution. Direct task actions do not invoke a model; failures may be investigated using optional AI assistance. Pull Latest requires an explicit current-branch fast-forward confirmation and never switches branches or discards local work. Existing skills and terminal/task entry points remain supported.
 
+### Testing (no AI required)
+
+The Testing group appears only when an applicable declared test task exists in an open Project. Run All Tests, Run Unit Tests, Run Integration Tests, Run Browser Tests, Generate Coverage Report and Run Accessibility Tests execute the exact repository-owned task in the selected trusted folder. Unsupported actions are omitted; the corresponding palette command refuses when no matching task exists. Run All Tests requires an explicit aggregate task, not an arbitrary individual test. The legacy Test command remains separate. See the Local Development Command Contract for the exact task labels and native commands. Browser installation is explicit; coverage and accessibility findings are informational. A successful task exit is evidence only for that task, not for unrun optional, native-host or Production acceptance.
+
 ### Compact Console
 
 Development is expanded initially; Workspace and Project Forge are collapsed.

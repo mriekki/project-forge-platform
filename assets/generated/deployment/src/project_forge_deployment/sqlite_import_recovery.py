@@ -13,6 +13,7 @@ from .app_runtime import APP_ROOT
 from .box_platform import platform_status
 from .errors import DeploymentKitError
 from .profiles import load_profile
+from .remote_auth_reservation import render_remote_auth_reservation_guard
 from .sqlite_adapter import reservation_sha, sqlite_inventory
 from .ssh import ssh_args, verify_access
 
@@ -41,6 +42,7 @@ def _require_ready_platform(name: str) -> None:
 
 REMOTE_SCRIPT = r'''#!/usr/bin/env bash
 set -Eeuo pipefail
+__REMOTE_AUTH_RESERVATION_GUARD__
 
 ACTION="$1"
 EXPECTED_DB_SHA="${2:-}"
@@ -233,6 +235,7 @@ recover() {
     local inspection kind db_sha source_sha bytes
     exec 9>>"$LOCK_FILE"
     flock -n 9 || { echo "Another app/persistence operation holds the recovery lock." >&2; exit 75; }
+    remote_auth_refuse_reserved "$APP_SLUG" "$ENVIRONMENT"
     inspection="$(inspect_orphan)"
     IFS=$'\t' read -r kind db_sha source_sha bytes <<< "$inspection"
     [[ "$kind" == "RECOVERY" && "$db_sha" == "$EXPECTED_DB_SHA" && "$source_sha" == "$EXPECTED_SOURCE_SHA" ]] || {
@@ -267,6 +270,7 @@ def _build_remote_script(request: dict[str, Any]) -> str:
     )
     env = request["maintenanceEnvironment"]
     replacements = {
+        "__REMOTE_AUTH_RESERVATION_GUARD__": render_remote_auth_reservation_guard(),
         "__APP_ROOT__": APP_ROOT,
         "__OWNER_B64__": _b64(request["ownerRepo"]),
         "__ENV_B64__": _b64(request["environment"]),

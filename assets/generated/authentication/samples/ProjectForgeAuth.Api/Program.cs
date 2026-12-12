@@ -6,8 +6,14 @@ var localBackup = args is ["local-backup"];
 var localRotate = args is ["local-rotate"];
 var localArm = args is ["local-admin-arm"];
 var localConfirm = args is ["local-admin-confirm"];
+var remoteCapture = args is ["remote-capture"];
+var remoteServe = args is ["remote-serve"];
+var remoteOperator = args is [string mode] && mode is
+    "remote-init" or "remote-admin-arm" or "remote-evidence" or "remote-maintenance-evidence" or
+    "remote-select" or "remote-enroll" or "remote-rotate";
 var builder = WebApplication.CreateBuilder(
-    localServe || localInit || localBackup || localRotate || localArm || localConfirm
+    localServe || localInit || localBackup || localRotate || localArm || localConfirm ||
+    remoteCapture || remoteServe || remoteOperator
         ? Array.Empty<string>() : args);
 if (localArm || localConfirm)
 {
@@ -32,6 +38,12 @@ if (localArm || localConfirm)
         if (!granted) throw new InvalidOperationException("No current locally confirmed administrator authorization.");
         Console.WriteLine("First administrator authorized. Sign in normally with Google.");
     }
+    return;
+}
+if (remoteOperator)
+{
+    ProjectAuthRemoteLifecycle.RunOperatorCommand(args[0], builder.Configuration,
+        CreateRemotePolicy(), static (_, _) => { }, static _ => { });
     return;
 }
 if (localInit)
@@ -74,15 +86,29 @@ if (args is ["admin-init"])
     Console.WriteLine("Explicit per-Project administrator initialized; no public enrollment opened.");
     return;
 }
-if (args.Length != 0 && !localServe)
-    throw new ArgumentException("Unknown command; supported host actions: admin-init, local-init, local-serve, local-backup, local-rotate, local-admin-arm, local-admin-confirm.");
+if (args.Length != 0 && !localServe && !remoteCapture && !remoteServe)
+    throw new ArgumentException("Unknown command; supported host actions: admin-init, local-init, local-serve, local-backup, local-rotate, local-admin-arm, local-admin-confirm, remote-init, remote-capture, remote-serve, remote-admin-arm, remote-evidence, remote-select, remote-enroll, remote-rotate.");
 
 if (!localServe && (
     builder.Configuration["ProjectForge:Authentication:LocalStoreId"] is not null ||
     builder.Configuration["ProjectForge:Authentication:LocalKeyRingProof"] is not null ||
     builder.Configuration["ProjectForge:Authentication:LocalKeyRingProofFile"] is not null))
     throw new InvalidOperationException("Use the explicit local-serve entrypoint for local persistence.");
-if (localServe)
+var remotePolicy = remoteServe ? CreateRemotePolicy() : null;
+using var remoteLease = remoteCapture || remoteServe
+    ? ProjectAuthRemoteLifecycle.AcquireExisting(builder.Configuration) : null;
+if (remoteCapture)
+{
+    builder.Services.AddProjectForgeRemoteAuthCapture(builder.Configuration,
+        remoteLease ?? throw new InvalidOperationException("Remote capture requires protected lifecycle custody."));
+}
+else if (remoteServe)
+{
+    builder.Services.AddProjectForgeRemoteProjectAuthWithApplicationPolicy(builder.Configuration,
+        remotePolicy ?? throw new InvalidOperationException("Remote serving requires its application policy."),
+        remoteLease ?? throw new InvalidOperationException("Remote serving requires protected lifecycle custody."));
+}
+else if (localServe)
 {
     builder.Services.AddProjectForgeLocalProjectAuth(builder.Configuration);
     builder.Services.AddSingleton(new ProjectAuthLocalAdministrator(builder.Configuration));
@@ -101,6 +127,17 @@ app.UseDefaultFiles();
 app.UseStaticFiles();
 app.MapProjectForgeAuth();
 localLease?.AdmitServing();
+if (remoteCapture)
+    (remoteLease ?? throw new InvalidOperationException("Remote capture requires protected lifecycle custody."))
+        .AdmitCapture();
+if (remoteServe)
+    (remoteLease ?? throw new InvalidOperationException("Remote serving requires protected lifecycle custody."))
+        .AdmitServing(remotePolicy ?? throw new InvalidOperationException("Remote serving requires its application policy."));
 app.Run();
+
+static ProjectAuthApplicationPolicy CreateRemotePolicy() =>
+    new(Guid.Parse("a14eb8d4-0460-4510-9c70-4237e15cb439"), 1,
+        static (_, _, _) => false, static (_, _, _) => false,
+        static (_, _, _, _) => false, static (_, _, _, _) => false);
 
 public partial class Program { }

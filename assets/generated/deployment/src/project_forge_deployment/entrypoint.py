@@ -100,6 +100,9 @@ def main(argv: list[str] | None = None) -> int:
     if args and args[0] == "tunnel":
         from .tunnel import main as tunnel_main
         return tunnel_main(args[1:])
+    if args and args[0] == "remote-auth":
+        from .remote_auth_driver import main as remote_auth_main
+        return remote_auth_main(args[1:])
     if args[:2] in (["target", "--help"], ["target", "-h"]):
         print("Additional command: inventory  Read app-owned tear-down candidates without writes")
     if not args or args == ["--help"] or args == ["-h"]:

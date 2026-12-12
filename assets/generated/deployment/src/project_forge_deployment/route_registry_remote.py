@@ -2,6 +2,7 @@
 
 REMOTE_SCRIPT = r'''#!/usr/bin/env bash
 set -Eeuo pipefail
+__REMOTE_AUTH_RESERVATION_GUARD__
 
 ACTION="$1"
 SPEC="${2:-}"
@@ -282,8 +283,9 @@ require_upstream_ready() {
 }
 
 register_route() {
-    require_ready
     parse_spec
+    remote_auth_refuse_reserved "$S_APP" "$S_ENV"
+    require_ready
     install -d -m 0750 "$ROUTE_ROOT"
     install -d -m 0755 "$ALIAS_ROOT"
     assert_expected_previous
@@ -367,8 +369,9 @@ register_route() {
 }
 
 remove_route() {
-    require_ready
     parse_spec
+    remote_auth_refuse_reserved "$S_APP" "$S_ENV"
+    require_ready
     local route_file meta_file existing_hosts host candidate_dir
     route_file="$(route_path "$S_ROUTE")"
     meta_file="$(metadata_path "$S_ROUTE")"

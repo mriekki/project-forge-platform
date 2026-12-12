@@ -3,6 +3,7 @@
 REMOTE_SCRIPT = r"""#!/usr/bin/env bash
 set -Eeuo pipefail
 export LC_ALL=C
+__REMOTE_AUTH_RESERVATION_GUARD__
 
 ACTION="$1"
 SCOPE="$2"
@@ -49,6 +50,7 @@ MIGRATION_COMPOSE_BACKUP="$ROOT/.authenticated-origin-migration.compose"
 MIGRATION_RECEIPT="$ROOT/.authenticated-origin-migration.receipt"
 CONTAINER="project-forge-cloudflared-$SCOPE"
 LOCK_FILE="/run/lock/project-forge-cloudflare-$SCOPE.lock"
+PLATFORM_LOCK_FILE="/run/lock/project-forge-platform.lock"
 
 marker_value() {
     local key="$1"
@@ -719,10 +721,11 @@ metadata_matches() {
 }
 
 route_register() {
+    parse_spec_value "$SPEC"
+    remote_auth_refuse_reserved "$R_APP" "$R_ENV"
     [[ "$(status | sed -n 's/^state=//p' | head -n1)" == ready ]] || {
         echo "Cloudflare ingress runtime is not ready." >&2; exit 31;
     }
-    parse_spec_value "$SPEC"
     local path other public
     path="$(route_path "$R_ROUTE")"
     if [[ "$EXPECTED" == NONE ]]; then
@@ -764,6 +767,7 @@ EOF
 
 route_remove() {
     parse_spec_value "$SPEC"
+    remote_auth_refuse_reserved "$R_APP" "$R_ENV"
     local path
     path="$(route_path "$R_ROUTE")"
     [[ -f "$path" && ! -L "$path" ]] || { echo "Managed public-ingress route does not exist." >&2; exit 34; }
@@ -777,6 +781,8 @@ case "$ACTION" in
         status
         ;;
     route-lock)
+        exec 8>>"$PLATFORM_LOCK_FILE"
+        flock -n 8 || { echo "Another platform/route operation holds the lock." >&2; exit 75; }
         exec 9>>"$LOCK_FILE"
         flock -n 9 || { echo "Another Cloudflare ingress operation holds the lock." >&2; exit 75; }
         printf 'LOCKED\n'
@@ -807,6 +813,8 @@ case "$ACTION" in
         verify_authenticated_origin
         ;;
     route-register|route-remove)
+        exec 8>>"$PLATFORM_LOCK_FILE"
+        flock -n 8 || { echo "Another platform/route operation holds the lock." >&2; exit 75; }
         exec 9>>"$LOCK_FILE"
         flock -n 9 || { echo "Another Cloudflare ingress operation holds the lock." >&2; exit 75; }
         if [[ "$ACTION" == route-register ]]; then route_register; else route_remove; fi

@@ -22,6 +22,7 @@ from .box_platform_assets import (
 )
 from .errors import DeploymentKitError
 from .profiles import load_profile
+from .remote_auth_reservation import render_remote_auth_reservation_guard
 from .route_registry_remote import REMOTE_SCRIPT
 from .ssh import ssh_args, verify_access
 
@@ -178,6 +179,7 @@ def _inventory_snapshot(inventory: dict[str, Any]) -> str:
 
 def build_remote_script() -> str:
     replacements = {
+        "__REMOTE_AUTH_RESERVATION_GUARD__": render_remote_auth_reservation_guard(),
         "__PLATFORM_ROOT__": PLATFORM_ROOT,
         "__NETWORK_NAME__": NETWORK_NAME,
         "__CADDY_CONTAINER__": CADDY_CONTAINER,

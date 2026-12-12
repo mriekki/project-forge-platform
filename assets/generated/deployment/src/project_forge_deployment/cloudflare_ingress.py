@@ -26,6 +26,7 @@ from .box_platform_assets import CADDY_CONTAINER, NETWORK_NAME, PLATFORM_ROOT
 from .cloudflare_ingress_remote import REMOTE_SCRIPT
 from .errors import CloudflarePostWriteVerificationError, DeploymentKitError
 from .profiles import load_profile
+from .remote_auth_reservation import render_remote_auth_reservation_guard
 from .route_registry import route_inventory
 from .ssh import ssh_args, verify_access
 
@@ -109,6 +110,7 @@ def build_remote_script(*, tunnel_token: str | None = None) -> str:
             raise DeploymentKitError("Cloudflare tunnel token is empty.")
         token_b64 = base64.b64encode(tunnel_token.strip().encode("utf-8")).decode("ascii")
     replacements = {
+        "__REMOTE_AUTH_RESERVATION_GUARD__": render_remote_auth_reservation_guard(),
         "__PLATFORM_ROOT__": PLATFORM_ROOT,
         "__NETWORK_NAME__": NETWORK_NAME,
         "__CADDY_CONTAINER__": CADDY_CONTAINER,

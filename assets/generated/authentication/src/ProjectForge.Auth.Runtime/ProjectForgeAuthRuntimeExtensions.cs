@@ -36,6 +36,9 @@ public static class ProjectForgeAuthRuntimeExtensions
     private const string LocalAdminStateKey = "pf-local-admin-attempt";
     private sealed record LocalKeyAdmission(DateTimeOffset ExpiresAt);
     private sealed record LocalCaptureAdmission;
+    private sealed record RemoteKeyAdmission(DateTimeOffset ExpiresAt);
+    private sealed record RemoteCaptureAdmission;
+    private sealed record RemoteLifecycleAdmission(ProjectAuthRemoteLifecycle Lease, bool Capture);
     public const string CallbackPath = "/signin-pf-google";
 
     // A Docker secret may be mounted as a file rather than placed in an
@@ -99,6 +102,32 @@ public static class ProjectForgeAuthRuntimeExtensions
         return services;
     }
 
+    public static IServiceCollection AddProjectForgeRemoteAuthCapture(
+        this IServiceCollection services, IConfiguration configuration, ProjectAuthRemoteLifecycle lease)
+    {
+        ArgumentNullException.ThrowIfNull(lease);
+        lease.Register(configuration, capture: true, policy: null);
+        var scope = ProjectAuthRemoteScope.FromConfiguration(configuration);
+        AddProjectAuth(services, configuration, null, captureOnly: true, remoteScope: scope);
+        services.AddSingleton(new RemoteLifecycleAdmission(lease, true));
+        services.AddSingleton(new RemoteCaptureAdmission());
+        services.AddSingleton(new ProjectAuthRemoteAdministrator(configuration));
+        return services;
+    }
+
+    public static IServiceCollection AddProjectForgeRemoteProjectAuthWithApplicationPolicy(
+        this IServiceCollection services, IConfiguration configuration,
+        ProjectAuthApplicationPolicy policy, ProjectAuthRemoteLifecycle lease)
+    {
+        ArgumentNullException.ThrowIfNull(policy);
+        ArgumentNullException.ThrowIfNull(lease);
+        lease.Register(configuration, capture: false, policy: policy);
+        var scope = ProjectAuthRemoteScope.FromConfiguration(configuration);
+        AddProjectAuth(services, configuration, null, policy, remoteScope: scope);
+        services.AddSingleton(new RemoteLifecycleAdmission(lease, false));
+        return services;
+    }
+
     private static IServiceCollection AddLocalProjectAuth(
         IServiceCollection services, IConfiguration configuration,
         ProjectInvitationParticipant? participant, ProjectAuthApplicationPolicy? policy = null)
@@ -132,7 +161,7 @@ public static class ProjectForgeAuthRuntimeExtensions
     private static IServiceCollection AddProjectAuth(
         IServiceCollection services, IConfiguration configuration,
         ProjectInvitationParticipant? participant, ProjectAuthApplicationPolicy? policy = null,
-        bool captureOnly = false)
+        bool captureOnly = false, ProjectAuthRemoteScope? remoteScope = null)
     {
         var path = configuration["ProjectForge:Authentication:DbPath"];
         var clientId = configuration["ProjectForge:Authentication:Google:ClientId"];
@@ -141,16 +170,22 @@ public static class ProjectForgeAuthRuntimeExtensions
         var proxyText = configuration["ProjectForge:Authentication:TrustedProxyIp"];
         if (string.IsNullOrWhiteSpace(path) ||
             string.IsNullOrWhiteSpace(clientId) ||
-            string.IsNullOrWhiteSpace(clientSecret) ||
-            !Uri.TryCreate(originText, UriKind.Absolute, out var origin) ||
-            origin.Scheme != Uri.UriSchemeHttps ||
-            origin.AbsolutePath != "/" ||
-            !string.IsNullOrEmpty(origin.Query) ||
-            !string.IsNullOrEmpty(origin.Fragment) ||
-            !string.IsNullOrEmpty(origin.UserInfo) ||
-            !IPAddress.TryParse(proxyText, out var peer) ||
-            IPAddress.IsLoopback(peer) || peer.Equals(IPAddress.Any) ||
-            peer.Equals(IPAddress.IPv6Any))
+            string.IsNullOrWhiteSpace(clientSecret))
+            throw new InvalidOperationException(
+                "Exact Project-owned SQLite path, OIDC credentials and reviewed public origin/proxy are required.");
+        if (!Uri.TryCreate(originText, UriKind.Absolute, out var origin))
+            throw new InvalidOperationException(
+                "Exact Project-owned SQLite path, OIDC credentials and reviewed public origin/proxy are required.");
+        if (origin.Scheme != Uri.UriSchemeHttps || origin.AbsolutePath != "/" ||
+            !string.IsNullOrEmpty(origin.Query) || !string.IsNullOrEmpty(origin.Fragment) ||
+            !string.IsNullOrEmpty(origin.UserInfo))
+            throw new InvalidOperationException(
+                "Exact Project-owned SQLite path, OIDC credentials and reviewed public origin/proxy are required.");
+        var proxyParsed = IPAddress.TryParse(proxyText, out var peer);
+        if (!proxyParsed || peer is null)
+            throw new InvalidOperationException(
+                "Exact Project-owned SQLite path, OIDC credentials and reviewed public origin/proxy are required.");
+        if (IPAddress.IsLoopback(peer) || peer.Equals(IPAddress.Any) || peer.Equals(IPAddress.IPv6Any))
             throw new InvalidOperationException(
                 "Exact Project-owned SQLite path, OIDC credentials and reviewed public origin/proxy are required.");
         // Once an operator has installed an Auth DB recovery marker, absence
@@ -160,6 +195,17 @@ public static class ProjectForgeAuthRuntimeExtensions
         var localId = configuration["ProjectForge:Authentication:LocalStoreId"];
         var localProof = configuration["ProjectForge:Authentication:LocalKeyRingProof"];
         var proofFile = configuration["ProjectForge:Authentication:LocalKeyRingProofFile"];
+        var passkeysEnabled = configuration.GetValue<bool>("ProjectForge:Authentication:Passkeys:Enabled");
+        var remote = remoteScope is not null;
+        if (ProjectAuthRemoteScope.IsSelected(configuration) != remote)
+            throw new InvalidOperationException("Use the explicit remote Auth lifecycle registration.");
+        if (remoteScope is not null &&
+            (ProjectAuthRemoteScope.FromConfiguration(configuration) != remoteScope ||
+            originText != remoteScope.PublicOrigin ||
+            localId is not null || localProof is not null || proofFile is not null ||
+            recovery is not null || passkeysEnabled ||
+            (!captureOnly && policy is null) || (captureOnly && policy is not null)))
+            throw new InvalidOperationException("Exact remote Auth scope and protected persistence are required.");
         var local = localId is not null || localProof is not null || proofFile is not null;
         if (proofFile is not null)
         {
@@ -178,7 +224,14 @@ public static class ProjectForgeAuthRuntimeExtensions
             ProjectAuthLocalKeyRing.RequireLocalIdentity(localId!, origin);
             if (!captureOnly) ProjectAuthLocalAdministrator.VerifyNormalRegistration(configuration, policy);
         }
-        var passkeysEnabled = configuration.GetValue<bool>("ProjectForge:Authentication:Passkeys:Enabled");
+        var remoteProofFile = configuration["ProjectForge:Authentication:Remote:ProofFile"];
+        var remoteProof = remote
+            ? ProjectAuthLocalKeyRing.ReadProofFile(remoteProofFile
+                ?? throw new InvalidOperationException("Remote Auth requires its independent proof file."))
+            : null;
+        if (remote && !captureOnly)
+            ProjectAuthRemoteAdministrator.VerifyEnrolledSetup(configuration,
+                policy ?? throw new InvalidOperationException("Remote Auth serving requires its enrolled policy."));
         if (policy is not null && recovery is null && passkeysEnabled)
             throw new InvalidOperationException("Passkeys are not supported on application-policy enrolled stores.");
         ProjectAuthStore store;
@@ -186,6 +239,12 @@ public static class ProjectForgeAuthRuntimeExtensions
         {
             store = new ProjectAuthStore(path, recovery);
             services.AddSingleton(recovery);
+        }
+        else if (remote)
+        {
+            store = captureOnly
+                ? ProjectAuthStore.OpenRemoteStore(path, remoteScope!)
+                : ProjectAuthStore.OpenRemoteWithApplicationPolicy(path, remoteScope!, policy!);
         }
         else if (policy is not null)
         {
@@ -218,10 +277,13 @@ public static class ProjectForgeAuthRuntimeExtensions
         if (local)
             services.AddSingleton(new LocalKeyAdmission(
                 ProjectAuthLocalKeyRing.VerifyExistingUntil(keysPath, localId!, origin, localProof!)));
+        if (remote)
+            services.AddSingleton(new RemoteKeyAdmission(
+                ProjectAuthRemoteKeyRing.VerifyExistingUntil(keysPath, remoteScope!, remoteProof!)));
         if (recovery is not null && !keysDirectory.Exists)
             throw new InvalidOperationException(
                 "A protected recovery must not initialize a missing OIDC keyring.");
-        if (!local && recovery is null)
+        if (!local && !remote && recovery is null)
             Directory.CreateDirectory(keysPath);
         keysDirectory.Refresh();
         if (keysDirectory.LinkTarget is not null || !keysDirectory.Exists)
@@ -230,7 +292,7 @@ public static class ProjectForgeAuthRuntimeExtensions
         // Existing recovery key material must never be created/chmod-ed just
         // because a hold-only process is started. B separately proves exact
         // keyring material and mount identities before any recovery lifecycle.
-        if (!local && recovery is null && !OperatingSystem.IsWindows())
+        if (!local && !remote && recovery is null && !OperatingSystem.IsWindows())
             File.SetUnixFileMode(keysPath,
                 UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
         var dataProtection = services.AddDataProtection()
@@ -238,7 +300,7 @@ public static class ProjectForgeAuthRuntimeExtensions
             .SetApplicationName(ProjectAuthLocalKeyRing.ApplicationName(origin));
         // Local key changes require explicit offline maintenance and a new
         // verified proof. Production automatic key behavior is unchanged.
-        if (local)
+        if (local || remote)
             dataProtection.DisableAutomaticKeyGeneration();
 
         // Resend is explicitly Project-scoped. Household infrastructure may
@@ -289,7 +351,6 @@ public static class ProjectForgeAuthRuntimeExtensions
                         QueueLimit = 0
                     }));
         });
-
         // Do not replace a consuming Project's default authentication scheme.
         // The short-lived external cookie scheme is never used for persistent
         // Project authorization; OIDC ticket handling creates an opaque
@@ -382,12 +443,18 @@ public static class ProjectForgeAuthRuntimeExtensions
                             // Only the trusted validated Google callback gets here.
                             // Never create an account, redeem an invite, or issue a
                             // session cookie on the one-shot local capture branch.
-                            var localAdmin = context.HttpContext.RequestServices
-                                .GetService<ProjectAuthLocalAdministrator>();
+                            var services = context.HttpContext.RequestServices;
+                            var localAdmin = services.GetService<ProjectAuthLocalAdministrator>();
+                            var remoteAdmin = services.GetService<ProjectAuthRemoteAdministrator>();
                             var captured = false;
-                            if (localAdmin is not null && attempt is not null)
+                            if (attempt is not null && (localAdmin is not null || remoteAdmin is not null))
                             {
-                                try { captured = localAdmin.CaptureVerifiedIdentity(attempt, google, time); }
+                                try
+                                {
+                                    captured = localAdmin is not null
+                                        ? localAdmin.CaptureVerifiedIdentity(attempt, google, time)
+                                        : remoteAdmin!.CaptureVerifiedIdentity(attempt, google, time);
+                                }
                                 catch (Exception ex) when (ex is IOException or InvalidOperationException
                                     or UnauthorizedAccessException or System.Text.Json.JsonException
                                     or Microsoft.Data.Sqlite.SqliteException)
@@ -399,7 +466,8 @@ public static class ProjectForgeAuthRuntimeExtensions
                             context.Response.Redirect(captured ? "/local-admin" : "/?auth=unavailable");
                             return Task.CompletedTask;
                         }
-                        if (context.HttpContext.RequestServices.GetService<LocalCaptureAdmission>() is not null)
+                        if (context.HttpContext.RequestServices.GetService<LocalCaptureAdmission>() is not null ||
+                            context.HttpContext.RequestServices.GetService<RemoteCaptureAdmission>() is not null)
                         {
                             context.HandleResponse();
                             context.Response.Redirect("/?auth=unavailable");
@@ -513,12 +581,20 @@ public static class ProjectForgeAuthRuntimeExtensions
             recovery is null)
             throw new InvalidOperationException("Protected Auth recovery gate not registered.");
         var localKeys = app.ApplicationServices.GetService<LocalKeyAdmission>();
-        var capture = app.ApplicationServices.GetService<LocalCaptureAdmission>() is not null;
+        var remoteKeys = app.ApplicationServices.GetService<RemoteKeyAdmission>();
+        var remoteSelected = ProjectAuthRemoteScope.IsSelected(configuration);
+        var remoteLifecycle = app.ApplicationServices.GetService<RemoteLifecycleAdmission>();
+        var capture = app.ApplicationServices.GetService<LocalCaptureAdmission>() is not null ||
+            app.ApplicationServices.GetService<RemoteCaptureAdmission>() is not null;
         if ((configuration["ProjectForge:Authentication:LocalStoreId"] is not null ||
             configuration["ProjectForge:Authentication:LocalKeyRingProof"] is not null ||
             configuration["ProjectForge:Authentication:LocalKeyRingProofFile"] is not null) &&
             localKeys is null)
             throw new InvalidOperationException("Local Auth key admission not registered.");
+        if (remoteSelected != (remoteLifecycle is not null) ||
+            (remoteSelected && (remoteKeys is null || remoteLifecycle!.Capture != capture)))
+            throw new InvalidOperationException("Remote Auth lifetime admission not registered.");
+        remoteLifecycle?.Lease.RequireConfiguration(configuration);
         // Validate raw Caddy transport and forwarded headers before any
         // auth processing. Never pre-run generic ForwardedHeaders here.
         app.Use(async (context, next) =>
@@ -540,6 +616,18 @@ public static class ProjectForgeAuthRuntimeExtensions
                 return;
             }
             if (localKeys is not null && DateTimeOffset.UtcNow >= localKeys.ExpiresAt)
+            {
+                context.Response.Headers.CacheControl = "no-store";
+                context.Response.StatusCode = StatusCodes.Status503ServiceUnavailable;
+                return;
+            }
+            if (remoteLifecycle is not null && !remoteLifecycle.Lease.IsAdmitted(configuration, remoteLifecycle.Capture))
+            {
+                context.Response.Headers.CacheControl = "no-store";
+                context.Response.StatusCode = StatusCodes.Status503ServiceUnavailable;
+                return;
+            }
+            if (remoteKeys is not null && DateTimeOffset.UtcNow >= remoteKeys.ExpiresAt)
             {
                 context.Response.Headers.CacheControl = "no-store";
                 context.Response.StatusCode = StatusCodes.Status503ServiceUnavailable;
@@ -583,7 +671,8 @@ public static class ProjectForgeAuthRuntimeExtensions
     public static IEndpointRouteBuilder MapProjectForgeAuth(
         this IEndpointRouteBuilder endpoints)
     {
-        var capture = endpoints.ServiceProvider.GetService<LocalCaptureAdmission>() is not null;
+        var capture = endpoints.ServiceProvider.GetService<LocalCaptureAdmission>() is not null ||
+            endpoints.ServiceProvider.GetService<RemoteCaptureAdmission>() is not null;
         // Liveness only. The application's strict origin/physical-peer guard
         // runs BEFORE endpoint routing, so even health cannot be reached by
         // a direct/forged host request. Do not use this as restore readiness.
@@ -603,7 +692,8 @@ public static class ProjectForgeAuthRuntimeExtensions
 
         // Registered only by the explicit local serving entrypoint. The
         // browser cannot arm or confirm the grant, and no identity is exposed.
-        if (endpoints.ServiceProvider.GetService<ProjectAuthLocalAdministrator>() is not null)
+        if (endpoints.ServiceProvider.GetService<ProjectAuthLocalAdministrator>() is not null ||
+            endpoints.ServiceProvider.GetService<ProjectAuthRemoteAdministrator>() is not null)
         {
             endpoints.MapGet("/local-admin", (HttpContext http, IAntiforgery antiforgery) =>
             {
@@ -620,14 +710,21 @@ public static class ProjectForgeAuthRuntimeExtensions
                     "text/html; charset=utf-8");
             });
             endpoints.MapPost("/api/auth/local-admin", async Task<IResult> (
-                HttpContext http, IAntiforgery antiforgery, ProjectAuthLocalAdministrator localAdmin) =>
+                HttpContext http, IAntiforgery antiforgery, IServiceProvider services) =>
             {
                 if (!http.Request.IsHttps || !await CsrfOk(http, antiforgery) ||
                     !http.Request.HasFormContentType) return Results.BadRequest();
                 var form = await http.Request.ReadFormAsync();
                 if (form["challenge"].Count != 1) return Results.BadRequest();
                 string? attempt;
-                try { attempt = localAdmin.Begin(form["challenge"].ToString(), DateTimeOffset.UtcNow); }
+                try
+                {
+                    var localAdmin = services.GetService<ProjectAuthLocalAdministrator>();
+                    attempt = localAdmin is not null
+                        ? localAdmin.Begin(form["challenge"].ToString(), DateTimeOffset.UtcNow)
+                        : services.GetRequiredService<ProjectAuthRemoteAdministrator>()
+                            .Begin(form["challenge"].ToString(), DateTimeOffset.UtcNow);
+                }
                 catch (Exception ex) when (ex is IOException or InvalidOperationException
                     or UnauthorizedAccessException or System.Text.Json.JsonException
                     or Microsoft.Data.Sqlite.SqliteException) { return Results.BadRequest(); }

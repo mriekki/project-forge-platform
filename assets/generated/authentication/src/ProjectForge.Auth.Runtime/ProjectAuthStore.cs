@@ -82,8 +82,10 @@ public sealed partial class ProjectAuthStore
     private readonly string _databasePath;
     private readonly ProjectAuthRecoveryAdmission? _recovery;
     private readonly string? _localStoreId;
+    private readonly string? _remoteScopeSha256;
     private readonly bool _allowProtectedLocal;
     internal const string ProtectedLocalPrefix = "auth-setup-v1:";
+    internal const string ProtectedRemotePrefix = "auth-remote-setup-v1:";
     private readonly ProjectAuthApplicationPolicy? _applicationPolicy;
     // Sticky per-object enrollment/unknown observation. Once the store sees
     // protected or unreadable metadata, no subsequent deletion/replacement
@@ -101,13 +103,15 @@ public sealed partial class ProjectAuthStore
 
     private ProjectAuthStore(string databasePath,
         ProjectAuthRecoveryAdmission? recovery, string? localStoreId, bool initializingLocal,
-        ProjectAuthApplicationPolicy? applicationPolicy = null, bool allowProtectedLocal = false)
+        ProjectAuthApplicationPolicy? applicationPolicy = null, bool allowProtectedLocal = false,
+        string? remoteScopeSha256 = null)
     {
         if (string.IsNullOrWhiteSpace(databasePath))
             throw new ArgumentException("App-owned SQLite database path is required.");
         _databasePath = Path.GetFullPath(databasePath);
         _recovery = recovery;
         _localStoreId = localStoreId;
+        _remoteScopeSha256 = remoteScopeSha256;
         _allowProtectedLocal = allowProtectedLocal;
         _applicationPolicy = applicationPolicy;
         _connString = new SqliteConnectionStringBuilder
@@ -150,6 +154,25 @@ public sealed partial class ProjectAuthStore
         return OpenLocalStore(databasePath, storeId, protectedSetup);
     }
 
+    internal static ProjectAuthStore CreateRemoteStore(
+        string databasePath, ProjectAuthRemoteScope scope)
+    {
+        ArgumentNullException.ThrowIfNull(scope);
+        RequireLocalStoreId(scope.StoreId);
+        RequireLocalPath(databasePath, mustExist: false);
+        using (var fresh = new FileStream(databasePath, FileMode.CreateNew,
+                   FileAccess.Write, FileShare.None))
+        {
+            if (!OperatingSystem.IsWindows())
+                File.SetUnixFileMode(databasePath, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+        }
+        var initializer = new ProjectAuthStore(databasePath, null, null, true,
+            remoteScopeSha256: scope.IdentitySha256);
+        initializer.InitializeCore(scope.StoreId, protectedSetup: true,
+            remoteScopeSha256: scope.IdentitySha256);
+        return OpenRemoteStore(databasePath, scope);
+    }
+
     /// <summary>
     /// Local existing-store primitive. Never creates SQLite files or implicitly
     /// migrates schema. The expected identity is supplied from the independently
@@ -167,6 +190,18 @@ public sealed partial class ProjectAuthStore
         return store;
     }
 
+    internal static ProjectAuthStore OpenRemoteStore(
+        string databasePath, ProjectAuthRemoteScope scope)
+    {
+        ArgumentNullException.ThrowIfNull(scope);
+        RequireLocalStoreId(scope.StoreId);
+        RequireLocalPath(databasePath, mustExist: true);
+        var store = new ProjectAuthStore(databasePath, null, scope.StoreId, false,
+            allowProtectedLocal: true, remoteScopeSha256: scope.IdentitySha256);
+        using var db = store.OpenDatabase();
+        return store;
+    }
+
     /// <summary>Open an explicitly enrolled, existing store without creating or migrating it.</summary>
     public static ProjectAuthStore OpenWithApplicationPolicy(string databasePath,
         ProjectAuthApplicationPolicy policy, string? localStoreId = null)
@@ -178,6 +213,19 @@ public sealed partial class ProjectAuthStore
             RequireLocalPath(databasePath, mustExist: true);
         }
         var store = new ProjectAuthStore(databasePath, null, localStoreId, false, policy, allowProtectedLocal: true);
+        store.ValidateServingPolicy();
+        return store;
+    }
+
+    internal static ProjectAuthStore OpenRemoteWithApplicationPolicy(
+        string databasePath, ProjectAuthRemoteScope scope, ProjectAuthApplicationPolicy policy)
+    {
+        ArgumentNullException.ThrowIfNull(scope);
+        ValidateApplicationPolicy(policy);
+        RequireLocalStoreId(scope.StoreId);
+        RequireLocalPath(databasePath, mustExist: true);
+        var store = new ProjectAuthStore(databasePath, null, scope.StoreId, false, policy,
+            allowProtectedLocal: true, remoteScopeSha256: scope.IdentitySha256);
         store.ValidateServingPolicy();
         return store;
     }
@@ -215,10 +263,24 @@ public sealed partial class ProjectAuthStore
             administratorIssuer, administratorSubject, provisionApplicationSchema);
     }
 
+    internal static ProjectAuthStore EnrollRemoteApplicationPolicy(
+        string databasePath, ProjectAuthRemoteScope scope, ProjectAuthApplicationPolicy policy,
+        string administratorIssuer, string administratorSubject,
+        ProjectAuthApplicationSchemaProvisioner provisionApplicationSchema)
+    {
+        ArgumentNullException.ThrowIfNull(scope);
+        RequireLocalStoreId(scope.StoreId);
+        RequireLocalPath(databasePath, mustExist: true);
+        return EnrollApplicationPolicyCore(databasePath, scope.StoreId, policy,
+            administratorIssuer, administratorSubject, provisionApplicationSchema,
+            scope.IdentitySha256);
+    }
+
     private static ProjectAuthStore EnrollApplicationPolicyCore(
         string databasePath, string? localStoreId, ProjectAuthApplicationPolicy policy,
         string administratorIssuer, string administratorSubject,
-        ProjectAuthApplicationSchemaProvisioner provisionApplicationSchema)
+        ProjectAuthApplicationSchemaProvisioner provisionApplicationSchema,
+        string? remoteScopeSha256 = null)
     {
         ValidateApplicationPolicy(policy);
         ArgumentNullException.ThrowIfNull(provisionApplicationSchema);
@@ -226,7 +288,8 @@ public sealed partial class ProjectAuthStore
             string.IsNullOrWhiteSpace(administratorSubject) || administratorSubject.Length > 512)
             throw new ArgumentException("The exact bootstrapped Google administrator identity is required.");
 
-        var store = new ProjectAuthStore(databasePath, null, localStoreId, false, policy, allowProtectedLocal: true);
+        var store = new ProjectAuthStore(databasePath, null, localStoreId, false, policy,
+            allowProtectedLocal: true, remoteScopeSha256: remoteScopeSha256);
         using var db = store.OpenDatabase();
         using var tx = db.BeginTransaction(deferred: false);
         store.RefuseRecoveryMirror(db, tx);
@@ -323,6 +386,21 @@ public sealed partial class ProjectAuthStore
         RequireLocalStoreId(storeId);
         RequireLocalPath(databasePath, mustExist: true);
         var store = new ProjectAuthStore(databasePath, null, storeId, false, allowProtectedLocal: true);
+        return ReadEmptySetupSchema(store);
+    }
+
+    internal static string ReadEmptyRemoteSetupSchema(
+        string databasePath, ProjectAuthRemoteScope scope)
+    {
+        ArgumentNullException.ThrowIfNull(scope);
+        RequireLocalStoreId(scope.StoreId);
+        RequireLocalPath(databasePath, mustExist: true);
+        return ReadEmptySetupSchema(new ProjectAuthStore(databasePath, null, scope.StoreId,
+            false, allowProtectedLocal: true, remoteScopeSha256: scope.IdentitySha256));
+    }
+
+    private static string ReadEmptySetupSchema(ProjectAuthStore store)
+    {
         using var db = store.OpenDatabase(readOnly: true);
         using var tx = db.BeginTransaction(deferred: true);
         store.RequireApplicationPolicy(db, tx, optOutOnly: true);
@@ -335,8 +413,6 @@ public sealed partial class ProjectAuthStore
             if (state.ExecuteScalar() is not 0L)
                 throw new InvalidOperationException("Local capture requires an empty Auth store.");
 
-        // Compare against the schema Auth itself created for this generation,
-        // not an application schema or a cross-release fingerprint constant.
         using var schema = Sql(db, tx, """
             SELECT type, name, tbl_name, sql FROM main.sqlite_schema
             WHERE name NOT GLOB 'sqlite_*' ORDER BY type, name;
@@ -359,6 +435,23 @@ public sealed partial class ProjectAuthStore
         using var identity = Sql(db, null, "SELECT store_id FROM main.pf_local_store_identity WHERE singleton=1;");
         return identity.ExecuteScalar() as string == ProtectedLocalPrefix + storeId;
     }
+
+    internal static bool HasProtectedRemoteIdentity(
+        string databasePath, ProjectAuthRemoteScope scope)
+    {
+        ArgumentNullException.ThrowIfNull(scope);
+        RequireLocalStoreId(scope.StoreId);
+        RequireLocalPath(databasePath, mustExist: true);
+        var store = new ProjectAuthStore(databasePath, null, scope.StoreId, false,
+            allowProtectedLocal: true, remoteScopeSha256: scope.IdentitySha256);
+        using var db = store.OpenDatabase(readOnly: true);
+        using var identity = Sql(db, null,
+            "SELECT store_id FROM main.pf_local_store_identity WHERE singleton=1;");
+        return identity.ExecuteScalar() as string == RemoteStoreMarker(scope);
+    }
+
+    private static string RemoteStoreMarker(ProjectAuthRemoteScope scope) =>
+        ProtectedRemotePrefix + scope.IdentitySha256 + ":" + scope.StoreId;
 
     internal static void ValidateApplicationPolicy(ProjectAuthApplicationPolicy policy)
     {
@@ -415,6 +508,13 @@ public sealed partial class ProjectAuthStore
                 throw new InvalidOperationException("Local Auth store schema or identity is incomplete.");
         using var identity = Sql(db, tx, "SELECT store_id FROM main.pf_local_store_identity WHERE singleton=1;");
         var recordedId = identity.ExecuteScalar() as string;
+        if (_remoteScopeSha256 is not null)
+        {
+            if (!_allowProtectedLocal ||
+                recordedId != ProtectedRemotePrefix + _remoteScopeSha256 + ":" + _localStoreId)
+                throw new InvalidOperationException("Remote Auth store scope does not match this target.");
+            return;
+        }
         if (recordedId != _localStoreId &&
             (!_allowProtectedLocal || recordedId != ProtectedLocalPrefix + _localStoreId))
             throw new InvalidOperationException("Local Auth store identity does not match this checkout.");
@@ -649,7 +749,8 @@ public sealed partial class ProjectAuthStore
         InitializeCore(null);
     }
 
-    private void InitializeCore(string? freshLocalStoreId, bool protectedSetup = false)
+    private void InitializeCore(string? freshLocalStoreId, bool protectedSetup = false,
+        string? remoteScopeSha256 = null)
     {
         using var db = OpenDatabase();
         using var tx = db.BeginTransaction(deferred: false);
@@ -707,14 +808,17 @@ public sealed partial class ProjectAuthStore
         schema.ExecuteNonQuery();
         if (freshLocalStoreId is not null)
         {
-            var idLength = protectedSetup ? ProtectedLocalPrefix.Length + 32 : 32;
+            var markerValue = remoteScopeSha256 is not null
+                ? ProtectedRemotePrefix + remoteScopeSha256 + ":" + freshLocalStoreId
+                : protectedSetup ? ProtectedLocalPrefix + freshLocalStoreId : freshLocalStoreId;
+            var idLength = markerValue.Length;
             using var marker = Sql(db, tx, $"""
                 CREATE TABLE pf_local_store_identity (
                     singleton INTEGER PRIMARY KEY CHECK(singleton=1),
                     store_id TEXT NOT NULL CHECK(length(store_id)={idLength})
                 );
                 INSERT INTO pf_local_store_identity(singleton,store_id) VALUES(1,$id);
-                """, ("$id", protectedSetup ? ProtectedLocalPrefix + freshLocalStoreId : freshLocalStoreId));
+                """, ("$id", markerValue));
             marker.ExecuteNonQuery();
         }
         tx.Commit();
