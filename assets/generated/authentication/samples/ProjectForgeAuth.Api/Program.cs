@@ -1,3 +1,4 @@
+using Microsoft.Data.Sqlite;
 using ProjectForge.Auth.Runtime;
 
 var localServe = args is ["local-serve"];
@@ -7,10 +8,15 @@ var localRotate = args is ["local-rotate"];
 var localArm = args is ["local-admin-arm"];
 var localConfirm = args is ["local-admin-confirm"];
 var remoteCapture = args is ["remote-capture"];
-var remoteServe = args is ["remote-serve"];
+var remoteRecoveredServe = args is ["remote-recovered-serve"];
+var remoteServe = args is ["remote-serve"] || remoteRecoveredServe;
 var remoteOperator = args is [string mode] && mode is
     "remote-init" or "remote-admin-arm" or "remote-evidence" or "remote-maintenance-evidence" or
-    "remote-select" or "remote-enroll" or "remote-rotate";
+    "remote-select" or "remote-enroll" or "remote-rotate" or "remote-backup" or
+    "remote-recovery-source-review" or "remote-recovery-begin" or "remote-recovery-advance" or
+    "remote-recovery-review-advance" or "remote-recovery-reconcile-advance" or
+    "remote-recover-held" or "remote-recovery-inspect" or
+    "remote-recovery-authorize-completion" or "remote-recovery-complete";
 var builder = WebApplication.CreateBuilder(
     localServe || localInit || localBackup || localRotate || localArm || localConfirm ||
     remoteCapture || remoteServe || remoteOperator
@@ -42,8 +48,14 @@ if (localArm || localConfirm)
 }
 if (remoteOperator)
 {
-    ProjectAuthRemoteLifecycle.RunOperatorCommand(args[0], builder.Configuration,
-        CreateRemotePolicy(), static (_, _) => { }, static _ => { });
+    // The reference has no application-owned schema or invitation/action
+    // state. Its recovery verifier refuses extensions instead of silently
+    // claiming that an arbitrary application's policy has been recovered.
+    Action<SqliteConnection> inspectBackup = args[0] == "remote-rotate"
+        ? static _ => { } : ReferenceRecoveryPolicy.InspectSource;
+    if (!ProjectAuthRemoteLifecycle.RunOperatorCommand(args[0], builder.Configuration,
+        CreateRemotePolicy(), static (_, _) => { }, inspectBackup, ReferenceRecoveryPolicy.InspectRecovered))
+        throw new InvalidOperationException("Unsupported explicit remote Auth command.");
     return;
 }
 if (localInit)
@@ -87,7 +99,7 @@ if (args is ["admin-init"])
     return;
 }
 if (args.Length != 0 && !localServe && !remoteCapture && !remoteServe)
-    throw new ArgumentException("Unknown command; supported host actions: admin-init, local-init, local-serve, local-backup, local-rotate, local-admin-arm, local-admin-confirm, remote-init, remote-capture, remote-serve, remote-admin-arm, remote-evidence, remote-select, remote-enroll, remote-rotate.");
+    throw new ArgumentException("Unknown command; supported host actions: admin-init, local-init, local-serve, local-backup, local-rotate, local-admin-arm, local-admin-confirm, remote-init, remote-capture, remote-serve, remote-admin-arm, remote-evidence, remote-maintenance-evidence, remote-select, remote-enroll, remote-rotate, remote-backup, remote-recovery-source-review, remote-recovery-begin, remote-recovery-advance, remote-recovery-review-advance, remote-recovery-reconcile-advance, remote-recover-held, remote-recovery-inspect, remote-recovery-authorize-completion, remote-recovery-complete, remote-recovered-serve.");
 
 if (!localServe && (
     builder.Configuration["ProjectForge:Authentication:LocalStoreId"] is not null ||
@@ -95,8 +107,10 @@ if (!localServe && (
     builder.Configuration["ProjectForge:Authentication:LocalKeyRingProofFile"] is not null))
     throw new InvalidOperationException("Use the explicit local-serve entrypoint for local persistence.");
 var remotePolicy = remoteServe ? CreateRemotePolicy() : null;
-using var remoteLease = remoteCapture || remoteServe
-    ? ProjectAuthRemoteLifecycle.AcquireExisting(builder.Configuration) : null;
+using var remoteLease = remoteRecoveredServe
+    ? ProjectAuthRemoteLifecycle.AcquireRecovered(builder.Configuration,
+        remotePolicy ?? throw new InvalidOperationException("Recovered serving requires its application policy."))
+    : remoteCapture || remoteServe ? ProjectAuthRemoteLifecycle.AcquireExisting(builder.Configuration) : null;
 if (remoteCapture)
 {
     builder.Services.AddProjectForgeRemoteAuthCapture(builder.Configuration,
@@ -138,6 +152,65 @@ app.Run();
 static ProjectAuthApplicationPolicy CreateRemotePolicy() =>
     new(Guid.Parse("a14eb8d4-0460-4510-9c70-4237e15cb439"), 1,
         static (_, _, _) => false, static (_, _, _) => false,
-        static (_, _, _, _) => false, static (_, _, _, _) => false);
+        static (_, _, _, _) => false, static (_, _, _, _) => false)
+    {
+        RecoveryInvalidate = ReferenceRecoveryPolicy.Invalidate
+    };
+
+// Reference-only policy: no extra application tables, triggers, views or
+// action links, and no invitation creation. Consumer applications with their
+// own policy must supply their own transactional invalidation and inventory
+// verifiers. Keep the enrolled policy ID/version and the normal lease gates.
+internal static class ReferenceRecoveryPolicy
+{
+    internal static void InspectSource(SqliteConnection db) => Inspect(db, null, recovered: false);
+    internal static void InspectRecovered(SqliteConnection db) => Inspect(db, null, recovered: true);
+
+    internal static bool Invalidate(IReadOnlyList<string> invitationIds, SqliteConnection db, SqliteTransaction tx)
+    {
+        if (invitationIds.Count != 0) return false;
+        Inspect(db, tx, recovered: true);
+        return true;
+    }
+
+    private static void Inspect(SqliteConnection db, SqliteTransaction? tx, bool recovered)
+    {
+        var expected = new HashSet<string>(StringComparer.Ordinal)
+        {
+            "table:accounts", "table:external_identities", "table:invitations", "table:sessions",
+            "table:pf_local_store_identity", "table:app_project_auth_policy",
+            "index:ix_invites_created_by", "index:ix_invites_recipient", "index:ix_sessions_account"
+        };
+        if (recovered) expected.Add("table:auth_recovery_mirror");
+        using var schema = db.CreateCommand();
+        schema.Transaction = tx;
+        schema.CommandText = """
+            SELECT type || ':' || name FROM main.sqlite_schema
+            WHERE name NOT GLOB 'sqlite_*';
+            """;
+        using (var rows = schema.ExecuteReader())
+            while (rows.Read())
+                if (!expected.Remove(rows.GetString(0)))
+                    throw new InvalidOperationException("Reference recovery refuses unsupported application schema.");
+        if (expected.Count != 0)
+            throw new InvalidOperationException("Reference recovery requires the exact enrolled reference schema.");
+        using var inventory = db.CreateCommand();
+        inventory.Transaction = tx;
+        inventory.CommandText = """
+            SELECT (SELECT COUNT(*) FROM main.invitations) = 0
+                AND (SELECT COUNT(*) FROM main.accounts) = 1
+                AND (SELECT COUNT(*) FROM main.accounts WHERE is_admin=1 AND disabled=0)=1
+                AND (SELECT COUNT(*) FROM main.external_identities)=1;
+            """;
+        if (inventory.ExecuteScalar() is not 1L)
+            throw new InvalidOperationException("Reference recovery refuses unsupported account or invitation inventory.");
+        if (recovered)
+        {
+            inventory.CommandText = "SELECT COUNT(*) FROM main.sessions WHERE revoked_utc IS NULL;";
+            if (inventory.ExecuteScalar() is not 0L)
+                throw new InvalidOperationException("Reference recovery requires invalidated sessions.");
+        }
+    }
+}
 
 public partial class Program { }

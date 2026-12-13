@@ -123,7 +123,7 @@ public static class ProjectForgeAuthRuntimeExtensions
         ArgumentNullException.ThrowIfNull(lease);
         lease.Register(configuration, capture: false, policy: policy);
         var scope = ProjectAuthRemoteScope.FromConfiguration(configuration);
-        AddProjectAuth(services, configuration, null, policy, remoteScope: scope);
+        AddProjectAuth(services, configuration, null, policy, remoteScope: scope, recovered: lease.RecoveredAdmission);
         services.AddSingleton(new RemoteLifecycleAdmission(lease, false));
         return services;
     }
@@ -161,7 +161,8 @@ public static class ProjectForgeAuthRuntimeExtensions
     private static IServiceCollection AddProjectAuth(
         IServiceCollection services, IConfiguration configuration,
         ProjectInvitationParticipant? participant, ProjectAuthApplicationPolicy? policy = null,
-        bool captureOnly = false, ProjectAuthRemoteScope? remoteScope = null)
+        bool captureOnly = false, ProjectAuthRemoteScope? remoteScope = null,
+        ProjectAuthRecoveredAdmission? recovered = null)
     {
         var path = configuration["ProjectForge:Authentication:DbPath"];
         var clientId = configuration["ProjectForge:Authentication:Google:ClientId"];
@@ -191,7 +192,12 @@ public static class ProjectForgeAuthRuntimeExtensions
         // Once an operator has installed an Auth DB recovery marker, absence
         // of the opt-in flag cannot silently resume the legacy writer. The
         // protected mode performs NO application DB initialization at startup.
-        var recovery = ProjectAuthRecoveryAdmission.FromConfiguration(configuration, path);
+        if ((configuration[ProjectAuthIsolatedRecoveryCommand.ServingSelectionKey] is not null) != (recovered is not null) ||
+            (recovered is not null && (remoteScope is null || captureOnly || policy is null ||
+                configuration.GetSection(ProjectAuthRecoveryAdmission.Prefix.TrimEnd(':')).GetChildren().Any())))
+            throw new InvalidOperationException("Explicit recovered lifetime registration required.");
+        var recovery = recovered is null ? ProjectAuthRecoveryAdmission.FromConfiguration(configuration, path) : null;
+        recovered?.VerifyReadOnly();
         var localId = configuration["ProjectForge:Authentication:LocalStoreId"];
         var localProof = configuration["ProjectForge:Authentication:LocalKeyRingProof"];
         var proofFile = configuration["ProjectForge:Authentication:LocalKeyRingProofFile"];
@@ -229,7 +235,7 @@ public static class ProjectForgeAuthRuntimeExtensions
             ? ProjectAuthLocalKeyRing.ReadProofFile(remoteProofFile
                 ?? throw new InvalidOperationException("Remote Auth requires its independent proof file."))
             : null;
-        if (remote && !captureOnly)
+        if (remote && !captureOnly && recovered is null)
             ProjectAuthRemoteAdministrator.VerifyEnrolledSetup(configuration,
                 policy ?? throw new InvalidOperationException("Remote Auth serving requires its enrolled policy."));
         if (policy is not null && recovery is null && passkeysEnabled)
@@ -244,7 +250,7 @@ public static class ProjectForgeAuthRuntimeExtensions
         {
             store = captureOnly
                 ? ProjectAuthStore.OpenRemoteStore(path, remoteScope!)
-                : ProjectAuthStore.OpenRemoteWithApplicationPolicy(path, remoteScope!, policy!);
+                : ProjectAuthStore.OpenRemoteWithApplicationPolicy(path, remoteScope!, policy!, recovered);
         }
         else if (policy is not null)
         {

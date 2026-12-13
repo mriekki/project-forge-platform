@@ -35,6 +35,18 @@ PHASE_TRANSITIONS = {
     ("serving", "reconcile-stop"): "stopped",
     ("stopped", "resume"): "serving",
     ("stopped", "rotate"): "stopped",
+    ("stopped", "backup"): "stopped",
+    ("enrolled-stopped", "backup"): "enrolled-stopped",
+    ("stopped", "recovery-source-review"): "stopped",
+    ("enrolled-stopped", "recovery-source-review"): "enrolled-stopped",
+    ("stopped", "isolated-recovery-proof"): "stopped",
+    ("enrolled-stopped", "isolated-recovery-proof"): "enrolled-stopped",
+    ("stopped", "connector-maintenance"): "stopped",
+    ("enrolled-stopped", "connector-maintenance"): "enrolled-stopped",
+    ("serving", "public-activate"): "serving",
+    ("serving", "public-reactivate"): "serving",
+    ("serving", "public-remove"): "serving",
+    ("stopped", "public-remove"): "stopped",
 }
 MAX_RECORD_BYTES = 16_384
 
@@ -86,6 +98,246 @@ def _safe_sha(value: object, field: str) -> str:
     _require(isinstance(value, str) and HEX_RE.fullmatch(value) is not None,
              f"Remote Auth {field} must be a lowercase SHA-256.")
     return value
+
+
+def _production_target(value: object) -> str:
+    _require(isinstance(value, str) and re.fullmatch(r"[a-z0-9][a-z0-9-]{0,63}", value),
+             "Invalid Production target profile.")
+    return value
+
+
+def validate_production_binding(binding: object) -> dict[str, str]:
+    _require(isinstance(binding, dict) and set(binding) ==
+             {"role", "targetProfile", "topologySha256"} and binding["role"] == "production",
+             "Exact Production binding required.")
+    return {"role": "production", "targetProfile": _production_target(binding["targetProfile"]),
+            "topologySha256": _safe_sha(binding["topologySha256"], "topology projection")}
+
+
+PRODUCTION_AUTHORIZATION = "[PRODUCTION APP DEPLOY]"
+PRODUCTION_READ_ACTIONS = frozenset(("inspect", "observe", "public-plan",
+                                    "public-reconcile", "public-reconcile-link", "forward-close",
+                                    "connector-maintenance-plan", "connector-reconcile-plan"))
+PRODUCTION_ROUTE_ACTIONS = frozenset(("public-activate", "public-reactivate", "public-remove"))
+
+
+def validate_production_authority(action: str, authorization: str, route_authorization: str = "",
+                                  original_action: str | None = None) -> None:
+    _require(authorization == ("" if action in PRODUCTION_READ_ACTIONS else PRODUCTION_AUTHORIZATION),
+             "Exact reviewed Production application authorization required.")
+    route_action = original_action if action == "public-rollback" else action
+    if action == "public-rollback":
+        _require(route_action in PRODUCTION_ROUTE_ACTIONS, "Exact original route action required.")
+    expected = ("[PUBLIC INGRESS ROUTE REMOVE]" if route_action == "public-remove"
+                else "[PUBLIC INGRESS ROUTE WRITE]" if route_action in PRODUCTION_ROUTE_ACTIONS else "")
+    _require(route_authorization == expected, "Exact additional Production route authorization required.")
+
+
+RECOVERY_PROFILE = "protected-remote-oidc-single-store-passkeys-off-v1"
+
+
+def production_recovery_review_subject(candidate: dict, preparation: dict) -> dict:
+    """Exact image, policy and Production plan projection, not a readiness flag.
+
+    Connector-only identity changes do not change applicable recovery evidence;
+    the ordinary lifecycle still validates the *current full* spec and CID.
+    This is a local operator review subject, not a signed attestation.
+    """
+    from .remote_auth_public import connector_maintenance_projection, digest
+    validate_production_binding(candidate.get("productionBinding"))
+    _require(candidate.get("environment") != "disposable" and
+             isinstance(preparation, dict) and digest(preparation) == candidate.get("specSha256"),
+             "Exact current Production specification required.")
+    runtime = preparation.get("runtime")
+    _require(isinstance(runtime, dict) and not any(runtime.get(field) for field in
+             ("syntheticProviderName", "syntheticProviderId", "syntheticNetworkName", "syntheticNetworkId")),
+             "Production recovery review cannot select disposable provider inputs.")
+    image = preparation.get("imageReference")
+    _require(isinstance(image, str) and re.fullmatch(r"[^\s@]+@sha256:[0-9a-f]{64}", image),
+             "Production recovery review requires an immutable registry image.")
+    return {
+        "profile": RECOVERY_PROFILE,
+        "candidateSha256": digest({k: v for k, v in candidate.items() if k != "specSha256"}),
+        "preparationSha256": (connector_maintenance_projection(preparation)
+            if preparation.get("publicIngress") is not None else digest(preparation)),
+        "imageReference": image,
+        "imageConfigIdSha256": _safe_sha(candidate.get("imageConfigIdSha256"), "image config"),
+        "policyInventorySha256": _safe_sha(candidate.get("policyInventorySha256"), "policy inventory"),
+    }
+
+
+def validate_production_recovery_review(review: object, candidate: dict, preparation: dict) -> str:
+    """Bind accepted exact recovery evidence and owner decision to the plan.
+
+    No network verification or assertion of cryptographic signer identity:
+    the existing trusted owner/SSH boundary and independently accepted
+    evidence supply authority. This validator alone never starts traffic.
+    """
+    from .remote_auth_public import digest
+    _require(isinstance(review, dict) and set(review) == {
+        "schemaVersion", "subject", "componentCommit", "componentArtifactSha256",
+        "proof", "ownerAcceptance", "reviewSha256"} and type(review["schemaVersion"]) is int
+        and review["schemaVersion"] == 1,
+        "Exact structured Production recovery review required.")
+    _require(review["subject"] == production_recovery_review_subject(candidate, preparation),
+             "Production recovery review differs from the exact image, policy or plan.")
+    _require(isinstance(review["componentCommit"], str) and
+             re.fullmatch(r"[0-9a-f]{40}", review["componentCommit"]),
+             "Exact accepted component commit required.")
+    _safe_sha(review["componentArtifactSha256"], "accepted component artifact")
+    proof = review["proof"]
+    _require(isinstance(proof, dict) and set(proof) == {
+        "operationId", "sourceScopeSha256", "destinationScopeSha256",
+        "backupInventorySha256", "completionSha256", "closedRuntimeSha256",
+        "evidenceSha256", "evidenceReference"}, "Exact isolated recovery proof required.")
+    _require(isinstance(proof["operationId"], str) and re.fullmatch(r"[0-9a-f]{32}", proof["operationId"])
+             and proof["operationId"] != "0"*32, "Exact isolated recovery operation required.")
+    for field in ("sourceScopeSha256", "destinationScopeSha256", "backupInventorySha256",
+                  "completionSha256", "closedRuntimeSha256", "evidenceSha256"):
+        _safe_sha(proof[field], field)
+    _require(proof["sourceScopeSha256"] != proof["destinationScopeSha256"],
+             "Recovery proof must be from an independent isolated destination.")
+    # References are bounded canonical durable GitHub evidence references,
+    # not free-form approval booleans or an arbitrary external service.
+    pattern = r"https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/(?:issues/[1-9][0-9]*#issuecomment-[1-9][0-9]*|pull/[1-9][0-9]*#issuecomment-[1-9][0-9]*|actions/runs/[1-9][0-9]*)"
+    _require(isinstance(proof["evidenceReference"], str) and len(proof["evidenceReference"]) <= 512
+             and re.fullmatch(pattern, proof["evidenceReference"]),
+             "Durable exact recovery evidence reference required.")
+    acceptance = review["ownerAcceptance"]
+    _require(isinstance(acceptance, dict) and set(acceptance) == {"reference", "contextSha256"}
+             and isinstance(acceptance["reference"], str) and len(acceptance["reference"]) <= 512
+             and re.fullmatch(pattern, acceptance["reference"])
+             and "#issuecomment-" in acceptance["reference"]
+             and acceptance["reference"] != proof["evidenceReference"],
+             "Separate durable owner acceptance reference required.")
+    subject = {k: v for k, v in review.items() if k not in ("ownerAcceptance", "reviewSha256")}
+    _require(_safe_sha(acceptance["contextSha256"], "owner review context") == digest(subject),
+             "Owner acceptance is not bound to the exact recovery subject.")
+    result = digest({**subject, "ownerAcceptance": acceptance})
+    _require(_safe_sha(review["reviewSha256"], "review digest") == result,
+             "Production recovery review digest differs.")
+    return result
+
+
+PRODUCTION_RECOVERY_ACTIONS = frozenset(("serve", "resume", "public-activate", "public-reactivate"))
+
+
+def production_recovery_admission(operation: str, production: bool, evidence: dict,
+                                  candidate: dict) -> str | None:
+    """Validate the exact owner-reviewed prerequisite, never a generic readiness flag.
+
+    Observation without a review remains possible for closure and diagnostics.
+    Only ordinary Production serving/opening effects require a positive review.
+    This does not authorize any recovery, provider action or Production write.
+    """
+    supplied = "productionRecoveryReview" in evidence
+    if not production or operation not in PRODUCTION_RECOVERY_ACTIONS | {"observe"}:
+        _require(not supplied, "Production recovery review is not applicable to this action.")
+        return None
+    if not supplied:
+        _require(operation not in PRODUCTION_RECOVERY_ACTIONS,
+                 "Exact accepted Production recovery review required before serving or opening.")
+        return None
+    return validate_production_recovery_review(evidence["productionRecoveryReview"],
+                                              candidate, evidence["preparation"])
+
+
+# Single pending recovery proof, not a general restore history. Each
+# verified stage advances once under the existing source owner fence.
+# A lost write/effect leaves HOLD; only an explicitly reviewed exact
+# disposition of the same operation may proceed.
+RECOVERY_PROOF_STEPS = (
+    "freshRoots", "externalHeld", "epochAdvanced", "heldDestination",
+    "ownerReviewed", "completedMirror", "isolatedServing", "closedProof",
+)
+RECOVERY_JOB_STAGES = {
+    "begin": 1, "advance": 2, "reconstruct": 3, "inspect": 3,
+    "authorize": 4, "complete": 5, "app": 6, "proxy": 6,
+}
+RECOVERY_STAGE_JOBS = {
+    "externalHeld": ("begin",), "epochAdvanced": ("advance",),
+    "heldDestination": ("reconstruct", "inspect"),
+    "ownerReviewed": ("authorize",), "completedMirror": ("complete",),
+    "isolatedServing": ("app", "proxy"),
+}
+
+
+def validate_isolated_recovery_jobs(jobs: object, steps: list) -> None:
+    _require(isinstance(jobs, dict) and set(jobs) <= set(RECOVERY_JOB_STAGES),
+             "Malformed isolated recovery job inventory.")
+    for role, job in jobs.items():
+        _require(isinstance(job, dict) and set(job) == {"containerId", "configSha256", "closed"}
+                 and type(job["closed"]) is bool and RECOVERY_JOB_STAGES[role] <= len(steps),
+                 "Malformed retained isolated recovery effect.")
+        _safe_sha(job["containerId"], "retained recovery CID")
+        _safe_sha(job["configSha256"], "retained recovery configuration")
+    _require(len({job["containerId"] for job in jobs.values()}) == len(jobs),
+             "Isolated recovery job identities are aliased.")
+    for step in steps:
+        for role in RECOVERY_STAGE_JOBS.get(step["name"], ()):
+            _require(role in jobs and (jobs[role]["closed"] or role in ("app", "proxy")),
+                     "Verified recovery step has no exact retained/closed job.")
+    if len(steps) == len(RECOVERY_PROOF_STEPS):
+        _require(all(job["closed"] for job in jobs.values()), "Isolated runtime closure is incomplete.")
+
+
+def validate_isolated_recovery_runtime(runtime: object) -> None:
+    _require(isinstance(runtime, dict) and set(runtime) == {
+        "networkId", "proxyConfigSha256", "syntheticProvider"}, "Exact isolated runtime binding required.")
+    _safe_sha(runtime["networkId"], "isolated network")
+    _safe_sha(runtime["proxyConfigSha256"], "isolated proxy config")
+    provider = runtime["syntheticProvider"]
+    _require(provider is None or (isinstance(provider, dict) and set(provider) == {
+        "syntheticProviderName", "syntheticProviderId", "syntheticNetworkName", "syntheticNetworkId"}),
+        "Malformed isolated proof provider binding.")
+    if provider is not None:
+        for key in ("syntheticProviderId", "syntheticNetworkId"):
+            _safe_sha(provider[key], key)
+        for key in ("syntheticProviderName", "syntheticNetworkName"):
+            _require(isinstance(provider[key], str) and re.fullmatch(r"[a-z0-9][a-z0-9_.-]{1,127}",provider[key]),
+                     "Malformed isolated proof provider name.")
+
+
+def validate_isolated_recovery_intent(intent: object, *, scope: dict, release: dict) -> None:
+    _require(isinstance(intent, dict) and set(intent) == {
+        "schemaVersion", "sourceScopeSha256", "sourceCustodySha256", "backupId",
+        "backupInventorySha256", "schemaSha256", "sourceMaterialSha256", "destinationStoreId",
+        "destinationEnvironment", "destinationOrigin", "authorityUid", "authorityGid",
+        "policyBinding", "policyVersion", "imageConfigIdSha256", "sourceSpecSha256"}
+        and type(intent["schemaVersion"]) is int and intent["schemaVersion"] == 1,
+        "Exact isolated recovery proof intent required.")
+    for field in ("backupId", "destinationStoreId"):
+        _require(isinstance(intent[field], str) and re.fullmatch(r"[0-9a-f]{32}", intent[field])
+                 and intent[field] != "0"*32, "Exact recovery backup and fresh destination IDs required.")
+    for field in ("sourceScopeSha256", "sourceCustodySha256", "backupInventorySha256", "schemaSha256",
+                  "sourceMaterialSha256", "imageConfigIdSha256", "sourceSpecSha256"):
+        _safe_sha(intent[field], field)
+    _require(intent["imageConfigIdSha256"] == release["imageConfigIdSha256"]
+             and intent["sourceSpecSha256"] == release["specSha256"]
+             and intent["destinationStoreId"] != scope["storeId"]
+             and _safe_slug(intent["destinationEnvironment"], "isolated environment") != scope["environment"]
+             and _canonical_origin(intent["destinationOrigin"]) != scope["publicOrigin"],
+             "Isolated proof must preserve the source image and use a distinct store/environment/origin.")
+    _require(type(intent["authorityUid"]) is int and type(intent["authorityGid"]) is int
+             and 0 < intent["authorityUid"] <= 2147483647 and 0 < intent["authorityGid"] <= 2147483647
+             and str(intent["authorityUid"]) != release["runtimeUid"]
+             and str(intent["authorityGid"]) != release["runtimeGid"],
+             "Independent nonroot recovery authority identity required.")
+    _require(isinstance(intent["policyBinding"], str) and
+             re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", intent["policyBinding"])
+             and intent["policyBinding"] != "00000000-0000-0000-0000-000000000000"
+             and type(intent["policyVersion"]) is int and intent["policyVersion"] >= 1,
+             "Exact reviewed application policy required.")
+
+
+def validate_isolated_recovery_steps(steps: object) -> None:
+    _require(isinstance(steps, list) and len(steps) <= len(RECOVERY_PROOF_STEPS),
+             "Malformed isolated recovery progress.")
+    for index, step in enumerate(steps):
+        _require(isinstance(step, dict) and set(step) == {"name", "sha256"}
+                 and step["name"] == RECOVERY_PROOF_STEPS[index],
+                 "Isolated recovery progress must be exact and ordered.")
+        _safe_sha(step["sha256"], "recovery observation")
 
 
 def _scope_hash(scope: dict[str, str]) -> str:
@@ -150,6 +402,7 @@ class RemoteAuthOwnerState:
         image_config_id_sha256: str,
         runtime_uid: int,
         runtime_gid: int,
+        production_binding: dict[str, str] | None = None,
         protected_root: str | Path = PROTECTED_ROOT,
         owner_uid: int = 0,
         owner_gid: int = 0,
@@ -212,6 +465,12 @@ class RemoteAuthOwnerState:
             "controlRootPlanSha256": self.control_root_plan_sha256,
             "publicOrigin": self.public_origin,
         }
+        # Version 4 is a fresh Production-only owner. The topology projection
+        # is validated by the protected transport; durable scope binds it here.
+        self.production = production_binding is not None
+        if self.production:
+            _require(self.environment != "disposable", "Disposable is not a Production environment.")
+            self.scope.update(schemaVersion="2", **validate_production_binding(production_binding))
         self.release = {
             "specSha256": self.spec_sha256,
             "imageConfigIdSha256": self.image_config_id_sha256,
@@ -368,12 +627,14 @@ class RemoteAuthOwnerState:
                 raise RemoteAuthStateRefusal("Another Remote Auth lifecycle writer holds the owner lock.") from exc
             self._locked = True
             self._shared = shared
+            self._source_review_operation = None
             self._assert_current()
             yield self
             self._assert_current()
         finally:
             self._locked = False
             self._shared = False
+            self._source_review_operation = None
             if self._lock_fd >= 0:
                 try:
                     fcntl.flock(self._lock_fd, fcntl.LOCK_UN)
@@ -540,7 +801,7 @@ class RemoteAuthOwnerState:
             _require(len(raw) == marker_info.st_size, "Remote Auth reservation read was incomplete.")
             marker = json.loads(raw.decode("ascii"), object_pairs_hook=_unique_pairs)
             expected = {
-                "schemaVersion": 2,
+                "schemaVersion": 3 if self.production else 2,
                 "scopeSha256": _scope_hash(self.scope),
                 "ownerRepo": self.owner_repo,
                 "appSlug": self.app_slug,
@@ -598,7 +859,7 @@ class RemoteAuthOwnerState:
             raise RemoteAuthStateRefusal("Could not durably reserve the Remote Auth app/environment.") from exc
 
         marker = {
-            "schemaVersion": 2,
+            "schemaVersion": 3 if self.production else 2,
             "scopeSha256": _scope_hash(self.scope),
             "ownerRepo": self.owner_repo,
             "appSlug": self.app_slug,
@@ -661,7 +922,7 @@ class RemoteAuthOwnerState:
         )
 
         state = {
-            "schemaVersion": 2,
+            "schemaVersion": 4 if self.production else 2,
             "scope": self.scope,
             "scopeSha256": _scope_hash(self.scope),
             "release": self.release,
@@ -672,6 +933,8 @@ class RemoteAuthOwnerState:
             "resourceIdentity": None,
             "lastResult": None,
         }
+        if self.production:
+            state["publicIngress"] = None
         self._write_state(state)
         return state
 
@@ -699,7 +962,10 @@ class RemoteAuthOwnerState:
         _require(len(set(roots.values())) == 2, "Remote Auth protected root observations must be distinct.")
         return roots
 
-    def begin(self, action: str) -> dict[str, object]:
+    def begin(self, action: str, *, public_plan: dict | None = None,
+              public_intent: dict | None = None,
+              connector_intent: dict | None = None,
+              recovery_intent: dict | None = None) -> dict[str, object]:
         self._assert_current()
         _require(not self._shared, "Remote Auth transition requires exclusive custody.")
         observed = self.inspect()
@@ -716,9 +982,260 @@ class RemoteAuthOwnerState:
         }
         # The intent and current committed state share one atomic durable record.
         # No host effect may start until this write and its parent fsync return.
+        if public_plan is not None:
+            from .remote_auth_public import ProtectedPublicPlan, new_public_record
+            _require(action == "prepare" and state["schemaVersion"] in (2, 4)
+                     and state.get("publicIngress") is None,
+                     "Public opt-in requires fresh preparation.")
+            plan = ProtectedPublicPlan.from_payload(public_plan)
+            plan.verify_candidate(self.scope)
+            if not self.production:
+                state["schemaVersion"] = 3
+            state["publicIngress"] = new_public_record(plan)
+        if action.startswith("public-"):
+            from .remote_auth_public import validate_public_intent
+            _require(state.get("publicIngress") is not None, "Protected public ingress was not prepared.")
+            validate_public_intent(public_intent, action, record=state["publicIngress"])
+            pending["publicIntent"] = public_intent
+            pending["publicSteps"] = []
+        else:
+            _require(public_intent is None, "Private transition cannot accept a public intent.")
+        if action == "connector-maintenance":
+            from .remote_auth_public import validate_connector_maintenance_intent
+            from .remote_auth_public_scope import owner_records
+            _require(self.production and state.get("publicIngress") is not None,
+                     "Connector maintenance requires a protected Production owner.")
+            validate_connector_maintenance_intent(connector_intent, record=state["publicIngress"],
+                                                  spec_sha256=state["release"]["specSha256"])
+            owners = owner_records(state["publicIngress"]["plan"]["scope"],
+                                   owner_root=self.owner_root, uid=self.owner_uid, gid=self.owner_gid)
+            _require(len(owners) == 1 and owners[0]["ownerSlot"] == self.root.name
+                     and owners[0]["pending"] is None and not owners[0]["interrupted"],
+                     "Connector maintenance requires exactly one closed protected owner.")
+            pending["connectorIntent"] = connector_intent
+        else:
+            _require(connector_intent is None, "Unexpected connector maintenance intent.")
+        if action == "recovery-source-review":
+            prior = state["lastResult"]["evidence"]
+            _require(not self.production and state.get("publicIngress") is None
+                     and isinstance(prior.get("backupId"), str)
+                     and re.fullmatch(r"[0-9a-f]{32}", prior["backupId"]) is not None
+                     and isinstance(prior.get("backupInventorySha256"), str)
+                     and HEX_RE.fullmatch(prior["backupInventorySha256"]) is not None,
+                     "Exact stopped private source backup required for recovery review.")
+        if action == "isolated-recovery-proof":
+            validate_isolated_recovery_intent(recovery_intent, scope=self.scope, release=self.release)
+            prior = state["lastResult"]["evidence"]
+            _require(prior.get("backupId") == recovery_intent["backupId"]
+                     and prior.get("backupInventorySha256") == recovery_intent["backupInventorySha256"]
+                     and prior.get("scopeIdentitySha256") == recovery_intent["sourceScopeSha256"]
+                     and (state.get("publicIngress") is None or
+                          state["publicIngress"]["exposure"] in ("unconfigured", "configured-closed")),
+                     "Exact committed closed source and reviewed backup required.")
+            pending["recoveryIntent"] = recovery_intent
+            pending["recoverySteps"] = []
+            pending["recoveryJobs"] = {}
+        else:
+            _require(recovery_intent is None, "Unexpected isolated recovery intent.")
         state["pending"] = pending
         self._write_state(state)
+        if action == "recovery-source-review":
+            self._source_review_operation = pending["operationId"]
         return pending
+
+    def record_isolated_recovery_runtime(self, operation_id: str, runtime: dict) -> None:
+        self._assert_current()
+        _require(not self._shared, "Isolated runtime attribution requires exclusive owner custody.")
+        observed = self.inspect()
+        pending = observed["pending"]
+        _require(observed["holdReasons"] == ["pending-operation"] and
+                 pending["operationId"] == operation_id and pending["action"] == "isolated-recovery-proof"
+                 and len(pending["recoverySteps"]) == 6 and "recoveryRuntime" not in pending,
+                 "Exact completed destination required before isolated runtime creation.")
+        validate_isolated_recovery_runtime(runtime)
+        _require(runtime["syntheticProvider"] is None or self.environment == "disposable",
+                 "Synthetic recovery provider is disposable-only.")
+        state = self._read_state()
+        state["pending"]["recoveryRuntime"] = runtime
+        self._write_state(state)
+
+    def record_isolated_recovery_job(self, operation_id: str, role: str, container_id: str,
+                                      config_sha256: str) -> None:
+        self._assert_current()
+        _require(not self._shared, "Isolated recovery job attribution requires exclusive owner custody.")
+        observed = self.inspect()
+        pending = observed["pending"]
+        _require(observed["holdReasons"] == ["pending-operation"] and
+                 pending["operationId"] == operation_id and pending["action"] == "isolated-recovery-proof",
+                 "Exact outstanding isolated recovery operation required.")
+        _require(role in RECOVERY_JOB_STAGES and RECOVERY_JOB_STAGES[role] == len(pending["recoverySteps"])
+                 and role not in pending["recoveryJobs"]
+                 and (role not in ("app","proxy") or "recoveryRuntime" in pending),
+                 "Recovery job is not in the exact next stage.")
+        state = self._read_state()
+        jobs = state["pending"]["recoveryJobs"]
+        jobs[role] = {"containerId": container_id, "configSha256": config_sha256, "closed": False}
+        validate_isolated_recovery_jobs(jobs, state["pending"]["recoverySteps"])
+        self._write_state(state)
+
+    def record_isolated_recovery_job_closed(self, operation_id: str, role: str,
+                                             container_id: str, config_sha256: str) -> None:
+        self._assert_current()
+        _require(not self._shared, "Isolated recovery job closure requires exclusive owner custody.")
+        observed = self.inspect()
+        pending = observed["pending"]
+        _require(observed["holdReasons"] == ["pending-operation"] and
+                 pending["operationId"] == operation_id and pending["action"] == "isolated-recovery-proof"
+                 and pending["recoveryJobs"].get(role) == {
+                     "containerId": container_id, "configSha256": config_sha256, "closed": False},
+                 "Recovery closure does not identify the exact retained effect.")
+        state = self._read_state()
+        state["pending"]["recoveryJobs"][role]["closed"] = True
+        self._write_state(state)
+
+    def record_isolated_recovery_step(self, operation_id: str, name: str, observation_sha256: str) -> None:
+        self._assert_current()
+        _require(not self._shared, "Recovery observation requires exclusive owner custody.")
+        observed = self.inspect()
+        pending = observed["pending"]
+        _require(observed["holdReasons"] == ["pending-operation"] and
+                 pending["operationId"] == operation_id and pending["action"] == "isolated-recovery-proof",
+                 "Exact outstanding isolated recovery proof required.")
+        state = self._read_state()
+        steps = state["pending"]["recoverySteps"]
+        if name == "isolatedServing":
+            _require("recoveryRuntime" in state["pending"] and
+                     all(role in state["pending"]["recoveryJobs"] and not state["pending"]["recoveryJobs"][role]["closed"]
+                         for role in ("app","proxy")), "Isolated serving must bind exact live proof resources.")
+        steps.append({"name": name, "sha256": observation_sha256})
+        validate_isolated_recovery_steps(steps)
+        validate_isolated_recovery_jobs(state["pending"]["recoveryJobs"], steps)
+        self._write_state(state)
+
+    def commit_isolated_recovery_proof(self, operation_id: str, *, source_material_sha256: str,
+                                       closed_proof_sha256: str) -> dict:
+        self._assert_current()
+        _require(not self._shared, "Recovery completion requires exclusive owner custody.")
+        observed = self.inspect()
+        pending = observed["pending"]
+        _require(observed["holdReasons"] == ["pending-operation"] and
+                 pending["operationId"] == operation_id and pending["action"] == "isolated-recovery-proof",
+                 "Exact outstanding isolated recovery proof required.")
+        steps = pending["recoverySteps"]
+        _require(len(steps) == len(RECOVERY_PROOF_STEPS)
+                 and steps[-1]["sha256"] == _safe_sha(closed_proof_sha256, "closed proof")
+                 and pending["recoveryIntent"]["sourceMaterialSha256"] ==
+                     _safe_sha(source_material_sha256, "unchanged source material"),
+                 "Isolated proof closure or original source preservation has not been established.")
+        state = self._read_state()
+        # Preserve the original source runtime evidence byte-for-byte. The
+        # result is a closed isolated proof, never permission to resume or
+        # replace source data, and is not a recovered-store admission.
+        state["lastResult"] = {**pending, "evidence": state["lastResult"]["evidence"]}
+        state["sequence"] = pending["sequence"]
+        state["pending"] = None
+        self._write_state(state)
+        return state
+
+    def begin_connector_maintenance(self, spec: dict, facts: dict) -> dict:
+        from .remote_auth_public import connector_maintenance_intent
+        self._assert_current()
+        observed = self.inspect()
+        _require(self.production and observed.get("publicIngress") is not None
+                 and observed["phase"] in ("stopped", "enrolled-stopped"),
+                 "Exact closed Production owner required for connector maintenance.")
+        intent = connector_maintenance_intent(spec, observed["publicIngress"], facts)
+        return self.begin("connector-maintenance", connector_intent=intent)
+
+    def record_connector_successor(self, operation_id: str, successor_spec: dict, facts: dict) -> dict:
+        from .remote_auth_public import connector_maintenance_result
+        self._assert_current()
+        _require(not self._shared, "Connector successor requires exclusive custody.")
+        observed = self.inspect()
+        pending = observed.get("pending")
+        _require(observed["holdReasons"] == ["pending-operation"] and isinstance(pending, dict)
+                 and pending["operationId"] == operation_id
+                 and pending["action"] == "connector-maintenance"
+                 and "connectorResult" not in pending,
+                 "Connector successor does not match outstanding intent.")
+        result = connector_maintenance_result(pending["connectorIntent"], successor_spec, facts)
+        state = self._read_state()
+        state["pending"]["connectorResult"] = result
+        self._write_state(state)
+        return result
+
+    def commit_connector_maintenance(self, operation_id: str, successor_spec: dict, facts: dict) -> dict:
+        from .remote_auth_public import connector_maintenance_result, validate_public_record
+        self._assert_current()
+        _require(not self._shared, "Connector commit requires exclusive custody.")
+        observed = self.inspect()
+        pending = observed.get("pending")
+        _require(observed["holdReasons"] == ["pending-operation"] and isinstance(pending, dict)
+                 and pending["operationId"] == operation_id
+                 and pending["action"] == "connector-maintenance" and "connectorResult" in pending,
+                 "Exact durably attributed connector successor required.")
+        result = connector_maintenance_result(pending["connectorIntent"], successor_spec, facts)
+        _require(result == pending["connectorResult"], "Connector successor changed before commit.")
+        state = self._read_state()
+        updated = {**state["publicIngress"], "plan": result["newPlan"]}
+        validate_public_record(updated, self.scope)
+        # Keep exact private runtime and enrollment evidence. Only the
+        # public plan's connector identity and full spec hash advance.
+        state["release"] = {**state["release"], "specSha256": result["newSpecSha256"]}
+        state["publicIngress"] = updated
+        state["lastResult"] = {**pending, "evidence": state["lastResult"]["evidence"]}
+        state["sequence"] = pending["sequence"]
+        state["pending"] = None
+        self._write_state(state)
+        self.spec_sha256 = result["newSpecSha256"]
+        self.release = state["release"]
+        return state
+
+    def reconstruct_connector_successor(self, operation_id: str, old_spec: dict,
+                                        facts: dict) -> tuple[dict, dict]:
+        """Read-only reconstruction from the exact last committed delta.
+
+        The caller holds ordered host/owner locks and must independently prove
+        current connector/closed runtime/provider custody. No retry, adoption,
+        journal mutation, or general old-plan compatibility is granted.
+        """
+        from .remote_auth_public import digest, connector_maintenance_result
+        self._assert_current()
+        self._verify_reservation()
+        _require(self.production and digest(old_spec) == self.spec_sha256,
+                 "Exact original Production specification required for reconstruction.")
+        raw = self._read_state()
+        last = raw.get("lastResult")
+        _require(raw.get("pending") is None and isinstance(last, dict)
+                 and last.get("action") == "connector-maintenance"
+                 and last.get("operationId") == operation_id
+                 and raw.get("phase") in ("stopped", "enrolled-stopped"),
+                 "Exact last committed closed connector operation required.")
+        intent = last.get("connectorIntent")
+        result = last.get("connectorResult")
+        _require(isinstance(intent, dict) and isinstance(result, dict)
+                 and intent.get("oldSpecSha256") == self.spec_sha256
+                 and intent.get("oldPlan") == old_spec.get("publicIngress")
+                 and intent.get("facts") == facts,
+                 "Original connector intent does not match reconstruction review.")
+        successor = {**old_spec, "publicIngress": result["newPlan"]}
+        _require(connector_maintenance_result(intent, successor, facts) == result,
+                 "Committed successor differs from exact reviewed delta.")
+        new_release = {**self.release, "specSha256": result["newSpecSha256"]}
+        _require(raw.get("release") == new_release,
+                 "Committed connector release has unrelated changes.")
+        old_release, old_sha = self.release, self.spec_sha256
+        try:
+            # In-memory expected identity only. Full standard inspect still
+            # verifies scope/reservation/transition/marker/evidence and HOLD.
+            self.release = new_release
+            self.spec_sha256 = result["newSpecSha256"]
+            observed = self.inspect()
+            _require(not observed["holdReasons"] and observed["lastResult"] == last,
+                     "Committed connector reconstruction is held or uncertain.")
+            return successor, observed
+        finally:
+            self.release, self.spec_sha256 = old_release, old_sha
 
     @staticmethod
     def _validate_effects(effects: object) -> None:
@@ -728,10 +1245,11 @@ class RemoteAuthOwnerState:
                  "Remote Auth effect identity record is malformed.")
         for key, value in effects.items():
             _require(isinstance(key, str) and isinstance(value, str) and (
-                (re.fullmatch(r"(?:app|caddy|job(?:Chown|Init|Arm|Enroll|Rotate))(?:ContainerId|ConfigSha256)", key)
+                (re.fullmatch(r"(?:app|caddy|job(?:Chown|Init|Arm|Enroll|Rotate|Backup|SourceReview))(?:ContainerId|ConfigSha256)", key)
                  is not None and HEX_RE.fullmatch(value) is not None)
-                or (key in ("networkId", "proxyConfigSha256") and HEX_RE.fullmatch(value) is not None)
-                or (re.fullmatch(r"job(?:Chown|Init|Arm|Enroll|Rotate)Closed", key) is not None
+                or (key in ("networkId", "proxyConfigSha256", "publicScopeRootSha256",
+                               "publicSocketRootSha256") and HEX_RE.fullmatch(value) is not None)
+                or (re.fullmatch(r"job(?:Chown|Init|Arm|Enroll|Rotate|Backup|SourceReview)Closed", key) is not None
                     and value == "yes")),
                 "Remote Auth effect identity record is malformed.")
 
@@ -744,21 +1262,120 @@ class RemoteAuthOwnerState:
                  "Remote Auth effect does not match the outstanding intent.")
         state = self._read_state()
         pending = state["pending"]
+        _require(pending["action"] not in ("connector-maintenance", "isolated-recovery-proof"),
+                 "Special custody transition requires its exact typed record.")
         prior = pending.get("effects", {})
+        if pending["action"] == "recovery-source-review":
+            _require(self._source_review_operation == operation_id,
+                     "Source review attribution requires the original lock holder.")
+        _require(all(key.startswith("jobSourceReview") == (pending["action"] == "recovery-source-review")
+                     for key in effects), "Source-review effects require exact review intent.")
         self._validate_effects(effects)
         _require(not set(prior).intersection(effects),
                  "Remote Auth effect identity cannot be overwritten.")
         merged = {**prior, **effects}
         self._validate_effects(merged)
-        for prefix in ("app", "caddy", "jobChown", "jobInit", "jobArm", "jobEnroll", "jobRotate"):
+        for prefix in ("app", "caddy", "jobChown", "jobInit", "jobArm", "jobEnroll", "jobRotate", "jobBackup", "jobSourceReview"):
             _require((prefix + "ContainerId" in merged) == (prefix + "ConfigSha256" in merged)
                      and (prefix + "Closed" not in merged or prefix + "ContainerId" in merged),
                      "Remote Auth effect identity or closure is incomplete.")
         pending["effects"] = merged
         self._write_state(state)
 
+    def finish_source_review(self, operation_id: str) -> None:
+        # This is only the successful, same-holder finalization of an
+        # observation, not a general cancellation/recovery API. The driver
+        # has verified exact clean job exit, removal and unchanged source
+        # custody under the same locks. No lifecycle receipt is replaced.
+        self._assert_current()
+        _require(not self._shared and self._source_review_operation == operation_id,
+                 "Source review completion requires its original exclusive lock holder.")
+        observed = self.inspect()
+        pending = observed.get("pending")
+        _require(observed["holdReasons"] == ["pending-operation"]
+                 and isinstance(pending, dict) and pending["action"] == "recovery-source-review"
+                 and pending["operationId"] == operation_id
+                 and set(pending.get("effects", {})) == {
+                     "jobSourceReviewContainerId", "jobSourceReviewConfigSha256", "jobSourceReviewClosed"}
+                 and pending["effects"]["jobSourceReviewClosed"] == "yes",
+                 "Exact clean attributed source review closure required.")
+        state = self._read_state()
+        state["pending"] = None
+        self._write_state(state)
+        self._source_review_operation = None
+
+    def record_public_step(self, operation_id: str, name: str, observation_sha256: str) -> None:
+        from .remote_auth_public import validate_public_steps
+        self._assert_current()
+        _require(not self._shared, "Public step recording requires exclusive custody.")
+        observed = self.inspect()
+        _require(observed["holdReasons"] == ["pending-operation"] and
+                 observed["pending"]["operationId"] == operation_id and
+                 "publicIntent" in observed["pending"],
+                 "Public step does not match the outstanding intent.")
+        state = self._read_state()
+        pending = state["pending"]
+        _require("publicRollback" not in pending, "Interrupted rollback cannot resume the original operation.")
+        _require(not (pending["action"] == "public-activate" and name in
+                      ("reloadIntent", "reloadVerified")) or "publicBinding" in pending,
+                 "Exact provider binding must be durable before public reload.")
+        steps = pending["publicSteps"] + [{"name": name, "sha256": observation_sha256}]
+        validate_public_steps(steps, pending["action"], pending["publicIntent"])
+        pending["publicSteps"] = steps
+        self._write_state(state)
+
+    def record_public_binding(self, operation_id: str, binding: dict) -> None:
+        from .remote_auth_public import validate_provider_binding, PUBLIC_STEPS
+        self._assert_current()
+        _require(not self._shared, "Public binding recording requires exclusive custody.")
+        observed = self.inspect()
+        pending = observed["pending"]
+        _require(observed["holdReasons"] == ["pending-operation"] and
+                 pending["operationId"] == operation_id and pending["action"] == "public-activate"
+                 and "publicBinding" not in pending and "publicRollback" not in pending and
+                 [step["name"] for step in pending["publicSteps"]] ==
+                 list(PUBLIC_STEPS["public-activate"][:4]),
+                 "Exact completed provider steps required before durable binding.")
+        validate_provider_binding(binding)
+        state = self._read_state()
+        state["pending"]["publicBinding"] = dict(binding)
+        self._write_state(state)
+
+
+    def begin_public_rollback(self, operation_id: str, delta: dict) -> None:
+        from .remote_auth_public import validate_public_rollback
+        self._assert_current()
+        _require(not self._shared, "Protected rollback requires exclusive custody.")
+        observed = self.inspect()
+        pending = observed["pending"]
+        _require(observed["holdReasons"] == ["pending-operation"] and
+                 pending["operationId"] == operation_id and "publicIntent" in pending and
+                 "publicRollback" not in pending, "Exact pending operation permits at most one rollback.")
+        rollback = {"delta": delta, "steps": []}
+        validate_public_rollback(pending, rollback)
+        state = self._read_state()
+        state["pending"]["publicRollback"] = rollback
+        self._write_state(state)
+
+    def record_public_rollback_step(self, operation_id: str, name: str, sha256: str) -> None:
+        from .remote_auth_public import validate_public_rollback
+        self._assert_current()
+        _require(not self._shared, "Protected rollback requires exclusive custody.")
+        observed = self.inspect()
+        pending = observed["pending"]
+        _require(observed["holdReasons"] == ["pending-operation"] and
+                 pending["operationId"] == operation_id and "publicRollback" in pending,
+                 "Rollback step differs from the exact pending operation.")
+        rollback = pending["publicRollback"]
+        updated = {**rollback, "steps": rollback["steps"] + [{"name": name, "sha256": sha256}]}
+        validate_public_rollback(pending, updated)
+        state = self._read_state()
+        state["pending"]["publicRollback"] = updated
+        self._write_state(state)
+
     def complete(
         self, operation_id: str, *, identity: dict[str, str], evidence: dict[str, str],
+        public_update: dict | None = None,
     ) -> dict[str, object]:
         self._assert_current()
         _require(not self._shared, "Remote Auth transition requires exclusive custody.")
@@ -771,8 +1388,11 @@ class RemoteAuthOwnerState:
         )
         state = self._read_state()
         pending = state["pending"]
+        _require("publicRollback" not in pending, "Rollback retains HOLD; original operation cannot complete.")
+        _require(pending["action"] not in ("connector-maintenance", "isolated-recovery-proof", "recovery-source-review"),
+                 "Special custody transition requires its exact atomic commit.")
         effects = pending.get("effects", {})
-        for prefix in ("jobChown", "jobInit", "jobArm", "jobEnroll", "jobRotate"):
+        for prefix in ("jobChown", "jobInit", "jobArm", "jobEnroll", "jobRotate", "jobBackup", "jobSourceReview"):
             _require(prefix + "ContainerId" not in effects or effects.get(prefix + "Closed") == "yes",
                      "Protected one-shot closure has not been verified.")
         _require(identity == self._expected_identity(), "Remote Auth target, daemon or spec identity drifted.")
@@ -782,6 +1402,17 @@ class RemoteAuthOwnerState:
             state["resourceIdentity"] = roots
         else:
             _require(state["resourceIdentity"] == roots, "Remote Auth protected root identity drifted.")
+        if state.get("publicIngress") is not None:
+            from .remote_auth_public import validate_public_completion
+            previous = state["publicIngress"]
+            updated = previous if public_update is None else public_update
+            validate_public_completion(previous, updated, pending, self.scope)
+            if pending["action"].startswith("public-"):
+                _require(evidence == state["lastResult"]["evidence"],
+                         "Public-only operation cannot replace private runtime evidence.")
+            state["publicIngress"] = updated
+        else:
+            _require(public_update is None, "Private-only state cannot adopt public ingress.")
         # One atomic replacement commits the result, advances the phase, and
         # clears the intent. Historical receipts are not an admission input.
         state["lastResult"] = {**pending, "evidence": evidence}
@@ -794,7 +1425,8 @@ class RemoteAuthOwnerState:
     def _validate_transition(self, record: object, *, sequence: int) -> None:
         _require(isinstance(record, dict), "Remote Auth transition is missing.")
         _require(
-            set(record) - {"effects", "evidence"} ==
+            set(record) - {"effects", "evidence", "publicIntent", "publicSteps", "publicBinding", "publicRollback",
+                           "connectorIntent", "connectorResult", "recoveryIntent", "recoverySteps", "recoveryJobs", "recoveryRuntime"} ==
                 {"operationId", "sequence", "action", "fromPhase", "toPhase"}
             and isinstance(record.get("operationId"), str)
             and re.fullmatch(r"[0-9a-f]{32}", record["operationId"]) is not None
@@ -805,15 +1437,75 @@ class RemoteAuthOwnerState:
         )
         if "effects" in record:
             self._validate_effects(record["effects"])
+            _require(all(key.startswith("jobSourceReview") == (record["action"] == "recovery-source-review")
+                         for key in record["effects"]), "Unexpected source-review effects.")
+        if record["action"] == "recovery-source-review":
+            _require(not self.production and "evidence" not in record,
+                     "Source review is only an outstanding private observation.")
+        if record["action"] == "connector-maintenance":
+            from .remote_auth_public import (validate_connector_maintenance_intent,
+                                             validate_connector_maintenance_result)
+            _require(self.production and "effects" not in record,
+                     "Invalid protected connector maintenance transition.")
+            validate_connector_maintenance_intent(record.get("connectorIntent"))
+            if "connectorResult" in record:
+                validate_connector_maintenance_result(record["connectorIntent"], record["connectorResult"])
+            else:
+                _require("evidence" not in record, "Committed connector result is missing.")
+        else:
+            _require("connectorIntent" not in record and "connectorResult" not in record,
+                     "Unexpected connector maintenance record.")
+        if record["action"] == "isolated-recovery-proof":
+            validate_isolated_recovery_intent(record.get("recoveryIntent"), scope=self.scope, release=self.release)
+            validate_isolated_recovery_steps(record.get("recoverySteps"))
+            validate_isolated_recovery_jobs(record.get("recoveryJobs"), record["recoverySteps"])
+            if "recoveryRuntime" in record:
+                validate_isolated_recovery_runtime(record["recoveryRuntime"])
+                _require(len(record["recoverySteps"]) >= 6 and
+                         (record["recoveryRuntime"]["syntheticProvider"] is None or self.environment == "disposable"),
+                         "Unexpected isolated runtime placement.")
+            else:
+                _require(len(record["recoverySteps"]) <= 6 and not any(
+                    role in record["recoveryJobs"] for role in ("app","proxy")),
+                    "Isolated serving has no exact runtime binding.")
+            _require("effects" not in record and ("evidence" not in record or
+                      len(record["recoverySteps"]) == len(RECOVERY_PROOF_STEPS)),
+                     "Incomplete isolated proof cannot be a committed result.")
+        else:
+            _require(not any(key in record for key in ("recoveryIntent", "recoverySteps", "recoveryJobs", "recoveryRuntime")),
+                     "Unexpected isolated recovery proof record.")
+        if record["action"].startswith("public-"):
+            from .remote_auth_public import validate_public_intent, validate_public_steps, validate_provider_binding
+            validate_public_intent(record.get("publicIntent"), record["action"])
+            validate_public_steps(record.get("publicSteps"), record["action"], record["publicIntent"])
+            if "publicBinding" in record:
+                _require(record["action"] == "public-activate" and len(record["publicSteps"]) >= 4,
+                         "Unexpected durable public provider binding.")
+                validate_provider_binding(record["publicBinding"])
+            elif record["action"] == "public-activate":
+                _require(len(record["publicSteps"]) <= 4,
+                         "Public reload has no durable provider binding.")
+            if "publicRollback" in record:
+                from .remote_auth_public import validate_public_rollback
+                _require("evidence" not in record, "Committed operation cannot contain pending rollback.")
+                validate_public_rollback(record, record["publicRollback"])
+        else:
+            _require("publicIntent" not in record and "publicSteps" not in record and
+                     "publicBinding" not in record and "publicRollback" not in record,
+                     "Private transition contains unexpected public effect evidence.")
 
     def inspect(self) -> dict[str, object]:
         self._assert_current()
         self._verify_reservation()
         state = self._read_state()
         _require(
-            set(state) == {"schemaVersion", "scope", "scopeSha256", "release", "storeId",
-                           "phase", "sequence", "pending", "resourceIdentity", "lastResult"}
-            and state["schemaVersion"] == 2
+            set(state) == ({"schemaVersion", "scope", "scopeSha256", "release", "storeId",
+                            "phase", "sequence", "pending", "resourceIdentity", "lastResult"}
+                           | ({"publicIngress"} if state.get("schemaVersion") in (3, 4) else set()))
+            and state["schemaVersion"] in ((4,) if self.production else (2, 3))
+            and (state["schemaVersion"] != 3 or isinstance(state["publicIngress"], dict))
+            and (state["schemaVersion"] != 4 or state["publicIngress"] is None
+                 or isinstance(state["publicIngress"], dict))
             and state["scope"] == self.scope and state["scopeSha256"] == _scope_hash(self.scope)
             and state["release"] == self.release and state["storeId"] == self.store_id
             and type(state["sequence"]) is int and state["sequence"] >= 0
@@ -844,8 +1536,44 @@ class RemoteAuthOwnerState:
             self._validate_transition(pending, sequence=sequence + 1)
             _require("evidence" not in pending and pending["fromPhase"] == state["phase"],
                      "Remote Auth pending phase is inconsistent.")
+            if pending["action"] == "isolated-recovery-proof":
+                prior = last["evidence"]
+                intent = pending["recoveryIntent"]
+                _require(prior.get("backupId") == intent["backupId"] and
+                         prior.get("backupInventorySha256") == intent["backupInventorySha256"] and
+                         prior.get("scopeIdentitySha256") == intent["sourceScopeSha256"],
+                         "Outstanding recovery proof differs from committed source backup.")
             hold_reasons.insert(0, "pending-operation")
+        public = {}
+        if state.get("publicIngress") is not None:
+            from .remote_auth_public import validate_public_record, validate_public_intent
+            binding = state["publicIngress"]
+            preparing = state["phase"] == "reserved" and pending is not None and pending["action"] == "prepare"
+            validate_public_record(binding, self.scope, preparing=preparing)
+            _require(state["phase"] == "serving" or binding["exposure"] != "open",
+                     "Public exposure outside committed serving phase.")
+            if pending is not None and pending["action"].startswith("public-"):
+                validate_public_intent(pending["publicIntent"], pending["action"], record=binding)
+            if pending is not None and pending["action"] == "connector-maintenance":
+                from .remote_auth_public import validate_connector_maintenance_intent
+                validate_connector_maintenance_intent(pending["connectorIntent"], record=binding,
+                                                      spec_sha256=state["release"]["specSha256"])
+            if last is not None and last["action"] == "connector-maintenance":
+                from .remote_auth_public import digest
+                result = last["connectorResult"]
+                intent = last["connectorIntent"]
+                _require(binding["plan"] == result["newPlan"] and
+                         state["release"]["specSha256"] == result["newSpecSha256"] and
+                         digest({**binding, "plan": intent["oldPlan"]}) == intent["closedRecordSha256"],
+                         "Committed connector maintenance identity changed.")
+            public["publicIngress"] = binding
+        else:
+            _require(not any(record is not None and (record["action"].startswith("public-")
+                             or record["action"] == "connector-maintenance")
+                             for record in (pending, last)),
+                     "Private-only state contains a public transition.")
         return {
+            **public,
             "phase": "HOLD" if hold_reasons else state["phase"],
             "committedPhase": state["phase"],
             "pending": pending,

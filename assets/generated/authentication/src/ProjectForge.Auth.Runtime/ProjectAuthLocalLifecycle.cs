@@ -1,4 +1,6 @@
 using System.Text;
+using System.Security.Cryptography;
+using System.Text.Json;
 using System.Runtime.InteropServices;
 using Microsoft.Win32.SafeHandles;
 using Microsoft.Extensions.Configuration;
@@ -21,6 +23,7 @@ public sealed class ProjectAuthLocalLifecycle : IDisposable
     private readonly SafeFileHandle? _administratorLease;
     private readonly IConfiguration _config;
     private readonly ProjectAuthRemoteScope? _remoteScope;
+    private readonly ProjectAuthRecoveredAdmission? _recovered;
     private readonly Uri _origin;
     private readonly ProjectAuthRecoveryAdmission.Inode _dataIdentity, _controlIdentity, _fenceIdentity;
     private ProjectAuthRecoveryAdmission.Inode? _dbIdentity, _keysIdentity, _proofIdentity, _adminIdentity;
@@ -141,8 +144,14 @@ public sealed class ProjectAuthLocalLifecycle : IDisposable
     }
 
     private ProjectAuthLocalLifecycle(IConfiguration config, bool fresh, bool administrator = false,
-        bool protectedSetup = false, ProjectAuthRemoteScope? remoteScope = null)
+        bool protectedSetup = false, ProjectAuthRemoteScope? remoteScope = null,
+        bool inspectHeldRecovery = false, ProjectAuthRecoveredAdmission? recovered = null)
     {
+        if (recovered is not null && (fresh || administrator || inspectHeldRecovery || remoteScope is null))
+            throw new InvalidOperationException("Recovered serving requires exact existing remote custody.");
+        _recovered = recovered;
+        if (inspectHeldRecovery && (fresh || administrator || remoteScope is null))
+            throw new InvalidOperationException("Held recovery inspection requires exact stopped remote custody.");
         if (!OperatingSystem.IsLinux() || IntPtr.Size != 8)
             throw new InvalidOperationException("Local Auth lifecycle requires the qualified Linux application runtime.");
         _config = config;
@@ -177,7 +186,8 @@ public sealed class ProjectAuthLocalLifecycle : IDisposable
             Within(_control, _data) || config[Prefix + "LocalKeyRingProof"] is not null ||
             (remoteScope is not null && config[Prefix + "LocalStoreId"] is not null) ||
             config.GetValue<bool>(Prefix + "Passkeys:Enabled") ||
-            config.GetSection(Prefix + "Recovery").GetChildren().Any())
+            config.GetSection(Prefix + "Recovery").GetChildren().Any() ||
+            (config[ProjectAuthIsolatedRecoveryCommand.ServingSelectionKey] is not null) != (_recovered is not null))
             throw new InvalidOperationException("Incompatible local data, independent proof or recovery configuration.");
         _dataIdentity = PrivateRoot(_data);
         _controlIdentity = PrivateRoot(_control);
@@ -229,7 +239,12 @@ public sealed class ProjectAuthLocalLifecycle : IDisposable
             {
                 if (administrator) ProveAdministratorCustody();
                 ProtectedSetup = ReadFence(Handle, _id, _remoteScope);
-                ValidateExisting(probeRecovery: !administrator);
+                if (inspectHeldRecovery)
+                {
+                    if (!ProtectedSetup) throw new InvalidOperationException("Protected held recovery required.");
+                    ValidateExistingMaterial();
+                }
+                else ValidateExisting(probeRecovery: !administrator);
             }
         }
         catch
@@ -258,7 +273,7 @@ public sealed class ProjectAuthLocalLifecycle : IDisposable
         }
     }
 
-    private void ValidateExisting(bool probeRecovery = true)
+    private void ValidateExistingMaterial()
     {
         if (PrivateRoot(_data) != _dataIdentity || PrivateRoot(_control) != _controlIdentity ||
             Owned(Path.Combine(_data, "runtime.lock"), false) != _fenceIdentity ||
@@ -285,6 +300,18 @@ public sealed class ProjectAuthLocalLifecycle : IDisposable
         // unexpected SQLite sidecar even during serving. A transient live
         // writer can be retried; no recovery/deletion is inferred from it.
         RefuseSidecars();
+    }
+
+    private void ValidateExisting(bool probeRecovery = true)
+    {
+        ValidateExistingMaterial();
+        if (_recovered is not null)
+        {
+            if (!ProtectedSetup) throw new InvalidOperationException("Recovered serving requires protected enrolled custody.");
+            _recovered.VerifyReadOnly();
+            RequireSetupScope(CurrentSetupScope());
+            return;
+        }
         if (probeRecovery && ProjectAuthRecoveryAdmission.FromConfiguration(_config, _db) is not null)
             throw new InvalidOperationException("Protected recovery is incompatible with local Auth lifecycle.");
         var protectedIdentity = _remoteScope is null
@@ -303,6 +330,32 @@ public sealed class ProjectAuthLocalLifecycle : IDisposable
     internal static ProjectAuthLocalLifecycle AcquireRemoteExisting(
         IConfiguration config, ProjectAuthRemoteScope scope) =>
         new(config, fresh: false, remoteScope: scope);
+
+    internal static ProjectAuthLocalLifecycle AcquireRecoveredExisting(IConfiguration config,
+        ProjectAuthRemoteScope scope, ProjectAuthRecoveredAdmission recovered) =>
+        new(config, fresh: false, remoteScope: scope, recovered: recovered);
+
+    internal ProjectAuthRecoveredAdmission? RecoveredAdmission => _recovered;
+
+    internal void VerifyRecoveredServing()
+    {
+        if (_recovered is null) return;
+        if (!HasLiveServingLease) throw new InvalidOperationException("Recovered runtime lifetime is closed.");
+        // Do not require absence of a transient legitimate SQLite journal
+        // while another request writes; the Auth Store checks the mirror
+        // within its own transaction.
+        if (PrivateRoot(_data) != _dataIdentity || PrivateRoot(_control) != _controlIdentity ||
+            Owned(Path.Combine(_data, "runtime.lock"), false) != _fenceIdentity ||
+            Owned(_db, false) != _dbIdentity || Owned(_proof, false) != _proofIdentity ||
+            Owned(Path.Combine(_control, "administrator.lock"), false) != _adminIdentity ||
+            PrivateRoot(_keys) != _keysIdentity)
+        {
+            _recovered.DenyPermanently();
+            throw new InvalidOperationException("Recovered runtime material identity changed.");
+        }
+        _recovered.VerifyExternal(requireAdmitted: true);
+        _recovered.VerifyReadOnly();
+    }
 
     private byte[] FenceBytes() => Encoding.UTF8.GetBytes(
         _remoteScope is not null
@@ -443,7 +496,10 @@ public sealed class ProjectAuthLocalLifecycle : IDisposable
     {
         RequireStoppedSetup(_scope);
         if (capture)
+        {
+            if (_recovered is not null) throw new InvalidOperationException("Recovered store cannot enroll or capture.");
             ValidateCaptureRegistration(_config);
+        }
         else
         {
             if (ProtectedSetup)
@@ -456,7 +512,7 @@ public sealed class ProjectAuthLocalLifecycle : IDisposable
             }
             if (_remoteScope is not null)
                 _ = ProjectAuthStore.OpenRemoteWithApplicationPolicy(_db, _remoteScope, policy
-                    ?? throw new InvalidOperationException("Remote Auth requires the exact enrolled policy."));
+                    ?? throw new InvalidOperationException("Remote Auth requires the exact enrolled policy."), _recovered);
             else if (policy is null)
                 _ = ProjectAuthStore.OpenExistingLocalStore(_db, _id);
             else
@@ -469,6 +525,7 @@ public sealed class ProjectAuthLocalLifecycle : IDisposable
             ProjectAuthRemoteKeyRing.VerifyExisting(_keys, _remoteScope, proof);
         Range(WriteLock, 1);
         Range(ReadLock, 0);
+        _recovered?.Admit();
         _serving = true;
     }
 
@@ -614,8 +671,434 @@ public sealed class ProjectAuthLocalLifecycle : IDisposable
     // authorization. Keep it on a separate bound private mount. The caller's
     // host transition must observe that mount and retain exclusive custody.
     internal ProjectAuthRemoteKeyMaintenanceResult BackupAndRotateRemoteKeys(
+        IConfiguration config, ProjectAuthApplicationPolicy policy, Action<SqliteConnection> inspectBackup) =>
+        BackupRemoteKeys(config, policy, inspectBackup, rotate: true, out _);
+
+    internal ProjectAuthRemoteBackupResult BackupRemote(
         IConfiguration config, ProjectAuthApplicationPolicy policy, Action<SqliteConnection> inspectBackup)
     {
+        var result = BackupRemoteKeys(config, policy, inspectBackup, rotate: false, out var inventory);
+        return new(result.BackupId, result.ScopeIdentitySha256, result.EarliestExpiry,
+            result.KeyCount, inventory!);
+    }
+
+    // Read-only verification of a specifically reviewed stopped backup. The
+    // expected digest is supplied from outside the copied roots. Success is
+    // artifact evidence only: it never grants restore or serving admission.
+    internal void VerifyReviewedRemoteBackup(IConfiguration config, ProjectAuthApplicationPolicy policy,
+        string backupId, string expectedInventorySha256, Action<SqliteConnection> inspectBackup)
+    {
+        if (!OperatingSystem.IsLinux()) throw new InvalidOperationException("Linux required.");
+        if (_remoteScope is null || !ProtectedSetup ||
+            !Guid.TryParseExact(backupId, "N", out var id) || id == Guid.Empty ||
+            backupId != id.ToString("N") || expectedInventorySha256 is null ||
+            expectedInventorySha256.Length != 64 ||
+            expectedInventorySha256.Any(c => c is not (>= '0' and <= '9' or >= 'a' and <= 'f')))
+            throw new InvalidOperationException("Exact reviewed protected remote backup identity required.");
+        ArgumentNullException.ThrowIfNull(policy);
+        ArgumentNullException.ThrowIfNull(inspectBackup);
+        RequireStoppedSetup(SetupScope.FromRemote(config, _remoteScope));
+        using var administratorFence = ProjectAuthLocalAdministrator.AcquireRemoteMaintenanceFence(config, _remoteScope);
+        ProjectAuthLocalAdministrator.CreateRemote(config, _remoteScope).VerifyCompletedSetup(policy);
+        var root = Absolute(config[Prefix + "Remote:MaintenanceBackupRoot"]);
+        var setupPath = Path.Combine(_control, "enrollment-setup.json");
+        var setupIdentity = Owned(setupPath, false);
+        var setupBytes = File.ReadAllBytes(setupPath);
+        VerifyReviewedBackupArtifact(root, _remoteScope, backupId, expectedInventorySha256, policy,
+            inspectBackup, setupBytes);
+        if (Owned(setupPath, false) != setupIdentity || !File.ReadAllBytes(setupPath).SequenceEqual(setupBytes))
+            throw new InvalidOperationException("Source enrollment setup changed during backup verification.");
+        RequireStoppedSetup(_scope);
+    }
+
+    // Shared read-only artifact verifier. A destination recovery job has only
+    // the selected backup mounted, not the original data/control or key roots.
+    private void VerifyReviewedBackupArtifact(string root, ProjectAuthRemoteScope source,
+        string backupId, string expectedInventorySha256, ProjectAuthApplicationPolicy policy,
+        Action<SqliteConnection> inspectBackup, byte[]? expectedSourceSetup = null,
+        Action<string, string, byte[]>? verifiedCopy = null)
+    {
+        if (!Guid.TryParseExact(backupId, "N", out var id) || id == Guid.Empty ||
+            backupId != id.ToString("N") || expectedInventorySha256 is null ||
+            expectedInventorySha256.Length != 64 ||
+            expectedInventorySha256.Any(c => c is not (>= '0' and <= '9' or >= 'a' and <= 'f')))
+            throw new InvalidOperationException("Exact reviewed backup identity required.");
+        if (Within(root, _data) || Within(_data, root) || Within(root, _control) || Within(_control, root))
+            throw new InvalidOperationException("Independent private maintenance backup root required.");
+        var rootIdentity = PrivateRoot(root);
+        if (rootIdentity == _dataIdentity || rootIdentity == _controlIdentity)
+            throw new InvalidOperationException("Maintenance backup aliases protected storage.");
+        var backup = Path.Combine(root, backupId);
+        var backupIdentity = PrivateRoot(backup);
+        var keys = Path.Combine(backup, "keys");
+        var keyIdentity = PrivateRoot(keys);
+        var required = new[] { "project.sqlite", "keyring.proof", "runtime.lock",
+            "administrator.lock", "enrollment-setup.json" };
+        var rootEntries = required.Concat(new[] { "keys", "inventory.json", "complete" })
+            .OrderBy(name => name, StringComparer.Ordinal).ToArray();
+
+        string[] Entries(string directory) => Directory.EnumerateFileSystemEntries(directory)
+            .Select(path => Path.GetFileName(path)!).OrderBy(name => name, StringComparer.Ordinal).ToArray();
+        void RequireRootEntries()
+        {
+            if (PrivateRoot(root) != rootIdentity || PrivateRoot(backup) != backupIdentity ||
+                PrivateRoot(keys) != keyIdentity || !Entries(backup).SequenceEqual(rootEntries))
+                throw new InvalidOperationException("Reviewed backup root or exact inventory changed.");
+        }
+        T ReadBound<T>(string path, Func<FileStream, T> read)
+        {
+            var before = Owned(path, directory: false);
+            using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+            if (ProjectAuthRecoveryAdmission.ReadIdentity(
+                    stream.SafeFileHandle.DangerousGetHandle().ToInt32(), "", 0x1000) != before)
+                throw new InvalidOperationException("Reviewed backup file identity changed.");
+            var value = read(stream);
+            if (Owned(path, directory: false) != before)
+                throw new InvalidOperationException("Reviewed backup file identity changed.");
+            return value;
+        }
+        byte[] Metadata(string path) => ReadBound(path, stream =>
+        {
+            if (stream.Length > 1024 * 1024)
+                throw new InvalidOperationException("Reviewed backup metadata exceeds the supported bound.");
+            var bytes = new byte[checked((int)stream.Length)];
+            stream.ReadExactly(bytes);
+            if (stream.ReadByte() != -1)
+                throw new InvalidOperationException("Reviewed backup metadata changed.");
+            return bytes;
+        });
+        string Hash(string path) => ReadBound(path,
+            stream => Convert.ToHexString(SHA256.HashData(stream)).ToLowerInvariant());
+        void ExactFields(JsonElement element, IEnumerable<string> names)
+        {
+            if (element.ValueKind != JsonValueKind.Object ||
+                !element.EnumerateObject().Select(field => field.Name)
+                    .OrderBy(name => name, StringComparer.Ordinal)
+                    .SequenceEqual(names.OrderBy(name => name, StringComparer.Ordinal)))
+                throw new InvalidOperationException("Reviewed backup inventory fields do not match.");
+        }
+
+        RequireRootEntries();
+        var keyNames = Entries(keys);
+        if (keyNames.Length == 0)
+            throw new InvalidOperationException("Reviewed backup has no keys.");
+        var inventoryPath = Path.Combine(backup, "inventory.json");
+        var inventoryBytes = Metadata(inventoryPath);
+        if (Convert.ToHexString(SHA256.HashData(inventoryBytes)).ToLowerInvariant() != expectedInventorySha256)
+            throw new InvalidOperationException("Reviewed backup inventory digest does not match.");
+        using var inventory = JsonDocument.Parse(inventoryBytes);
+        var record = inventory.RootElement;
+        ExactFields(record, new[] { "schemaVersion", "backupId", "sourceScopeSha256",
+            "storeId", "policyBinding", "policyVersion", "files" });
+        if (record.GetProperty("schemaVersion").GetInt32() != 1 ||
+            record.GetProperty("backupId").GetString() != backupId ||
+            record.GetProperty("sourceScopeSha256").GetString() != source.IdentitySha256 ||
+            record.GetProperty("storeId").GetString() != source.StoreId ||
+            record.GetProperty("policyBinding").GetGuid() != policy.BindingId ||
+            record.GetProperty("policyVersion").GetInt32() != policy.Version)
+            throw new InvalidOperationException("Reviewed backup scope or policy does not match.");
+        var files = record.GetProperty("files");
+        var expectedFiles = required.Concat(keyNames.Select(name => "keys/" + name)).ToArray();
+        ExactFields(files, expectedFiles);
+        var scopeMarker = Encoding.UTF8.GetBytes(source.IdentitySha256 + ":" + source.StoreId);
+        void VerifyBytes()
+        {
+            RequireRootEntries();
+            if (!Entries(keys).SequenceEqual(keyNames) || Hash(inventoryPath) != expectedInventorySha256 ||
+                !Metadata(Path.Combine(backup, "complete")).SequenceEqual(scopeMarker) ||
+                !Metadata(Path.Combine(backup, "runtime.lock")).SequenceEqual(
+                    Encoding.UTF8.GetBytes(ProjectAuthStore.ProtectedRemotePrefix +
+                        source.IdentitySha256 + ":" + source.StoreId)) ||
+                !Metadata(Path.Combine(backup, "administrator.lock")).SequenceEqual(scopeMarker) ||
+                (expectedSourceSetup is not null && !Metadata(Path.Combine(backup, "enrollment-setup.json"))
+                    .SequenceEqual(expectedSourceSetup)))
+                throw new InvalidOperationException("Reviewed backup custody evidence does not match.");
+            foreach (var relative in expectedFiles)
+                if (Hash(Path.Combine(backup, relative)) != files.GetProperty(relative).GetString())
+                    throw new InvalidOperationException("Reviewed backup file digest does not match.");
+        }
+        VerifyBytes();
+        var proof = ProjectAuthLocalKeyRing.ReadProofFile(Path.Combine(backup, "keyring.proof"));
+        ProjectAuthRemoteKeyRing.VerifyForMaintenance(keys, source, proof);
+        var database = Path.Combine(backup, "project.sqlite");
+        RefuseSidecars(database);
+        // Existing policy/identity validation uses a read-only SQLite handle.
+        _ = ProjectAuthStore.OpenRemoteWithApplicationPolicy(database, source, policy);
+        using (var copy = new SqliteConnection(new SqliteConnectionStringBuilder
+        {
+            DataSource = database, Mode = SqliteOpenMode.ReadOnly, Pooling = false,
+        }.ToString()))
+        {
+            copy.Open();
+            using var integrity = copy.CreateCommand();
+            integrity.CommandText = "PRAGMA integrity_check;";
+            if (integrity.ExecuteScalar() is not "ok")
+                throw new InvalidOperationException("Reviewed backup database integrity failed.");
+            using var credentials = copy.CreateCommand();
+            credentials.CommandText =
+                "SELECT COUNT(*) FROM main.sqlite_schema WHERE lower(name) GLOB 'passkey_*';";
+            if (Convert.ToInt64(credentials.ExecuteScalar()) != 0)
+                throw new InvalidOperationException("Passkey recovery is outside the reviewed backup scope.");
+            inspectBackup(copy);
+        }
+        RefuseSidecars(database);
+        VerifyBytes();
+        if (verifiedCopy is not null)
+        {
+            verifiedCopy(database, files.GetProperty("project.sqlite").GetString()!,
+                Metadata(Path.Combine(backup, "enrollment-setup.json")));
+            RefuseSidecars(database);
+            VerifyBytes();
+        }
+    }
+
+    /// <summary>
+    /// Fresh destination only, using a separately verified stopped-source backup.
+    /// The host must supply independent physical mounts and exact source-stop
+    /// evidence. This internal operation leaves external and database HOLDs;
+    /// it is not an admission, enrollment, or general restore command.
+    /// </summary>
+    internal static void ReconstructHeldIsolatedCopy(IConfiguration configuration, string backupRoot,
+        string sourceClientId, ProjectAuthApplicationPolicy policy,
+        ProjectAuthIsolatedRecoveryAuthority authority, ProjectAuthIsolatedRecoveryAuthority.Selection selected,
+        Action<SqliteConnection> inspectBackup, DateTimeOffset now)
+    {
+        if (!OperatingSystem.IsLinux()) throw new InvalidOperationException("Linux required.");
+        ArgumentNullException.ThrowIfNull(authority);
+        ArgumentNullException.ThrowIfNull(inspectBackup);
+        ArgumentNullException.ThrowIfNull(selected);
+        ProjectAuthStore.ValidateApplicationPolicy(policy);
+        var binding = selected.Binding;
+        var destination = ProjectAuthRemoteScope.FromConfiguration(configuration);
+        if (destination != binding.Destination || selected.PolicyBinding != policy.BindingId ||
+            selected.PolicyVersion != policy.Version || policy.RecoveryInvalidate is null ||
+            string.IsNullOrWhiteSpace(sourceClientId))
+            throw new InvalidOperationException("Exact reviewed destination and offline application policy required.");
+        var root = Absolute(backupRoot);
+        var data = Path.GetDirectoryName(Absolute(configuration[Prefix + "DbPath"]))!;
+        var control = Path.GetDirectoryName(Absolute(configuration[Prefix + "Remote:ProofFile"]))!;
+        authority.RequireDisjointRoots(root, data, control);
+        if (Within(root, data) || Within(data, root) || Within(root, control) || Within(control, root))
+            throw new InvalidOperationException("Backup and fresh destination roots must be separate.");
+
+        authority.WithAdvancedHold(selected, () =>
+        {
+            // Existing fresh initializer's custody constructor only: no
+            // bootstrap account, schema provisioning, or fresh enrollment.
+            using var lifecycle = new ProjectAuthLocalLifecycle(configuration, fresh: true,
+                protectedSetup: true, remoteScope: destination);
+            lifecycle.VerifyReviewedBackupArtifact(root, binding.Source, selected.BackupId,
+                binding.BackupInventorySha256, policy, inspectBackup,
+                verifiedCopy: (database, databaseDigest, setupBytes) =>
+                {
+                    if (!OperatingSystem.IsLinux()) throw new PlatformNotSupportedException("Linux required.");
+                    // Copy only verified DB bytes, never the source key ring,
+                    // proof, runtime fence, admin fence or setup as authority.
+                    var setup = ProjectAuthLocalAdministrator.ValidateReviewedRecoverySetup(
+                        setupBytes, binding.Source, sourceClientId, policy);
+                    var sourceIdentity = lifecycle.Owned(database, directory: false);
+                    using (var input = new FileStream(database, FileMode.Open, FileAccess.Read, FileShare.Read))
+                    {
+                        if (ProjectAuthRecoveryAdmission.ReadIdentity(
+                            input.SafeFileHandle.DangerousGetHandle().ToInt32(), "", 0x1000) != sourceIdentity)
+                            throw new InvalidOperationException("Reviewed backup DB identity changed.");
+                        using var output = new FileStream(lifecycle._db, new FileStreamOptions
+                        {
+                            Mode = FileMode.CreateNew, Access = FileAccess.Write, Share = FileShare.None,
+                            UnixCreateMode = PrivateFile
+                        });
+                        input.CopyTo(output);
+                        output.Flush(flushToDisk: true);
+                    }
+                    if (lifecycle.Owned(database, directory: false) != sourceIdentity)
+                        throw new InvalidOperationException("Reviewed backup DB changed during copy.");
+                    using (var copied = File.OpenRead(lifecycle._db))
+                        if (Convert.ToHexString(SHA256.HashData(copied)).ToLowerInvariant() != databaseDigest)
+                            throw new InvalidOperationException("Fresh destination DB does not match reviewed backup bytes.");
+                    lifecycle.RefuseSidecars();
+                    SyncDirectory(lifecycle._data);
+                    using (var db = new SqliteConnection(new SqliteConnectionStringBuilder
+                    {
+                        DataSource = lifecycle._db, Mode = SqliteOpenMode.ReadWrite, Pooling = false,
+                    }.ToString()))
+                    {
+                        db.Open();
+                        using var command = db.CreateCommand();
+                        command.CommandText = "PRAGMA journal_mode=DELETE;";
+                        if (command.ExecuteScalar() is not "delete")
+                            throw new InvalidOperationException("Recovery requires durable rollback journal mode.");
+                        command.CommandText = "PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;";
+                        command.ExecuteNonQuery();
+                        using var tx = db.BeginTransaction(deferred: false);
+                        ProjectAuthStore.CreateHeldRecoveryMirror(db, tx, policy, binding);
+                        ProjectAuthStore.InvalidateHeldIsolatedCopy(db, tx, policy, binding, now);
+                        tx.Commit();
+                    }
+                    lifecycle.RefuseSidecars();
+                    Directory.CreateDirectory(lifecycle._keys, PrivateDirectory);
+                    var proof = ProjectAuthRemoteKeyRing.InitializeFresh(lifecycle._keys, destination);
+                    WriteFresh(lifecycle._proof, Encoding.UTF8.GetBytes(proof));
+                    WriteFresh(Path.Combine(lifecycle._control, "administrator.lock"),
+                        Encoding.UTF8.GetBytes(destination.IdentitySha256 + ":" + destination.StoreId));
+                    ProjectAuthRemoteKeyRing.VerifyExisting(lifecycle._keys, destination, proof);
+                    ProjectAuthLocalAdministrator.CreateRemote(configuration, destination)
+                        .ReconstructReviewedCompletedSetup(setup, policy);
+                    _ = lifecycle.Owned(lifecycle._db, false);
+                    _ = lifecycle.Owned(lifecycle._proof, false);
+                    _ = lifecycle.PrivateRoot(lifecycle._keys);
+                    SyncDirectory(lifecycle._keys);
+                    SyncDirectory(lifecycle._data);
+                    SyncDirectory(lifecycle._control);
+                    // No normal ValidateExisting/AdmitServing: the v2 mirror
+                    // deliberately remains HELD. Partial work is never removed
+                    // or resumed as fresh.
+                });
+        });
+    }
+
+    // No caller-supplied success flag. Re-observe exact completed invalidation
+    // and custody under BOTH the external epoch fence and stopped destination
+    // lifecycle/admin fences. This digest is review evidence, not permission
+    // to serve, and does not clear or mutate either HOLD.
+    internal static string InspectHeldIsolatedCopy(IConfiguration configuration,
+        ProjectAuthApplicationPolicy policy, ProjectAuthIsolatedRecoveryAuthority authority,
+        ProjectAuthIsolatedRecoveryAuthority.Selection selected, Action<SqliteConnection> inspectRecovered,
+        string? reviewedCompletion = null)
+    {
+        ArgumentNullException.ThrowIfNull(authority);
+        ArgumentNullException.ThrowIfNull(inspectRecovered);
+        ProjectAuthStore.ValidateApplicationPolicy(policy);
+        var destination = ProjectAuthRemoteScope.FromConfiguration(configuration);
+        if (destination != selected.Binding.Destination || selected.PolicyBinding != policy.BindingId ||
+            selected.PolicyVersion != policy.Version || policy.RecoveryInvalidate is null)
+            throw new InvalidOperationException("Exact reviewed recovered destination required.");
+        authority.RequireDisjointRoots(Path.GetDirectoryName(Absolute(configuration[Prefix + "DbPath"]))!,
+            Path.GetDirectoryName(Absolute(configuration[Prefix + "Remote:ProofFile"]))!);
+        string? result = null;
+        void InspectAndOptionallyComplete()
+        {
+            using var lifecycle = new ProjectAuthLocalLifecycle(configuration, fresh: false,
+                remoteScope: destination, inspectHeldRecovery: true);
+            using var admin = ProjectAuthLocalAdministrator.AcquireRemoteMaintenanceFence(configuration, destination);
+            string[] Entries(string path) => Directory.EnumerateFileSystemEntries(path)
+                .Select(Path.GetFileName).OrderBy(name => name, StringComparer.Ordinal).Select(name => name!).ToArray();
+            string Identity(ProjectAuthRecoveryAdmission.Inode inode) =>
+                FormattableString.Invariant($"{inode.DeviceMajor}:{inode.DeviceMinor}:{inode.Number}:{inode.Uid}:{inode.Mode}:{inode.Nlink}");
+            string HashFile(string path)
+            {
+                var inode = lifecycle.Owned(path, false);
+                // The existing leases already hold these two exact files
+                // exclusively. Read their bound descriptors, not new opens.
+                if (path == Path.Combine(lifecycle._data, "runtime.lock") ||
+                    path == Path.Combine(lifecycle._control, "administrator.lock"))
+                {
+                    var handle = path == Path.Combine(lifecycle._data, "runtime.lock")
+                        ? lifecycle.Handle : admin.SafeFileHandle;
+                    var length = RandomAccess.GetLength(handle);
+                    if (length is < 1 or > 256 ||
+                        ProjectAuthRecoveryAdmission.ReadIdentity(handle.DangerousGetHandle().ToInt32(), "", 0x1000) != inode)
+                        throw new InvalidOperationException("Recovered fence identity differs.");
+                    var bytes = new byte[(int)length];
+                    if (RandomAccess.Read(handle, bytes, 0) != length || lifecycle.Owned(path, false) != inode)
+                        throw new InvalidOperationException("Recovered fence changed.");
+                    return Identity(inode) + ":" + Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant();
+                }
+                using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+                if (ProjectAuthRecoveryAdmission.ReadIdentity(
+                    stream.SafeFileHandle.DangerousGetHandle().ToInt32(), "", 0x1000) != inode)
+                    throw new InvalidOperationException("Recovered material substituted.");
+                var digest = Convert.ToHexString(SHA256.HashData(stream)).ToLowerInvariant();
+                if (lifecycle.Owned(path, false) != inode)
+                    throw new InvalidOperationException("Recovered material changed.");
+                return Identity(inode) + ":" + digest;
+            }
+
+            string Snapshot()
+            {
+                lifecycle.ValidateExistingMaterial();
+                lifecycle.RequireSetupScope(lifecycle.CurrentSetupScope());
+                if (!Entries(lifecycle._data).SequenceEqual(new[] { "keys", "project.sqlite", "runtime.lock" }) ||
+                    !Entries(lifecycle._control).SequenceEqual(new[] {
+                        "administrator.lock", "enrollment-setup.json", "keyring.proof" }))
+                    throw new InvalidOperationException("Recovered material inventory is incomplete or unexpected.");
+                ProjectAuthLocalAdministrator.CreateRemote(configuration, destination).VerifyCompletedSetup(policy);
+                var proof = ProjectAuthLocalKeyRing.ReadProofFile(lifecycle._proof);
+                ProjectAuthRemoteKeyRing.VerifyExisting(lifecycle._keys, destination, proof);
+                var keys = Entries(lifecycle._keys);
+                if (keys.Length != 1)
+                    throw new InvalidOperationException("Fresh recovered key inventory must contain one independent key.");
+                var files = new SortedDictionary<string, string>(StringComparer.Ordinal)
+                {
+                    ["dataRoot"] = Identity(lifecycle._dataIdentity),
+                    ["controlRoot"] = Identity(lifecycle._controlIdentity),
+                    ["keysRoot"] = Identity(lifecycle.PrivateRoot(lifecycle._keys)),
+                    ["database"] = HashFile(lifecycle._db),
+                    ["runtimeFence"] = HashFile(Path.Combine(lifecycle._data, "runtime.lock")),
+                    ["administratorFence"] = HashFile(Path.Combine(lifecycle._control, "administrator.lock")),
+                    ["setup"] = HashFile(Path.Combine(lifecycle._control, "enrollment-setup.json")),
+                    ["proof"] = HashFile(lifecycle._proof),
+                    ["keys/" + keys[0]] = HashFile(Path.Combine(lifecycle._keys, keys[0])),
+                };
+                return Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(new
+                {
+                    version = 1, operation = selected.Binding.OperationId,
+                    source = selected.Binding.Source.IdentitySha256, destination = destination.IdentitySha256,
+                    inventory = selected.Binding.BackupInventorySha256, schema = selected.Binding.SchemaSha256,
+                    epoch = selected.Binding.AdvancedEpoch, image = selected.ImageSha256,
+                    stopped = selected.StoppedCustodySha256, policy = policy.BindingId,
+                    policyVersion = policy.Version, files
+                }))).ToLowerInvariant();
+            }
+
+            var before = Snapshot();
+            using (var db = new SqliteConnection(new SqliteConnectionStringBuilder
+            {
+                DataSource = lifecycle._db, Mode = SqliteOpenMode.ReadOnly, Pooling = false
+            }.ToString()))
+            {
+                db.Open();
+                using (var tx = db.BeginTransaction(deferred: true))
+                {
+                    ProjectAuthStore.VerifyCompletedHeldRecovery(db, tx, policy, selected.Binding);
+                    tx.Commit();
+                }
+                inspectRecovered(db);
+            }
+            if (Snapshot() != before)
+                throw new InvalidOperationException("Recovered material changed during held inspection.");
+            if (reviewedCompletion is not null)
+            {
+                if (before != reviewedCompletion)
+                    throw new InvalidOperationException("Stopped recovered material differs from exact owner review.");
+                using var db = new SqliteConnection(new SqliteConnectionStringBuilder
+                {
+                    DataSource = lifecycle._db, Mode = SqliteOpenMode.ReadWrite, Pooling = false
+                }.ToString());
+                db.Open();
+                using var pragma = db.CreateCommand();
+                pragma.CommandText = "PRAGMA journal_mode=DELETE;";
+                if (pragma.ExecuteScalar() is not "delete")
+                    throw new InvalidOperationException("Recovery completion requires durable SQLite rollback journal.");
+                pragma.CommandText = "PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;";
+                pragma.ExecuteNonQuery();
+                using var tx = db.BeginTransaction(deferred: false);
+                ProjectAuthStore.CommitReviewedRecoveryMirror(db, tx, policy, selected.Binding, before);
+                tx.Commit();
+            }
+            result = before;
+        }
+        if (reviewedCompletion is null)
+            authority.WithAdvancedHold(selected, InspectAndOptionallyComplete);
+        else
+            authority.WithReviewedCompletion(selected, reviewedCompletion, InspectAndOptionallyComplete);
+        return result ?? throw new InvalidOperationException("Held recovery observation incomplete.");
+    }
+
+    private ProjectAuthRemoteKeyMaintenanceResult BackupRemoteKeys(
+        IConfiguration config, ProjectAuthApplicationPolicy policy, Action<SqliteConnection> inspectBackup,
+        bool rotate, out string? inventorySha256)
+    {
+        inventorySha256 = null;
         if (!OperatingSystem.IsLinux()) throw new InvalidOperationException("Linux required.");
         if (_remoteScope is null || !ProtectedSetup)
             throw new InvalidOperationException("Exact protected remote Auth maintenance is required.");
@@ -694,14 +1177,46 @@ public sealed class ProjectAuthLocalLifecycle : IDisposable
         if ((currentBackupIdentity with { Nlink = backupIdentity.Nlink }) != backupIdentity)
             throw new InvalidOperationException("Maintenance backup root changed.");
         SyncDirectory(keys);
+        // Backup-only adds an exact inventory for reviewed isolated recovery.
+        // This is artifact integrity evidence, not an admission or restore
+        // authorization receipt. Existing rotation sets stay compatible.
+        if (!rotate)
+        {
+            var entries = new SortedDictionary<string, string>(StringComparer.Ordinal);
+            foreach (var relative in new[] { "project.sqlite", "keyring.proof",
+                         "runtime.lock", "administrator.lock", "enrollment-setup.json" }
+                     .Concat(Directory.EnumerateFiles(keys).Select(file => "keys/" + Path.GetFileName(file))))
+            {
+                var file = Path.Combine(backup, relative);
+                var before = Owned(file, directory: false);
+                using var stream = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.Read);
+                if (ProjectAuthRecoveryAdmission.ReadIdentity(stream.SafeFileHandle.DangerousGetHandle().ToInt32(),
+                    "", 0x1000) != before)
+                    throw new InvalidOperationException("Remote backup inventory file identity changed.");
+                entries.Add(relative, Convert.ToHexString(SHA256.HashData(stream)).ToLowerInvariant());
+                if (Owned(file, directory: false) != before)
+                    throw new InvalidOperationException("Remote backup inventory file identity changed.");
+            }
+            var inventory = JsonSerializer.SerializeToUtf8Bytes(new
+            {
+                schemaVersion = 1, backupId, sourceScopeSha256 = _remoteScope.IdentitySha256,
+                storeId = _id, policyBinding = policy.BindingId, policyVersion = policy.Version,
+                files = entries,
+            });
+            WriteFresh(Path.Combine(backup, "inventory.json"), inventory);
+            inventorySha256 = Convert.ToHexString(SHA256.HashData(inventory)).ToLowerInvariant();
+            RequireStoppedSetup(_scope);
+        }
         SyncDirectory(backup);
         WriteFresh(Path.Combine(backup, "complete"),
             Encoding.UTF8.GetBytes(_remoteScope.IdentitySha256 + ":" + _id));
         SyncDirectory(backup);
         SyncDirectory(backupRoot);
-        var result = ProjectAuthRemoteKeyRing.RotateExisting(_keys, _remoteScope, _proof);
+        var result = rotate
+            ? ProjectAuthRemoteKeyRing.RotateExisting(_keys, _remoteScope, _proof)
+            : ProjectAuthRemoteKeyRing.Observe(_keys, _remoteScope, proof, maintenance: true);
         // Only the explicitly replaced proof inode may change in this lease.
-        _proofIdentity = Owned(_proof, directory: false);
+        if (rotate) _proofIdentity = Owned(_proof, directory: false);
         RequireStoppedSetup(_scope);
         return new ProjectAuthRemoteKeyMaintenanceResult(
             backupId, _remoteScope.IdentitySha256, result.EarliestExpiry, result.KeyCount);
@@ -711,5 +1226,6 @@ public sealed class ProjectAuthLocalLifecycle : IDisposable
     {
         _administratorLease?.Dispose();
         _lease?.Dispose();
+        _recovered?.Dispose();
     }
 }

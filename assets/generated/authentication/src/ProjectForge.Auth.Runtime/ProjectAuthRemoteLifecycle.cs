@@ -6,6 +6,11 @@ namespace ProjectForge.Auth.Runtime;
 public sealed record ProjectAuthRemoteKeyMaintenanceResult(
     string BackupId, string ScopeIdentitySha256, DateTimeOffset EarliestExpiry, int KeyCount);
 
+/// <summary>Verified stopped backup inventory; no rotation or recovery admission.</summary>
+public sealed record ProjectAuthRemoteBackupResult(
+    string BackupId, string ScopeIdentitySha256, DateTimeOffset EarliestExpiry,
+    int KeyCount, string InventorySha256);
+
 public sealed class ProjectAuthRemoteLifecycle : IDisposable
 {
     private readonly IConfiguration _configuration;
@@ -59,6 +64,22 @@ public sealed class ProjectAuthRemoteLifecycle : IDisposable
         return new ProjectAuthRemoteLifecycle(configuration, scope, lifecycle);
     }
 
+    /// <summary>Explicit recovered serving only, never a legacy or hold-only fallback.</summary>
+    public static ProjectAuthRemoteLifecycle AcquireRecovered(IConfiguration configuration,
+        ProjectAuthApplicationPolicy policy)
+    {
+        ArgumentNullException.ThrowIfNull(configuration);
+        ArgumentNullException.ThrowIfNull(policy);
+        var scope = ProjectAuthRemoteScope.FromConfiguration(configuration);
+        var admission = ProjectAuthIsolatedRecoveryCommand.AcquireServingAdmission(configuration, policy);
+        try
+        {
+            var lifecycle = ProjectAuthLocalLifecycle.AcquireRecoveredExisting(configuration, scope, admission);
+            return new ProjectAuthRemoteLifecycle(configuration, scope, lifecycle);
+        }
+        catch { admission.Dispose(); throw; }
+    }
+
     public void AdmitCapture()
     {
         RequireConfiguration(_configuration);
@@ -83,9 +104,31 @@ public sealed class ProjectAuthRemoteLifecycle : IDisposable
         Action<Microsoft.Data.Sqlite.SqliteConnection> inspectBackup)
     {
         RequireConfiguration(configuration);
-        if (_registered || _admittedMode != 0)
+        if (RecoveredAdmission is not null || _registered || _admittedMode != 0)
             throw new InvalidOperationException("Remote key maintenance requires an unregistered stopped lease.");
         return _lifecycle.BackupAndRotateRemoteKeys(configuration, policy, inspectBackup);
+    }
+
+    public ProjectAuthRemoteBackupResult Backup(
+        IConfiguration configuration, ProjectAuthApplicationPolicy policy,
+        Action<Microsoft.Data.Sqlite.SqliteConnection> inspectBackup)
+    {
+        RequireConfiguration(configuration);
+        if (RecoveredAdmission is not null || _registered || _admittedMode != 0)
+            throw new InvalidOperationException("Remote backup requires an unregistered stopped lease.");
+        return _lifecycle.BackupRemote(configuration, policy, inspectBackup);
+    }
+
+    /// <summary>Re-observe an exact externally reviewed backup under stopped custody.
+    /// This read-only check is not restore or serving authority.</summary>
+    public void VerifyReviewedBackup(IConfiguration configuration, ProjectAuthApplicationPolicy policy,
+        string backupId, string expectedInventorySha256,
+        Action<Microsoft.Data.Sqlite.SqliteConnection> inspectBackup)
+    {
+        RequireConfiguration(configuration);
+        if (RecoveredAdmission is not null || _registered || _admittedMode != 0)
+            throw new InvalidOperationException("Reviewed backup verification requires an unregistered stopped lease.");
+        _lifecycle.VerifyReviewedRemoteBackup(configuration, policy, backupId, expectedInventorySha256, inspectBackup);
     }
 
     /// <summary>
@@ -95,8 +138,25 @@ public sealed class ProjectAuthRemoteLifecycle : IDisposable
     /// </summary>
     public static bool RunOperatorCommand(string mode, IConfiguration configuration,
         ProjectAuthApplicationPolicy policy, ProjectAuthApplicationSchemaProvisioner provision,
-        Action<Microsoft.Data.Sqlite.SqliteConnection> inspectBackup)
+        Action<Microsoft.Data.Sqlite.SqliteConnection> inspectBackup) =>
+        RunOperatorCommand(mode, configuration, policy, provision, inspectBackup, null);
+
+    public static bool RunOperatorCommand(string mode, IConfiguration configuration,
+        ProjectAuthApplicationPolicy policy, ProjectAuthApplicationSchemaProvisioner provision,
+        Action<Microsoft.Data.Sqlite.SqliteConnection> inspectBackup,
+        Action<Microsoft.Data.Sqlite.SqliteConnection>? inspectRecovered)
     {
+        if (mode == "remote-recovery-source-review")
+        {
+            ProjectAuthIsolatedRecoveryCommand.ReviewSource(configuration, policy, inspectBackup);
+            return true;
+        }
+        if (ProjectAuthIsolatedRecoveryCommand.IsMode(mode))
+        {
+            ProjectAuthIsolatedRecoveryCommand.Run(mode, configuration, policy, inspectBackup,
+                inspectRecovered ?? throw new InvalidOperationException("Explicit recovered application inventory verifier required."));
+            return true;
+        }
         switch (mode)
         {
             case "remote-init":
@@ -119,6 +179,7 @@ public sealed class ProjectAuthRemoteLifecycle : IDisposable
             case "remote-select":
             case "remote-enroll":
             case "remote-rotate":
+            case "remote-backup":
                 using (var maintenance = AcquireExisting(configuration))
                 {
                     var administrator = new ProjectAuthRemoteAdministrator(configuration);
@@ -149,6 +210,11 @@ public sealed class ProjectAuthRemoteLifecycle : IDisposable
                             provision, () => DateTimeOffset.UtcNow))
                             throw new InvalidOperationException("Remote administrator selection was not enrolled.");
                     }
+                    else if (mode == "remote-backup")
+                    {
+                        var result = maintenance.Backup(configuration, policy, inspectBackup);
+                        Console.WriteLine(System.Text.Json.JsonSerializer.Serialize(result));
+                    }
                     else
                     {
                         var result = maintenance.BackupAndRotateKeys(configuration, policy, inspectBackup);
@@ -169,12 +235,13 @@ public sealed class ProjectAuthRemoteLifecycle : IDisposable
     }
 
     internal ProjectAuthLocalLifecycle Lease => _lifecycle;
+    internal ProjectAuthRecoveredAdmission? RecoveredAdmission => _lifecycle.RecoveredAdmission;
 
     internal void Register(IConfiguration configuration, bool capture,
         ProjectAuthApplicationPolicy? policy)
     {
         RequireConfiguration(configuration);
-        if (_registered || capture == (policy is not null))
+        if (_registered || capture == (policy is not null) || (capture && RecoveredAdmission is not null))
             throw new InvalidOperationException("Exact single remote Auth mode registration required.");
         _lifecycle.RequireStoppedSetup(ProjectAuthLocalLifecycle.SetupScope.FromRemote(configuration, _scope));
         if (!_lifecycle.ProtectedSetup)
@@ -182,7 +249,10 @@ public sealed class ProjectAuthRemoteLifecycle : IDisposable
         if (capture)
             _lifecycle.ValidateCaptureRegistration(configuration);
         else
+        {
+            if (RecoveredAdmission is not null) RecoveredAdmission.RequirePolicy(policy!);
             ProjectAuthLocalAdministrator.CreateRemote(configuration, _scope).VerifyCompletedSetup(policy);
+        }
         _captureRegistration = capture;
         _registeredPolicy = policy;
         _registeredConfiguration = configuration;
@@ -197,9 +267,11 @@ public sealed class ProjectAuthRemoteLifecycle : IDisposable
         try
         {
             RequireConfiguration(configuration);
+            _lifecycle.VerifyRecoveredServing();
             return _lifecycle.HasLiveServingLease;
         }
-        catch (InvalidOperationException)
+        catch (Exception ex) when (ex is InvalidOperationException or IOException or UnauthorizedAccessException
+            or Microsoft.Data.Sqlite.SqliteException)
         {
             // Configuration or the live lease changed; never admit traffic.
             return false;

@@ -25,7 +25,7 @@ chat.agentHost.otel.exporterType (file), chat.agentHost.otel.outfile,
 chat.agentHost.otel.captureContent (false), and
 chat.agentHost.otel.captureIdentity (false). Settings and host restart behavior
 are version- and platform-dependent; verify the actual effective configuration.
-For the observed VS Code 1.149.0 Remote-WSL Agent Host, the effective settings
+For the observed VS Code 1.149.0 and 1.150.0 Remote-WSL Agent Host, the effective settings
 were in the Remote-WSL **Machine** settings scope, not workspace settings.
 A window reload alone did not change the running exporter destination.
 After correcting that scope, saving work and fully quitting all VS Code
@@ -72,11 +72,18 @@ detailed invocation records and 12 months of derived daily totals. Raw provider
 files are not deleted. Report and refresh are deterministic and offline.
 No manual token entry is needed. The adapter supports the flat tagged SDK
 span format, including the mixed JSONL envelope observed on VS Code 1.149.0
-Remote-WSL: tagged spans and metric records plus recognized untagged
-epoch-millisecond interaction/timing records without usage or repository
-attribution. Interaction records are retained only as in-memory structural
-parent evidence when their identifiers match; interaction/metric records
-and wholly non-usage tagged traces are coverage, not token observations. Unknown shapes still fail explicitly. Use only a
+and 1.150.0 Remote-WSL: tagged spans and metric records plus recognized
+untagged epoch-millisecond interaction/timing records without usage or
+repository attribution. An Agent Host timing record may carry
+`gen_ai.conversation.id`; the adapter treats that field only as structural
+metadata and never persists it. This exception requires a nonempty string
+conversation ID in the span attributes, an Agent Host attribute in the same
+map and only the existing interaction attribute namespaces otherwise.
+Additional GenAI fields, unrelated attributes and event-level conversation
+IDs are not admitted by this exception. Interaction records are retained only as
+in-memory structural parent evidence when their identifiers match;
+interaction/metric records and wholly non-usage tagged traces are coverage,
+not token observations. Unknown shapes still fail explicitly. Use only a
 dedicated VS Code file; the shared runtime format alone does not prove its
 client. Synthetic compatibility is not proof of the actual retained export;
 verify with the non-storing probe before configuring reporting.

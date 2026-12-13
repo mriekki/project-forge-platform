@@ -7,6 +7,10 @@ using System.Text.RegularExpressions;
 using System.Threading;
 using Microsoft.Data.Sqlite;
 
+// Contract tests exercise the offline transaction primitive without exposing
+// an operator command or recovery clearance entrypoint.
+[assembly: System.Runtime.CompilerServices.InternalsVisibleTo("ProjectForge.Auth.Runtime.ContractTests")]
+
 namespace ProjectForge.Auth.Runtime;
 
 public sealed record ProjectAccount(
@@ -58,10 +62,21 @@ public delegate void ProjectAuthApplicationSchemaProvisioner(
 /// Policy for an explicitly enrolled Project store. The same borrowed-transaction
 /// rules as ProjectInvitationParticipant apply to every callback.
 /// </summary>
+/// <summary>Trusted offline application participant: terminate outstanding
+/// action state for the exact Auth invitation IDs, including expired unused
+/// invitations. No session or administrator impersonation. Borrowed transaction
+/// rules apply; false rolls back all invalidation and identity changes.</summary>
+public delegate bool ProjectRecoveryInvalidationParticipant(
+    IReadOnlyList<string> invitationIds, SqliteConnection connection, SqliteTransaction transaction);
+
 public sealed record ProjectAuthApplicationPolicy(
     Guid BindingId, int Version, ProjectInvitationCreationParticipant Create,
     ProjectInvitationParticipant Redeem, ProjectInvitationRevocationParticipant Revoke,
-    ProjectAccountDisableParticipant Disable);
+    ProjectAccountDisableParticipant Disable)
+{
+    // Optional for existing serving policies; mandatory for isolated recovery.
+    public ProjectRecoveryInvalidationParticipant? RecoveryInvalidate { get; init; }
+}
 
 internal sealed class ProjectAuthPolicyEnrollmentException() :
     InvalidOperationException("Auth application policy enrollment does not match.");
@@ -81,6 +96,7 @@ public sealed partial class ProjectAuthStore
     private readonly string _connString;
     private readonly string _databasePath;
     private readonly ProjectAuthRecoveryAdmission? _recovery;
+    private readonly ProjectAuthRecoveredAdmission? _recovered;
     private readonly string? _localStoreId;
     private readonly string? _remoteScopeSha256;
     private readonly bool _allowProtectedLocal;
@@ -104,12 +120,20 @@ public sealed partial class ProjectAuthStore
     private ProjectAuthStore(string databasePath,
         ProjectAuthRecoveryAdmission? recovery, string? localStoreId, bool initializingLocal,
         ProjectAuthApplicationPolicy? applicationPolicy = null, bool allowProtectedLocal = false,
-        string? remoteScopeSha256 = null)
+        string? remoteScopeSha256 = null, ProjectAuthRecoveredAdmission? recovered = null)
     {
         if (string.IsNullOrWhiteSpace(databasePath))
             throw new ArgumentException("App-owned SQLite database path is required.");
         _databasePath = Path.GetFullPath(databasePath);
         _recovery = recovery;
+        _recovered = recovered;
+        if (recovered is not null)
+        {
+            if (recovery is not null || applicationPolicy is null || remoteScopeSha256 is null)
+                throw new InvalidOperationException("Recovered admission is exclusive to the exact remote enrolled policy.");
+            recovered.RequirePolicy(applicationPolicy);
+            recovered.VerifyExternal();
+        }
         _localStoreId = localStoreId;
         _remoteScopeSha256 = remoteScopeSha256;
         _allowProtectedLocal = allowProtectedLocal;
@@ -125,7 +149,7 @@ public sealed partial class ProjectAuthStore
         // enrollment simply by omitting the optional DI-injected admission.
         // Corrupt/unreadable legacy stores are constructible for health
         // diagnostics, but become permanently non-writable (fail closed).
-        if (_recovery is null && ObserveEnrollmentOrUncertainty())
+        if (_recovery is null && _recovered is null && ObserveEnrollmentOrUncertainty())
             throw new InvalidOperationException(
                 "Recovery-enrolled Auth DB requires protected admission.");
     }
@@ -218,14 +242,15 @@ public sealed partial class ProjectAuthStore
     }
 
     internal static ProjectAuthStore OpenRemoteWithApplicationPolicy(
-        string databasePath, ProjectAuthRemoteScope scope, ProjectAuthApplicationPolicy policy)
+        string databasePath, ProjectAuthRemoteScope scope, ProjectAuthApplicationPolicy policy,
+        ProjectAuthRecoveredAdmission? recovered = null)
     {
         ArgumentNullException.ThrowIfNull(scope);
         ValidateApplicationPolicy(policy);
         RequireLocalStoreId(scope.StoreId);
         RequireLocalPath(databasePath, mustExist: true);
         var store = new ProjectAuthStore(databasePath, null, scope.StoreId, false, policy,
-            allowProtectedLocal: true, remoteScopeSha256: scope.IdentitySha256);
+            allowProtectedLocal: true, remoteScopeSha256: scope.IdentitySha256, recovered: recovered);
         store.ValidateServingPolicy();
         return store;
     }
@@ -482,12 +507,16 @@ public sealed partial class ProjectAuthStore
             throw new InvalidOperationException("Local Auth store path is missing, linked or already exists.");
     }
 
-    private void RequireExistingLocalSchema(SqliteConnection db, SqliteTransaction? tx = null)
+    private void RequireExistingLocalSchema(SqliteConnection db, SqliteTransaction? tx = null) =>
+        RequireExistingLocalSchema(db, tx, _localStoreId, _allowProtectedLocal, _remoteScopeSha256);
+
+    private static void RequireExistingLocalSchema(SqliteConnection db, SqliteTransaction? tx,
+        string? localStoreId, bool allowProtectedLocal, string? remoteScopeSha256)
     {
         // A missing local-mode selection may not silently grant ordinary
         // legacy access to an already marked local database. Existing legacy
         // databases have no marker; the explicit initializer creates it last.
-        if (_localStoreId is null)
+        if (localStoreId is null)
         {
             using var marker = Sql(db, tx, """
                 SELECT COUNT(*) FROM main.sqlite_schema WHERE name='pf_local_store_identity';
@@ -508,15 +537,15 @@ public sealed partial class ProjectAuthStore
                 throw new InvalidOperationException("Local Auth store schema or identity is incomplete.");
         using var identity = Sql(db, tx, "SELECT store_id FROM main.pf_local_store_identity WHERE singleton=1;");
         var recordedId = identity.ExecuteScalar() as string;
-        if (_remoteScopeSha256 is not null)
+        if (remoteScopeSha256 is not null)
         {
-            if (!_allowProtectedLocal ||
-                recordedId != ProtectedRemotePrefix + _remoteScopeSha256 + ":" + _localStoreId)
+            if (!allowProtectedLocal ||
+                recordedId != ProtectedRemotePrefix + remoteScopeSha256 + ":" + localStoreId)
                 throw new InvalidOperationException("Remote Auth store scope does not match this target.");
             return;
         }
-        if (recordedId != _localStoreId &&
-            (!_allowProtectedLocal || recordedId != ProtectedLocalPrefix + _localStoreId))
+        if (recordedId != localStoreId &&
+            (!allowProtectedLocal || recordedId != ProtectedLocalPrefix + localStoreId))
             throw new InvalidOperationException("Local Auth store identity does not match this checkout.");
     }
 
@@ -540,8 +569,13 @@ public sealed partial class ProjectAuthStore
         return true;
     }
 
-    private void RefuseWhileHeld()
+    private void RefuseWhileHeld(bool readOnly = false)
     {
+        if (_recovered is not null)
+        {
+            _recovered.VerifyExternal(requireAdmitted: !readOnly);
+            return;
+        }
         if (_recovery is not null || Volatile.Read(ref _enrollmentBlocked) != 0 ||
             ObserveEnrollmentOrUncertainty() ||
             Volatile.Read(ref _enrollmentBlocked) != 0)
@@ -553,7 +587,7 @@ public sealed partial class ProjectAuthStore
     {
         // Security boundary against bypassing only the middleware via direct
         // store calls, including session issuance/revocation and passkeys.
-        RefuseWhileHeld();
+        RefuseWhileHeld(readOnly);
         if (_localStoreId is not null)
             RequireLocalPath(_databasePath, mustExist: true);
         var db = new SqliteConnection(readOnly
@@ -580,6 +614,11 @@ public sealed partial class ProjectAuthStore
 
     private void RefuseRecoveryMirror(SqliteConnection db, SqliteTransaction? tx)
     {
+        if (_recovered is not null)
+        {
+            _recovered.VerifyDatabase(db, tx);
+            return;
+        }
         using var marker = Sql(db, tx, """
             SELECT COUNT(*) FROM main.sqlite_schema
             WHERE type='table' AND name='auth_recovery_mirror';
@@ -609,7 +648,12 @@ public sealed partial class ProjectAuthStore
         bool optOutOnly = false)
     {
         RefuseRecoveryMirror(db, tx);
-        var policy = _applicationPolicy;
+        RequireApplicationPolicyMarker(db, tx, _applicationPolicy, optOutOnly);
+    }
+
+    private static void RequireApplicationPolicyMarker(SqliteConnection db, SqliteTransaction? tx,
+        ProjectAuthApplicationPolicy? policy, bool optOutOnly = false)
+    {
         using (var marker = Sql(db, tx, """
             SELECT s.name, s.type, p.type, p.ncol FROM main.sqlite_schema s
             LEFT JOIN pragma_table_list p ON p.schema='main' AND p.name=s.name
@@ -645,6 +689,254 @@ public sealed partial class ProjectAuthStore
             values.GetValue(1) is not string binding || binding != policy.BindingId.ToString("N") ||
             values.GetValue(2) is not long version || version != policy.Version || values.Read())
             throw new ProjectAuthPolicyEnrollmentException();
+    }
+
+    // Internal transaction building block for the separately authorized
+    // isolated recovery driver. NOT an operator entrypoint or fence/epoch
+    // authority. The driver must already hold external recovery custody,
+    // verify the exact copied backup and install its operation-bound HELD
+    // mirror before invoking this. No path opens, copy, admission or clear
+    // operation is supplied here. Existing hold-only paths stay closed.
+    internal sealed record IsolatedRecoveryBinding(
+        string OperationId, string BackupInventorySha256, string SchemaSha256,
+        ProjectAuthRemoteScope Source, ProjectAuthRemoteScope Destination,
+        long PreviousEpoch, long AdvancedEpoch);
+
+    internal static string IsolatedRecoverySchemaSha256(SqliteConnection db, SqliteTransaction? tx)
+    {
+        // Bind the exact reviewed same-image application + Auth schema,
+        // including indexes, triggers and views, rather than assume unknown
+        // application tables contain no independent credential mechanisms.
+        using var schema = Sql(db, tx, """
+            SELECT type,name,tbl_name,sql FROM main.sqlite_schema
+            WHERE name NOT GLOB 'sqlite_*' AND tbl_name != 'auth_recovery_mirror'
+            ORDER BY type,name;
+            """);
+        using var rows = schema.ExecuteReader();
+        var definitions = new List<string?[]>();
+        while (rows.Read())
+            definitions.Add([rows.GetString(0), rows.GetString(1), rows.GetString(2),
+                rows.IsDBNull(3) ? null : rows.GetString(3)]);
+        return Convert.ToHexString(SHA256.HashData(
+            System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(definitions))).ToLowerInvariant();
+    }
+
+    internal static void CreateHeldRecoveryMirror(SqliteConnection db, SqliteTransaction tx,
+        ProjectAuthApplicationPolicy policy, IsolatedRecoveryBinding binding)
+    {
+        RequireExistingLocalSchema(db, tx, binding.Source.StoreId, true, binding.Source.IdentitySha256);
+        RequireApplicationPolicyMarker(db, tx, policy);
+        if (IsolatedRecoverySchemaSha256(db, tx) != binding.SchemaSha256)
+            throw new InvalidOperationException("Reviewed recovery schema does not match.");
+        // No IF NOT EXISTS: a preexisting mirror is a different or partial
+        // recovery. Never replace or reuse it.
+        using var marker = Sql(db, tx, """
+            CREATE TABLE main.auth_recovery_mirror(
+                singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+                schema_version INTEGER NOT NULL CHECK(schema_version=2),
+                phase TEXT NOT NULL, operation_id TEXT NOT NULL, scope_id TEXT NOT NULL,
+                source_scope_sha256 TEXT NOT NULL, backup_inventory_sha256 TEXT NOT NULL,
+                previous_epoch INTEGER NOT NULL, advanced_epoch INTEGER NOT NULL,
+                invalidation_complete INTEGER NOT NULL CHECK(invalidation_complete IN (0,1)));
+            INSERT INTO main.auth_recovery_mirror VALUES(1,2,'HELD',$operation,$destination,$source,
+                $backup,$previous,$advanced,0);
+            """, ("$operation", binding.OperationId), ("$destination", binding.Destination.IdentitySha256),
+            ("$source", binding.Source.IdentitySha256), ("$backup", binding.BackupInventorySha256),
+            ("$previous", binding.PreviousEpoch), ("$advanced", binding.AdvancedEpoch));
+        marker.ExecuteNonQuery();
+    }
+
+    // Only called with a borrowed exclusive transaction over an isolated
+    // destination copy. The caller owns the commit; an exception must abort
+    // the entire transaction. Invalidation is never a positive permit.
+    internal static void InvalidateHeldIsolatedCopy(SqliteConnection db, SqliteTransaction tx,
+        ProjectAuthApplicationPolicy policy, IsolatedRecoveryBinding binding, DateTimeOffset now)
+    {
+        ValidateApplicationPolicy(policy);
+        ArgumentNullException.ThrowIfNull(binding);
+        var participant = policy.RecoveryInvalidate ??
+            throw new InvalidOperationException("Exact offline application invalidation policy required.");
+        var source = binding.Source;
+        var destination = binding.Destination;
+        static bool Digest(string value) => value is not null && value.Length == 64 &&
+            value.All(c => c is >= '0' and <= '9' or >= 'a' and <= 'f');
+        if (!Guid.TryParseExact(binding.OperationId, "N", out var operation) ||
+            operation == Guid.Empty || operation.ToString("N") != binding.OperationId ||
+            !Digest(binding.BackupInventorySha256) || !Digest(binding.SchemaSha256) ||
+            source.OwnerRepo != destination.OwnerRepo || source.AppSlug != destination.AppSlug ||
+            source.Environment == destination.Environment || source.StoreId == destination.StoreId ||
+            source.PublicOrigin == destination.PublicOrigin ||
+            source.PolicyInventorySha256 != destination.PolicyInventorySha256 ||
+            new[] { source.DataRootIdentitySha256, source.ControlRootIdentitySha256,
+                destination.DataRootIdentitySha256, destination.ControlRootIdentitySha256 }.Distinct().Count() != 4 ||
+            binding.PreviousEpoch < 0 || binding.PreviousEpoch == long.MaxValue ||
+            binding.AdvancedEpoch != binding.PreviousEpoch + 1)
+            throw new InvalidOperationException("Exact isolated recovery binding required.");
+        // Reuse existing exact source marker and policy validation, without
+        // weakening the normal Store constructor / OpenDatabase HOLD checks.
+        RequireExistingLocalSchema(db, tx, source.StoreId, true, source.IdentitySha256);
+        RequireApplicationPolicyMarker(db, tx, policy);
+        RequireHeldRecoveryMirror(db, tx, binding, 0);
+        using (var unsupported = Sql(db, tx, """
+            SELECT COUNT(*) FROM main.sqlite_schema
+            WHERE lower(name) GLOB 'passkey_*';
+            """))
+            if (Convert.ToInt64(unsupported.ExecuteScalar()) != 0)
+                throw new InvalidOperationException("Passkey recovery is outside the isolated profile.");
+        if (IsolatedRecoverySchemaSha256(db, tx) != binding.SchemaSha256)
+            throw new InvalidOperationException("Reviewed recovery schema does not match.");
+        // Bind the exact expected terminal state as well as the original
+        // hashes, ownership and audit timestamps. Existing terminal dates
+        // must not change, including through a trusted application callback.
+        var invalidatedAt = Utc(now);
+        string CoreInventory(bool expectedTerminal)
+        {
+            using var command = Sql(db, tx, """
+                SELECT json_array(
+                    (SELECT json_group_array(json(row)) FROM (
+                        SELECT json_array(id,email,normalized_email,email_verified,is_admin,disabled,created_utc) AS row
+                        FROM main.accounts ORDER BY id)),
+                    (SELECT json_group_array(json(row)) FROM (
+                        SELECT json_array(account_id,issuer,subject) AS row
+                        FROM main.external_identities ORDER BY issuer,subject)),
+                    (SELECT json_group_array(json(row)) FROM (
+                        SELECT json_array(id,recipient_email,recipient_normalized,token_hash,expires_utc,created_by,created_utc,
+                            CASE WHEN $expected=1 THEN coalesce(consumed_utc,$time) ELSE consumed_utc END) AS row
+                        FROM main.invitations ORDER BY id)),
+                    (SELECT json_group_array(json(row)) FROM (
+                        SELECT json_array(token_hash,account_id,created_utc,expires_utc,
+                            CASE WHEN $expected=1 THEN coalesce(revoked_utc,$time) ELSE revoked_utc END) AS row
+                        FROM main.sessions ORDER BY token_hash)));
+                """, ("$expected", expectedTerminal ? 1 : 0), ("$time", invalidatedAt));
+            return (string)command.ExecuteScalar()!;
+        }
+        var core = CoreInventory(expectedTerminal: true);
+        var ids = new List<string>();
+        using (var command = Sql(db, tx,
+            "SELECT id FROM main.invitations WHERE consumed_utc IS NULL ORDER BY id;"))
+        using (var rows = command.ExecuteReader())
+            while (rows.Read()) ids.Add(rows.GetString(0));
+        using (var command = Sql(db, tx, """
+            UPDATE main.sessions SET revoked_utc=$time WHERE revoked_utc IS NULL;
+            UPDATE main.invitations SET consumed_utc=$time WHERE consumed_utc IS NULL;
+            """, ("$time", invalidatedAt)))
+            command.ExecuteNonQuery();
+        if (CoreInventory(expectedTerminal: false) != core)
+            throw new InvalidOperationException("Recovery invalidation changed core audit state.");
+        if (!participant(ids.AsReadOnly(), db, tx))
+            throw new InvalidOperationException("Application recovery invalidation refused.");
+        using (var pending = Sql(db, tx, """
+            SELECT EXISTS(SELECT 1 FROM main.sessions WHERE revoked_utc IS NULL)
+                OR EXISTS(SELECT 1 FROM main.invitations WHERE consumed_utc IS NULL);
+            """))
+            if (pending.ExecuteScalar() is not 0L)
+                throw new InvalidOperationException("Recovered authentication is not completely invalidated.");
+        if (CoreInventory(expectedTerminal: false) != core || IsolatedRecoverySchemaSha256(db, tx) != binding.SchemaSha256)
+            throw new InvalidOperationException("Recovery invalidation changed protected inventory.");
+        RequireExistingLocalSchema(db, tx, source.StoreId, true, source.IdentitySha256);
+        RequireApplicationPolicyMarker(db, tx, policy);
+        RequireHeldRecoveryMirror(db, tx, binding, 0);
+        using (var identity = Sql(db, tx, """
+            UPDATE main.pf_local_store_identity SET store_id=$destination
+            WHERE singleton=1 AND store_id=$source;
+            """, ("$destination", RemoteStoreMarker(destination)), ("$source", RemoteStoreMarker(source))))
+            if (identity.ExecuteNonQuery() != 1)
+                throw new InvalidOperationException("Isolated recovery source identity changed.");
+        using (var marker = Sql(db, tx, """
+            UPDATE main.auth_recovery_mirror SET invalidation_complete=1
+            WHERE singleton=1 AND schema_version=2 AND phase='HELD' AND invalidation_complete=0;
+            """))
+            if (marker.ExecuteNonQuery() != 1)
+                throw new InvalidOperationException("Isolated recovery result cannot be recorded.");
+        RequireHeldRecoveryMirror(db, tx, binding, 1);
+        using var integrity = Sql(db, tx, "PRAGMA integrity_check;");
+        if (integrity.ExecuteScalar() is not "ok")
+            throw new InvalidOperationException("Isolated recovery database integrity failed.");
+    }
+
+    private static void RequireHeldRecoveryMirror(SqliteConnection db, SqliteTransaction? tx,
+        IsolatedRecoveryBinding binding, long invalidated, string phase = "HELD")
+        {
+            using var marker = Sql(db, tx, """
+                SELECT singleton,schema_version,phase,operation_id,scope_id,source_scope_sha256,
+                    backup_inventory_sha256,previous_epoch,advanced_epoch,invalidation_complete
+                FROM main.auth_recovery_mirror;
+                """);
+            using var row = marker.ExecuteReader();
+            if (!row.Read() || row.GetValue(0) is not 1L || row.GetValue(1) is not 2L ||
+                row.GetString(2) != phase || row.GetString(3) != binding.OperationId ||
+                row.GetString(4) != binding.Destination.IdentitySha256 || row.GetString(5) != binding.Source.IdentitySha256 ||
+                row.GetString(6) != binding.BackupInventorySha256 ||
+                row.GetValue(7) is not long previous || previous != binding.PreviousEpoch ||
+                row.GetValue(8) is not long advanced || advanced != binding.AdvancedEpoch ||
+                row.GetValue(9) is not long result || result != invalidated || row.Read())
+                throw new InvalidOperationException("Exact isolated recovery HOLD mirror required.");
+        }
+
+    internal static void VerifyCompletedHeldRecovery(SqliteConnection db, SqliteTransaction tx,
+        ProjectAuthApplicationPolicy policy, IsolatedRecoveryBinding binding)
+    {
+        ValidateApplicationPolicy(policy);
+        RequireExistingLocalSchema(db, tx, binding.Destination.StoreId, true, binding.Destination.IdentitySha256);
+        RequireApplicationPolicyMarker(db, tx, policy);
+        RequireHeldRecoveryMirror(db, tx, binding, 1);
+        if (IsolatedRecoverySchemaSha256(db, tx) != binding.SchemaSha256)
+            throw new InvalidOperationException("Recovered schema differs from the reviewed backup.");
+        using (var command = Sql(db, tx, """
+            SELECT EXISTS(SELECT 1 FROM main.sessions WHERE revoked_utc IS NULL)
+                OR EXISTS(SELECT 1 FROM main.invitations WHERE consumed_utc IS NULL)
+                OR EXISTS(SELECT 1 FROM main.sqlite_schema WHERE lower(name) GLOB 'passkey_*');
+            """))
+            if (command.ExecuteScalar() is not 0L)
+                throw new InvalidOperationException("Recovered authentication is not completely invalidated.");
+        using var integrity = Sql(db, tx, "PRAGMA integrity_check;");
+        if (integrity.ExecuteScalar() is not "ok")
+            throw new InvalidOperationException("Recovered database integrity failed.");
+    }
+
+    // Only the offline completion entrypoint calls this after recomputing
+    // the exact reviewed held-material digest under both exclusive fences.
+    internal static void CommitReviewedRecoveryMirror(SqliteConnection db, SqliteTransaction tx,
+        ProjectAuthApplicationPolicy policy, IsolatedRecoveryBinding binding, string completion)
+    {
+        if (completion is null || completion.Length != 64 ||
+            completion.Any(c => c is not (>= '0' and <= '9' or >= 'a' and <= 'f')))
+            throw new InvalidOperationException("Exact reviewed completion digest required.");
+        VerifyCompletedHeldRecovery(db, tx, policy, binding);
+        using var command = Sql(db, tx, """
+            ALTER TABLE main.auth_recovery_mirror ADD COLUMN completion_sha256 TEXT;
+            UPDATE main.auth_recovery_mirror SET phase='COMPLETE',completion_sha256=$completion
+            WHERE singleton=1 AND schema_version=2 AND phase='HELD' AND invalidation_complete=1;
+            """, ("$completion", completion));
+        if (command.ExecuteNonQuery() != 1)
+            throw new InvalidOperationException("Exact completed recovery mirror could not be committed.");
+        VerifyReleasedRecoveryMirror(db, tx, policy, binding, completion);
+    }
+
+    internal static void VerifyReleasedRecoveryMirror(SqliteConnection db, SqliteTransaction? tx,
+        ProjectAuthApplicationPolicy policy, IsolatedRecoveryBinding binding, string completion)
+    {
+        // Auth schema and application binding must remain exact even after
+        // fresh sign-in creates new (non-restored) sessions and invitations.
+        RequireExistingLocalSchema(db, tx, binding.Destination.StoreId, true, binding.Destination.IdentitySha256);
+        RequireApplicationPolicyMarker(db, tx, policy);
+        RequireHeldRecoveryMirror(db, tx, binding, 1, "COMPLETE");
+        using (var shape = Sql(db, tx, """
+            SELECT COUNT(*) FROM main.sqlite_schema
+            WHERE tbl_name='auth_recovery_mirror' COLLATE NOCASE;
+            """))
+            if (shape.ExecuteScalar() is not 1L)
+                throw new InvalidOperationException("Recovered mirror has unexpected schema objects.");
+        using (var shape = Sql(db, tx, """
+            SELECT COUNT(*) FROM pragma_table_list
+            WHERE schema='main' AND name='auth_recovery_mirror' AND type='table' AND ncol=11;
+            """))
+            if (shape.ExecuteScalar() is not 1L)
+                throw new InvalidOperationException("Recovered mirror is not the expected physical table.");
+        using var command = Sql(db, tx, "SELECT completion_sha256 FROM main.auth_recovery_mirror;");
+        if (command.ExecuteScalar() is not string actual || actual != completion ||
+            IsolatedRecoverySchemaSha256(db, tx) != binding.SchemaSha256)
+            throw new InvalidOperationException("Recovered mirror differs from exact external completion.");
     }
 
     private SqliteConnection OpenCheckedDatabase(bool optOutOnly = false)
@@ -711,7 +1003,8 @@ public sealed partial class ProjectAuthStore
         // A direct stale instance is not a health/readiness escape hatch.
         // Probe enrollment again, even if constructed before operator HOLD.
         try { RefuseWhileHeld(); }
-        catch (InvalidOperationException) { return false; }
+        catch (Exception error) when (error is InvalidOperationException or IOException or UnauthorizedAccessException
+            or SqliteException) { return false; }
         try
         {
             var options = new SqliteConnectionStringBuilder(_connString)
@@ -723,6 +1016,7 @@ public sealed partial class ProjectAuthStore
                 RequireLocalPath(_databasePath, mustExist: true);
             using var db = new SqliteConnection(options.ToString());
             db.Open();
+            RefuseRecoveryMirror(db, null);
             RequireExistingLocalSchema(db);
             using var schema = db.CreateCommand();
             schema.CommandText = "PRAGMA user_version;";
@@ -734,7 +1028,7 @@ public sealed partial class ProjectAuthStore
                 """;
             return Convert.ToInt32(schema.ExecuteScalar(), CultureInfo.InvariantCulture) == 2;
         }
-        catch (Exception error) when (error is SqliteException or InvalidOperationException)
+        catch (Exception error) when (error is SqliteException or InvalidOperationException or IOException or UnauthorizedAccessException)
         {
             // Only a coarse status may reach the caller. Never reveal a
             // physical DB path or SQLite diagnostic over HTTP.

@@ -285,6 +285,38 @@ public sealed class ProjectAuthLocalAdministrator
             pending.Phase, _remoteScope.StoreId, verified.EarliestExpiry, verified.KeyCount);
     }
 
+    // The caller has already verified the exact source inventory digest and
+    // original enrollment-setup.json bytes. Preserve only the historical
+    // setup-schema binding, not a capture, identity challenge or credential.
+    internal static string ValidateReviewedRecoverySetup(byte[] bytes, ProjectAuthRemoteScope source,
+        string sourceClientId, ProjectAuthApplicationPolicy policy)
+    {
+        if (bytes.Length is < 1 or > 16384)
+            throw new InvalidOperationException("Reviewed source setup is malformed.");
+        var record = JsonSerializer.Deserialize<Pending>(bytes);
+        if (record is null || record.StoreId != source.StoreId || record.ClientId != sourceClientId ||
+            record.Origin != new Uri(source.PublicOrigin + "/").AbsoluteUri ||
+            record.Phase != "enrolled" || record.PolicyBinding != policy.BindingId ||
+            record.PolicyVersion != policy.Version || record.Identity is not null ||
+            record.CaptureId is not null || record.Attempt != "" || record.ChallengeHash != "" ||
+            string.IsNullOrWhiteSpace(record.SetupSchema))
+            throw new InvalidOperationException("Exact completed source enrollment required for isolated recovery.");
+        return record.SetupSchema;
+    }
+
+    internal void ReconstructReviewedCompletedSetup(string setupSchema, ProjectAuthApplicationPolicy policy)
+    {
+        if (_remoteScope is null || string.IsNullOrWhiteSpace(setupSchema) ||
+            Present(StatePath(setup: false)) || Present(StatePath(setup: true)))
+            throw new InvalidOperationException("Fresh destination completed-setup record required.");
+        using var fence = Acquire();
+        VerifyLocalProof();
+        Save(new Pending(_id, _client, _origin.AbsoluteUri, "enrolled", "", "", 0, null,
+            setupSchema, PolicyBinding: policy.BindingId, PolicyVersion: policy.Version),
+            setup: true, fresh: true);
+        VerifyCompletedSetup(policy);
+    }
+
     internal void VerifyCaptureSetup() => RequireFreshSetup(Read(setup: true)!);
 
     internal void VerifyCompletedSetup(ProjectAuthApplicationPolicy? policy)

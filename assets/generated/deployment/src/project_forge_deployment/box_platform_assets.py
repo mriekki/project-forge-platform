@@ -7,6 +7,8 @@ PLATFORM_ROOT = "/srv/project-forge-platform"
 NETWORK_NAME = "caddy-net"
 CADDY_CONTAINER = "project-forge-caddy"
 CADDY_IMAGE = "caddy:2.8.4-alpine@sha256:af32e97399febea808609119bb21544d0265c58a02836576e32a2d082c262c17"
+CLOUDFLARED_VERSION = "2026.10.4"
+CLOUDFLARED_IMAGE = "cloudflare/cloudflared:2026.10.4@sha256:c6c7ae1d5dfdcb094ad344ed68ccffc26635c9c6be80965664c33baf064b0515"
 HOST_PLATFORM_WRITE_PHRASE = "[HOST PLATFORM WRITE]"
 
 COMPOSE_YAML = f"""services:
