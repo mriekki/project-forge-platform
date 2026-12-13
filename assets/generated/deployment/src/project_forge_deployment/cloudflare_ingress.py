@@ -11,6 +11,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+from pathlib import Path
 import re
 import shlex
 import subprocess
@@ -22,19 +23,19 @@ from typing import Any, Iterator
 
 from . import cloudflare_api
 from .box_platform import platform_status
-from .box_platform_assets import CADDY_CONTAINER, NETWORK_NAME, PLATFORM_ROOT
+from .box_platform_assets import (CADDY_CONTAINER, NETWORK_NAME, PLATFORM_ROOT,
+                                  CLOUDFLARED_VERSION, CLOUDFLARED_IMAGE)
 from .cloudflare_ingress_remote import REMOTE_SCRIPT
 from .errors import CloudflarePostWriteVerificationError, DeploymentKitError
 from .profiles import load_profile
 from .remote_auth_reservation import render_remote_auth_reservation_guard
+from .remote_auth_public import ProtectedPublicPlan, digest as protected_digest, validate_provider_binding
 from .route_registry import route_inventory
 from .ssh import ssh_args, verify_access
 
 INGRESS_SCHEMA_VERSION = 1
 INGRESS_VERSION = "1"
 INGRESS_DISTRIBUTION = "cloudflare-remote-managed-tunnel"
-CLOUDFLARED_VERSION = "2026.10.4"
-CLOUDFLARED_IMAGE = f"cloudflare/cloudflared:{CLOUDFLARED_VERSION}"
 HOST_PUBLIC_INGRESS_WRITE_PHRASE = "[HOST PUBLIC INGRESS WRITE]"
 PUBLIC_INGRESS_ROUTE_WRITE_PHRASE = "[PUBLIC INGRESS ROUTE WRITE]"
 PUBLIC_INGRESS_ROUTE_REMOVE_PHRASE = "[PUBLIC INGRESS ROUTE REMOVE]"
@@ -103,6 +104,21 @@ def tunnel_name_for_scope(scope: str) -> str:
     return f"project-forge-{_slug(scope, 'scope')}"
 
 
+def _scope_guard_program() -> str:
+    source = Path(__file__).with_name("remote_auth_public_scope.py").read_text(encoding="utf-8")
+    source += """
+import sys
+try:
+    guard_scope(sys.argv[1], Path(sys.argv[2]), owner_root=Path(sys.argv[3]),
+                connector_change=sys.argv[4] == "connector",
+                hostname=sys.argv[5] or None)
+except (OSError, RuntimeError, ValueError, TypeError, KeyError, AttributeError):
+    print("Protected public scope custody is unavailable or held; refusing write.", file=sys.stderr)
+    sys.exit(78)
+"""
+    return base64.b64encode(source.encode("utf-8")).decode("ascii")
+
+
 def build_remote_script(*, tunnel_token: str | None = None) -> str:
     token_b64 = ""
     if tunnel_token is not None:
@@ -111,6 +127,7 @@ def build_remote_script(*, tunnel_token: str | None = None) -> str:
         token_b64 = base64.b64encode(tunnel_token.strip().encode("utf-8")).decode("ascii")
     replacements = {
         "__REMOTE_AUTH_RESERVATION_GUARD__": render_remote_auth_reservation_guard(),
+        "__PROTECTED_PUBLIC_SCOPE_PROGRAM__": _scope_guard_program(),
         "__PLATFORM_ROOT__": PLATFORM_ROOT,
         "__NETWORK_NAME__": NETWORK_NAME,
         "__CADDY_CONTAINER__": CADDY_CONTAINER,
@@ -206,7 +223,7 @@ def _run_remote(
     authenticated_origin: bool = False,
 ) -> str:
     if action not in {
-        "status", "install", "upgrade", "route-inventory",
+        "status", "install", "upgrade", "install-locked", "upgrade-locked", "route-inventory",
         "route-register", "route-remove", "route-register-locked", "route-remove-locked",
         "migration-inspect", "migrate-authenticated", "rollback-authenticated",
         "finalize-authenticated", "verify-authenticated",
@@ -224,6 +241,8 @@ def _run_remote(
         "finalize-authenticated", "verify-authenticated",
     }:
         args.append(str(expected) if expected is not None else "")
+    else:
+        args.append("")  # Preserve EXPECTED slot before authenticated-origin mode.
     args.append("true" if authenticated_origin else "false")
     remote_command = "sudo -n bash -s -- " + " ".join(shlex.quote(item) for item in args)
     completed = subprocess.run(
@@ -241,13 +260,13 @@ def _run_remote(
 
 
 @contextmanager
-def route_transaction_lock(name: str, scope: str) -> Iterator[None]:
+def route_transaction_lock(name: str, scope: str, *, connector_change: bool = False) -> Iterator[None]:
     """Serialize route mutations and recovery through the target's shared-scope lock."""
     scope = _slug(scope, "scope")
     profile = load_profile(name)
     access = verify_access(profile)
     remote_command = "sudo -n bash -s -- " + " ".join(
-        shlex.quote(item) for item in ("route-lock", scope, "", "", "")
+        shlex.quote(item) for item in ("route-lock", scope, "connector" if connector_change else "", "", "")
     )
     args = ssh_args(profile, access["address"], command=remote_command)
     args[1:1] = ["-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=2"]
@@ -520,7 +539,8 @@ def _delete_tunnel(api_token: str, account_id: str, tunnel_id: str) -> None:
     )
 
 
-def apply_cloudflare_ingress(plan: dict[str, Any], *, api_token: str) -> dict[str, Any]:
+def apply_cloudflare_ingress(plan: dict[str, Any], *, api_token: str,
+                             _lock_held: bool = False) -> dict[str, Any]:
     """Apply exactly one reviewed shared Cloudflare ingress plan."""
     required = {
         "targetName", "scope", "action", "zone", "tunnelName", "existingTunnel",
@@ -536,6 +556,9 @@ def apply_cloudflare_ingress(plan: dict[str, Any], *, api_token: str) -> dict[st
 
     name = plan["targetName"]
     scope = plan["scope"]
+    if not _lock_held:
+        with route_transaction_lock(name, scope, connector_change=True):
+            return apply_cloudflare_ingress(plan, api_token=api_token, _lock_held=True)
     zone = cloudflare_api.resolve_zone(api_token, plan["zone"]["zoneName"])
     if zone != plan["zone"]:
         raise DeploymentKitError("Cloudflare zone identity changed after planning; create a fresh plan.")
@@ -578,7 +601,7 @@ def apply_cloudflare_ingress(plan: dict[str, Any], *, api_token: str) -> dict[st
         _run_remote(
             profile,
             access["address"],
-            remote_action,
+            remote_action + "-locked",
             scope=scope,
             metadata=metadata,
             tunnel_token=token,
@@ -724,6 +747,545 @@ def _split_ingress(config: dict[str, Any]) -> tuple[list[dict[str, Any]], dict[s
     if any(not isinstance(item, dict) for item in rules):
         raise DeploymentKitError("Cloudflare tunnel contains a malformed ingress rule.")
     return [deepcopy(item) for item in rules], deepcopy(ingress[-1])
+
+
+def protected_public_rule(plan: ProtectedPublicPlan) -> dict[str, Any]:
+    return {"hostname": plan.authority, "service": plan.service,
+            "originRequest": {"httpHostHeader": plan.authority}}
+
+
+def protected_public_route_delta(config: dict[str, Any], plan: ProtectedPublicPlan,
+                                 action: str, binding: dict[str, Any] | None) -> dict[str, Any]:
+    """Plan only, preserving sibling order and the existing final 404.
+
+    The caller verifies host/owner custody and exact snapshots under the
+    protected scope transaction; this does not authorize provider writes.
+    """
+    if action not in ("public-activate", "public-reactivate", "public-remove"):
+        raise DeploymentKitError("Unsupported protected public route action.")
+    if (binding is None) != (action == "public-activate"):
+        raise DeploymentKitError("Protected route action differs from existing ownership.")
+    expected = protected_public_rule(plan)
+    if binding is not None:
+        validate_provider_binding(binding)
+        if binding["ruleSha256"] != protected_digest(expected):
+            raise DeploymentKitError("Protected public rule differs from committed ownership.")
+    rules, final_rule = _split_ingress(config)
+    exact_count = 0
+    for rule in rules:
+        hostname = rule.get("hostname")
+        if not isinstance(hostname, str) or not hostname:
+            raise DeploymentKitError("Earlier catch-all ingress rule could shadow the protected route.")
+        normalized = hostname.lower().rstrip(".")
+        if "*" in normalized:
+            if (not normalized.startswith("*.") or normalized.count("*") != 1
+                    or plan.authority.endswith(normalized[1:])
+                    or plan.authority == normalized[2:]):
+                raise DeploymentKitError("Wildcard ingress rule could shadow the protected route.")
+        if normalized == plan.authority:
+            if rule != expected:
+                raise DeploymentKitError("Conflicting or path-specific protected hostname rule.")
+            exact_count += 1
+        elif rule.get("service") == plan.service:
+            raise DeploymentKitError("Another hostname already references the protected socket.")
+    if action == "public-activate":
+        if exact_count:
+            raise DeploymentKitError("Existing exact rule is not owned by an unconfigured route.")
+        rules.append(expected)
+    else:
+        if exact_count != 1:
+            raise DeploymentKitError("Protected route must have exactly one owned ingress rule.")
+        if action == "public-remove":
+            rules = [rule for rule in rules if rule != expected]
+    desired = deepcopy(config)
+    desired["ingress"] = rules + [final_rule]
+    return desired
+
+
+def protected_public_dns(records: list[dict[str, Any]], plan: ProtectedPublicPlan,
+                         host: dict[str, Any], *, binding: dict[str, Any] | None,
+                         creating: bool = False) -> dict[str, Any] | None:
+    """Use the existing DNS ownership marker and exact recorded provider ID.
+
+    A new route requires no preexisting DNS. After an attributable create,
+    the caller may observe the created record and bind its exact ID/digest.
+    """
+    spec = {"ownerRepo": plan.owner_repo, "appSlug": plan.app_slug,
+            "environment": plan.environment, "publicHostname": plan.authority}
+    record = _exact_dns_record(records, spec=spec, tunnel_id=host["tunnelId"])
+    if record is not None and (record.get("name") != plan.authority or
+            not isinstance(record.get("id"), str) or
+            re.fullmatch(r"[0-9a-f]{32}", record["id"]) is None):
+        raise DeploymentKitError("Protected DNS record identity or exact hostname differs.")
+    if binding is None:
+        if record is not None and not creating:
+            raise DeploymentKitError("Preexisting DNS is not owned by this new protected binding.")
+        if creating and record is None:
+            raise DeploymentKitError("Created protected DNS record was not observed.")
+    else:
+        validate_provider_binding(binding)
+        if (any(host[key] != binding[key] for key in ("accountId", "zoneId", "tunnelId"))
+                or record is None or record["id"] != binding["dnsRecordId"]
+                or _config_snapshot(record) != binding["dnsRecordSha256"]):
+            raise DeploymentKitError("Protected DNS record or provider ownership drifted.")
+    return deepcopy(record)
+
+
+def protected_provider_binding(plan: ProtectedPublicPlan, host: dict[str, Any],
+                               record: dict[str, Any]) -> dict[str, str]:
+    # The caller has verified attribution against the durable reviewed intent.
+    exact = protected_public_dns([record], plan, host, binding=None, creating=True)
+    binding = {key: host[key] for key in ("accountId", "zoneId", "tunnelId")}
+    binding.update(ruleSha256=protected_digest(protected_public_rule(plan)),
+                   dnsRecordId=exact["id"], dnsRecordSha256=_config_snapshot(exact))
+    validate_provider_binding(binding)
+    return binding
+
+
+
+def review_protected_provider_plan(
+    plan: ProtectedPublicPlan, host: dict[str, Any], action: str,
+    binding: dict[str, Any] | None, config: dict[str, Any],
+    records: list[dict[str, Any]], *, preplan_freeze: str,
+) -> dict[str, Any]:
+    """Build the private, nonsecret exact provider snapshot for owner review.
+
+    The caller must check the scope freeze before collecting the snapshots;
+    this pure helper also refuses an absent or wrong-scope assertion. Neither
+    the assertion nor the resulting plan grants custody or write authority.
+    """
+    if preplan_freeze != _required_preplan_change_freeze_acknowledgement(plan.scope):
+        raise DeploymentKitError("Protected provider planning requires the exact scope freeze.")
+    if (set(host) != _STATUS_KEYS or host["scope"] != plan.scope
+            or host["state"] != "ready" or host["authenticatedOrigin"] is not True):
+        raise DeploymentKitError("Protected provider planning requires the exact ready authenticated scope.")
+    if _first_level_public_hostname(plan.authority, host["zoneName"]) != plan.authority:
+        raise DeploymentKitError("Protected hostname differs from the exact scope zone.")
+    for key in ("accountId", "zoneId"):
+        if not isinstance(host[key], str) or not re.fullmatch(r"[0-9a-f]{32}", host[key]):
+            raise DeploymentKitError("Malformed protected provider account or zone identity.")
+    if not isinstance(host["tunnelId"], str) or not re.fullmatch(
+        r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", host["tunnelId"]
+    ):
+        raise DeploymentKitError("Malformed protected provider tunnel identity.")
+    desired = protected_public_route_delta(config, plan, action, binding)
+    previous_dns = protected_public_dns(records, plan, host, binding=binding)
+    if action == "public-activate":
+        # The provider allocates the record ID and timestamps. Review the
+        # exact requested fields now; bind the observed ID/full record only
+        # after an attributable create under the same durable operation.
+        desired_dns = {"name": plan.authority, "type": "CNAME",
+                       "content": host["tunnelId"] + ".cfargotunnel.com",
+                       "proxied": True, "comment": _dns_marker(plan.as_payload()),
+                       "ttl": 1}
+    elif action == "public-remove":
+        desired_dns = None
+    else:
+        desired_dns = deepcopy(previous_dns)
+    return {
+        "schemaVersion": 1, "action": action, "route": plan.as_payload(),
+        "hostStatusSnapshot": _status_snapshot(host),
+        "provider": {key: host[key] for key in ("accountId", "zoneId", "tunnelId")},
+        "priorBinding": deepcopy(binding),
+        "previousConfig": deepcopy(config), "desiredConfig": desired,
+        "previousDns": previous_dns, "desiredDns": desired_dns,
+    }
+
+
+def protected_provider_freeze_acknowledgement(reviewed: dict[str, Any]) -> str:
+    """Bind the operator's continuing freeze assertion to the full plan."""
+    plan = ProtectedPublicPlan.from_payload(reviewed["route"])
+    return (f"{AUTHENTICATED_ORIGIN_CHANGE_FREEZE_PHRASE} "
+            f"scope={plan.scope} context={protected_digest(reviewed)}")
+
+
+def protected_provider_intent(
+    reviewed: dict[str, Any], plan: ProtectedPublicPlan, host: dict[str, Any],
+    action: str, binding: dict[str, Any] | None, config: dict[str, Any],
+    records: list[dict[str, Any]], *, freeze_ack: str,
+) -> dict[str, str]:
+    """Rebuild from fresh observations before the holder records intent.
+
+    Whole reviewed snapshots remain in the private plan; only bounded hashes
+    enter the owner journal. Creation DNS intent hashes the requested fields,
+    not an invented provider record ID. No provider effects occur here.
+    """
+    current = review_protected_provider_plan(
+        plan, host, action, binding, config, records,
+        preplan_freeze=_required_preplan_change_freeze_acknowledgement(plan.scope),
+    )
+    if reviewed != current or freeze_ack != protected_provider_freeze_acknowledgement(current):
+        raise DeploymentKitError("Protected provider plan or exact continuing freeze changed; replan.")
+    return {
+        "planSha256": protected_digest(current),
+        "routeIdentitySha256": plan.route_identity_sha256,
+        "priorBindingSha256": protected_digest(binding),
+        "previousConfigSha256": protected_digest(current["previousConfig"]),
+        "desiredConfigSha256": protected_digest(current["desiredConfig"]),
+        "previousDnsSha256": protected_digest(current["previousDns"]),
+        "desiredDnsSha256": protected_digest(current["desiredDns"]),
+    }
+
+
+
+
+def verify_committed_protected_provider(reviewed, plan, host, committed, record, config, records, *, freeze_ack):
+    """GET-only proof of exact committed ownership, not pending recovery."""
+    if (host.get("scope") != plan.scope or host.get("state") != "ready"
+            or host.get("authenticatedOrigin") is not True
+            or record["plan"] != plan.as_payload()):
+        raise DeploymentKitError("Exact committed authenticated scope required.")
+    binding = record["binding"]
+    if committed["action"].startswith("public-"):
+        if not isinstance(reviewed, dict) or reviewed.get("action") != committed["action"]:
+            raise DeploymentKitError("Original reviewed provider plan required for committed public operation.")
+        dns = reviewed["previousDns"]
+        intent = protected_provider_intent(
+            reviewed, plan, host, committed["action"], reviewed["priorBinding"],
+            reviewed["previousConfig"], [] if dns is None else [dns], freeze_ack=freeze_ack)
+        if (committed.get("publicIntent") != intent
+                or not _reviewed_config_matches(config, reviewed["desiredConfig"])):
+            raise DeploymentKitError("Committed public provider intent or whole configuration differs.")
+        if committed["action"] == "public-activate":
+            if binding is None or binding != committed.get("publicBinding"):
+                raise DeploymentKitError("Committed activation binding differs.")
+        elif committed["action"] == "public-reactivate":
+            if binding != reviewed["priorBinding"]:
+                raise DeploymentKitError("Committed reactivation binding differs.")
+        elif binding is not None:
+            raise DeploymentKitError("Committed removal still owns a provider binding.")
+    elif reviewed is not None or freeze_ack != _required_preplan_change_freeze_acknowledgement(plan.scope):
+        raise DeploymentKitError("Private lifecycle link requires the exact active scope freeze, not a provider plan.")
+    # For private lifecycle commits no provider mutation occurred. Verify the
+    # entire current rule graph for conflicts, exact owned rule/DNS (or absence),
+    # and bind the complete observed snapshots to the explicit cleanup review.
+    protected_public_route_delta(config, plan,
+        "public-activate" if binding is None else "public-reactivate", binding)
+    protected_public_dns(records, plan, host, binding=binding)
+    return {"configSha256": protected_digest(config), "dnsSha256": protected_digest(records)}
+
+
+def classify_protected_provider_recovery(
+    reviewed: dict[str, Any], plan: ProtectedPublicPlan, host: dict[str, Any],
+    pending: dict[str, Any], config: dict[str, Any], records: list[dict[str, Any]],
+    *, operation_id: str, freeze_ack: str,
+) -> dict[str, Any]:
+    """Classify exact interrupted intent without granting any effect authority.
+
+    Caller must independently establish custody, local closure and completion
+    of any in-flight request. This never clears HOLD, replays or reopens.
+    """
+    from .remote_auth_public import validate_public_steps, provider_attempts_resolved
+
+    action = reviewed.get("action")
+    if (not isinstance(operation_id, str) or not re.fullmatch(r"[0-9a-f]{32}", operation_id)
+            or pending.get("operationId") != operation_id or pending.get("action") != action):
+        raise DeploymentKitError("Recovery requires the exact pending public operation.")
+    previous_dns = reviewed["previousDns"]
+    intent = protected_provider_intent(
+        reviewed, plan, host, action, reviewed["priorBinding"], reviewed["previousConfig"],
+        [] if previous_dns is None else [previous_dns], freeze_ack=freeze_ack)
+    if pending.get("publicIntent") != intent:
+        raise DeploymentKitError("Recovery plan differs from the durable pending intent.")
+    steps = pending.get("publicSteps")
+    validate_public_steps(steps, action, intent)
+    done = {step["name"] for step in steps}
+    binding = pending.get("publicBinding")
+    if binding is not None:
+        validate_provider_binding(binding)
+        if (action != "public-activate" or "dnsVerified" not in done
+                or any(binding[key] != host[key] for key in ("accountId", "zoneId", "tunnelId"))
+                or binding["ruleSha256"] != protected_digest(protected_public_rule(plan))):
+            raise DeploymentKitError("Recovery binding differs from durable activation evidence.")
+
+    if _reviewed_config_matches(config, reviewed["previousConfig"]):
+        config_state = "old"
+    elif _reviewed_config_matches(config, reviewed["desiredConfig"]):
+        config_state = "desired"
+    else:
+        config_state = "third"
+
+    attributed = False
+    if records == ([] if previous_dns is None else [previous_dns]):
+        dns_state = "old"
+    elif action == "public-remove" and records == []:
+        dns_state = "desired"
+    elif action == "public-activate" and isinstance(records, list) and len(records) == 1:
+        try:
+            exact = protected_public_dns(records, plan, host, binding=None, creating=True)
+            requested = reviewed["desiredDns"]
+            if {key: exact.get(key) for key in requested} != requested:
+                dns_state = "third"
+            else:
+                dns_state = "desired"
+                attributed = binding is not None and protected_provider_binding(plan, host, exact) == binding
+        except DeploymentKitError:
+            dns_state = "third"
+    else:
+        dns_state = "third"
+
+    # Candidate deltas only. Require exact fresh observations, completed
+    # request, independently verified closure and authorized live custody
+    # before restoration. Never recreate deleted DNS or overwrite third state.
+    restore_config = False
+    delete_created_dns = False
+    if config_state != "third" and dns_state != "third":
+        if action == "public-activate":
+            safe_dns = dns_state == "old" or attributed
+            restore_config = (safe_dns and config_state == "desired" and "ruleVerified" in done)
+            delete_created_dns = (attributed and "ruleVerified" in done)
+        elif action == "public-remove":
+            restore_config = (dns_state == "old" and config_state == "desired"
+                              and "ruleVerified" in done)
+    return {
+        "operationId": operation_id, "planSha256": intent["planSha256"],
+        "configState": config_state, "dnsState": dns_state,
+        "createdDnsAttributed": attributed,
+        "observedConfigSha256": protected_digest(config), "observedDnsSha256": protected_digest(records),
+        "inFlightResolved": provider_attempts_resolved(pending) and "publicRollback" not in pending,
+        "candidateRestoreConfig": restore_config,
+        "candidateDeleteCreatedDns": delete_created_dns,
+        "hold": True, "writeAuthorized": False,
+    }
+
+
+def protected_rollback_delta(classification, pending):
+    """A private review subject, not effect authorization."""
+    from .remote_auth_public import validate_rollback_delta
+    if (not classification["inFlightResolved"] or
+            not (classification["candidateRestoreConfig"] or classification["candidateDeleteCreatedDns"])):
+        return None
+    delta = {key: classification[key] for key in (
+        "operationId", "planSha256", "configState", "dnsState",
+        "observedConfigSha256", "observedDnsSha256")}
+    delta.update(restoreConfig=classification["candidateRestoreConfig"],
+                 deleteCreatedDns=classification["candidateDeleteCreatedDns"])
+    validate_rollback_delta(pending, delta)
+    return delta
+
+
+def protected_rollback_acknowledgement(delta):
+    return (f"operation={delta['operationId']} plan={delta['planSha256']} "
+            f"rollback={protected_digest(delta)}")
+
+
+def execute_protected_provider_rollback(reviewed, plan, host, session, initial, config, records,
+                                        *, api_token, authorization, freeze_ack, rollback_ack):
+    """Reverse only attributable effects; durable HOLD is never cleared."""
+    action = reviewed["action"]
+    required = (PUBLIC_INGRESS_ROUTE_REMOVE_PHRASE if action == "public-remove"
+                else PUBLIC_INGRESS_ROUTE_WRITE_PHRASE)
+    if authorization != required or initial["scopeLink"] != "exact":
+        raise DeploymentKitError("Exact route authorization and scope link required for rollback.")
+    pending = initial["pending"]
+    classification = classify_protected_provider_recovery(
+        reviewed, plan, host, pending, config, records,
+        operation_id=session.operation_id, freeze_ack=freeze_ack)
+    delta = protected_rollback_delta(classification, pending)
+    if delta is None or rollback_ack != protected_rollback_acknowledgement(delta):
+        raise DeploymentKitError("Rollback requires the exact reviewed fresh reverse delta.")
+    if session.exchange("rollback-begin", delta=delta) != {"begun": True}:
+        raise DeploymentKitError("Rollback intent was not durably acknowledged.")
+    provider = reviewed["provider"]
+    before_config, before_dns = config, records
+    prior_dns = [] if reviewed["previousDns"] is None else [reviewed["previousDns"]]
+
+    def check(step, effect="read"):
+        if session.exchange("rollback-check", step=step, effect=effect) != {"checked": True}:
+            raise DeploymentKitError("Rollback holder observation was not acknowledged.")
+
+    def observe(step, expected_config, expected_dns, *, normalized=False):
+        check(step)
+        observed_config = cloudflare_api.get_tunnel_configuration(
+            api_token, provider["accountId"], provider["tunnelId"])
+        check(step)
+        observed_dns = cloudflare_api.list_dns_records(api_token, provider["zoneId"], name=plan.authority)
+        matches = (_reviewed_config_matches(observed_config, expected_config)
+                   if normalized else observed_config == expected_config)
+        if not matches or observed_dns != expected_dns:
+            raise DeploymentKitError("Rollback snapshot changed; retain HOLD without further effects.")
+
+    def record(step, sha):
+        if session.exchange("rollback-record", step=step, sha256=sha) != {"recorded": True}:
+            raise DeploymentKitError("Rollback observation was not durably acknowledged.")
+
+    if delta["deleteCreatedDns"]:
+        observe("dnsRollbackAttempt", before_config, before_dns)
+        record("dnsRollbackAttempt", delta["observedDnsSha256"])
+        observe("dnsRollbackAttempt", before_config, before_dns)
+        check("dnsRollbackAttempt", "dns-write")
+        cloudflare_api.delete_dns_record(api_token, provider["zoneId"], pending["publicBinding"]["dnsRecordId"])
+        observe("dnsRollbackVerified", before_config, [])
+        record("dnsRollbackVerified", protected_digest([]))
+        before_dns = []
+    if delta["restoreConfig"]:
+        observe("ruleRollbackAttempt", before_config, before_dns)
+        record("ruleRollbackAttempt", delta["observedConfigSha256"])
+        observe("ruleRollbackAttempt", before_config, before_dns)
+        check("ruleRollbackAttempt", "rule-write")
+        cloudflare_api.update_tunnel_configuration(
+            api_token, provider["accountId"], provider["tunnelId"], deepcopy(reviewed["previousConfig"]))
+        observe("ruleRollbackVerified", reviewed["previousConfig"], before_dns, normalized=True)
+        record("ruleRollbackVerified", pending["publicIntent"]["previousConfigSha256"])
+    observe("finish", reviewed["previousConfig"], prior_dns, normalized=True)
+    if session.exchange("finish", binding=None) != {"hold": True, "rollbackVerified": True}:
+        raise DeploymentKitError("Rollback final observation was not acknowledged.")
+    return {"operationId": session.operation_id, "hold": True, "rollbackVerified": True,
+            "localExposure": "closed", "writeAuthorized": False}
+
+
+def execute_protected_provider_steps(
+    reviewed: dict[str, Any], plan: ProtectedPublicPlan, host: dict[str, Any],
+    session: Any, *, api_token: str, authorization: str, freeze_ack: str,
+) -> dict[str, str] | None:
+    """Operator-side provider sequence for an already-held protected intent.
+
+    The finite session's holder must have recorded this exact plan, own all
+    locks, enforce step order, and observe local closure before acknowledging
+    any check. No caller may use this as a standalone route-write entrypoint.
+    No retries, reconnects, local exposure changes or rollback are performed
+    here. On failure the caller must preserve HOLD and inspect exact custody.
+    The token stays on the operator; it is never included in session frames.
+    """
+    action = reviewed["action"]
+    required = (PUBLIC_INGRESS_ROUTE_REMOVE_PHRASE if action == "public-remove"
+                else PUBLIC_INGRESS_ROUTE_WRITE_PHRASE)
+    if authorization != required:
+        raise DeploymentKitError("Protected provider step requires the exact route authorization.")
+    prior = reviewed["priorBinding"]
+    previous_dns = reviewed["previousDns"]
+    desired_dns = reviewed["desiredDns"]
+    previous_config = reviewed["previousConfig"]
+    desired_config = reviewed["desiredConfig"]
+    intent = protected_provider_intent(
+        reviewed, plan, host, action, prior, previous_config,
+        [] if previous_dns is None else [previous_dns], freeze_ack=freeze_ack,
+    )
+    plan_sha = intent["planSha256"]
+    provider = reviewed["provider"]
+
+    def check(step: str, effect: str = "read") -> None:
+        reply = session.exchange("check", step=step, effect=effect)
+        if reply != {"checked": True, "planSha256": plan_sha}:
+            raise DeploymentKitError("Protected holder did not acknowledge the exact reviewed intent.")
+
+    def record(step: str, sha: str) -> None:
+        reply = session.exchange("record", step=step, sha256=sha)
+        if reply != {"recorded": True, "planSha256": plan_sha}:
+            raise DeploymentKitError("Protected holder did not durably acknowledge the exact step.")
+
+    def read_config(step: str) -> dict[str, Any]:
+        check(step)
+        return cloudflare_api.get_tunnel_configuration(
+            api_token, provider["accountId"], provider["tunnelId"])
+
+    def read_dns(step: str) -> list[dict[str, Any]]:
+        check(step)
+        return cloudflare_api.list_dns_records(api_token, provider["zoneId"], name=plan.authority)
+
+    def config_state(actual: dict[str, Any]) -> str:
+        if _reviewed_config_matches(actual, previous_config):
+            return "old"
+        if _reviewed_config_matches(actual, desired_config):
+            return "desired"
+        return "third"
+
+    def dns_state(records: list[dict[str, Any]]) -> str:
+        if records == ([] if previous_dns is None else [previous_dns]):
+            return "old"
+        if action == "public-remove" and records == []:
+            return "desired"
+        if action == "public-activate" and len(records) == 1:
+            try:
+                exact = protected_public_dns(records, plan, host, binding=None, creating=True)
+            except DeploymentKitError:
+                return "third"
+            if {key: exact.get(key) for key in desired_dns} == desired_dns:
+                return "desired"
+        return "third"
+
+    def require_config(step: str, expected: dict[str, Any]) -> None:
+        if not _reviewed_config_matches(read_config(step), expected):
+            raise DeploymentKitError("Protected tunnel configuration changed; retain HOLD.")
+
+    def require_dns(step: str, expected: dict[str, Any] | None) -> None:
+        if read_dns(step) != ([] if expected is None else [expected]):
+            raise DeploymentKitError("Protected DNS snapshot changed; retain HOLD.")
+
+    def uncertain(step: str, observe, classify, cause: Exception):
+        # A failed response does not establish that the request completed,
+        # even if a same-holder read sees the desired value. No subsequent
+        # provider effect is permitted without independently resolving that
+        # ambiguity. A lost holder prevents even this read.
+        try:
+            state = classify(observe(step))
+        except Exception:
+            raise DeploymentKitError(
+                "Protected provider response and subsequent observation are uncertain; retain HOLD."
+            ) from cause
+        raise DeploymentKitError(
+            f"Protected provider response uncertain; observed {state} state, retain HOLD without retry."
+        ) from cause
+
+    if action == "public-reactivate":
+        require_config("providerVerified", previous_config)
+        require_dns("providerVerified", previous_dns)
+        record("providerVerified", protected_digest({
+            "config": intent["previousConfigSha256"], "dns": intent["previousDnsSha256"]}))
+        return deepcopy(prior)
+
+    require_dns("ruleAttempt", previous_dns)
+    require_config("ruleAttempt", previous_config)
+    record("ruleAttempt", intent["previousConfigSha256"])
+    # Reobserve after the durable attempt, immediately before the write.
+    require_dns("ruleAttempt", previous_dns)
+    require_config("ruleAttempt", previous_config)
+    check("ruleAttempt", "rule-write")
+    try:
+        cloudflare_api.update_tunnel_configuration(
+            api_token, provider["accountId"], provider["tunnelId"], deepcopy(desired_config))
+    except Exception as exc:
+        uncertain("ruleVerified", read_config, config_state, exc)
+    require_config("ruleVerified", desired_config)
+    record("ruleVerified", intent["desiredConfigSha256"])
+
+    require_config("dnsAttempt", desired_config)
+    require_dns("dnsAttempt", previous_dns)
+    record("dnsAttempt", intent["previousDnsSha256"])
+    require_config("dnsAttempt", desired_config)
+    require_dns("dnsAttempt", previous_dns)
+    check("dnsAttempt", "dns-write")
+    try:
+        if action == "public-activate":
+            created = cloudflare_api.create_dns_cname(
+                api_token, provider["zoneId"], name=desired_dns["name"],
+                content=desired_dns["content"], comment=desired_dns["comment"])
+        else:
+            cloudflare_api.delete_dns_record(api_token, provider["zoneId"], previous_dns["id"])
+    except Exception as exc:
+        uncertain("dnsVerified", read_dns, dns_state, exc)
+
+    records = read_dns("dnsVerified")
+    if dns_state(records) != "desired":
+        raise DeploymentKitError("Protected DNS effect did not reach the reviewed desired state; retain HOLD.")
+    if action == "public-activate":
+        exact = protected_public_dns(records, plan, host, binding=None, creating=True)
+        if not isinstance(created, dict) or created.get("id") != exact["id"]:
+            raise DeploymentKitError("Created protected DNS record cannot be attributed; retain HOLD.")
+        binding = protected_provider_binding(plan, host, exact)
+    else:
+        binding = None
+    require_config("dnsVerified", desired_config)
+    # Reobserve the full attributable record (or absence) before acknowledging
+    # the reviewed DNS intent; actual provider ID/hash must be bound by the
+    # host before local exposure can open.
+    require_dns("dnsVerified", exact if action == "public-activate" else None)
+    record("dnsVerified", intent["desiredDnsSha256"])
+    if action == "public-activate":
+        reply = session.exchange("bind", binding=binding, record=exact)
+        if reply != {"bound": True, "planSha256": plan_sha}:
+            raise DeploymentKitError("Exact provider binding was not durably acknowledged; retain HOLD.")
+    return binding
 
 
 def _migration_ingress_config(
@@ -1066,7 +1628,7 @@ def apply_authenticated_origin_migration(
             "The required scope- and context-bound Cloudflare change-freeze acknowledgement is missing or invalid."
         )
     if not _lock_held:
-        with route_transaction_lock(plan["targetName"], plan["scope"]):
+        with route_transaction_lock(plan["targetName"], plan["scope"], connector_change=True):
             return apply_authenticated_origin_migration(
                 plan,
                 api_token=api_token,

@@ -67,6 +67,14 @@
       "destination": "tools/project-forge-auth-kit/src/ProjectForge.Auth.Runtime/ProjectAuthLocalKeyRing.cs"
     },
     {
+      "source": "src/ProjectForge.Auth.Runtime/ProjectAuthIsolatedRecoveryCommand.cs",
+      "destination": "tools/project-forge-auth-kit/src/ProjectForge.Auth.Runtime/ProjectAuthIsolatedRecoveryCommand.cs"
+    },
+    {
+      "source": "src/ProjectForge.Auth.Runtime/ProjectAuthRecoveredAdmission.cs",
+      "destination": "tools/project-forge-auth-kit/src/ProjectForge.Auth.Runtime/ProjectAuthRecoveredAdmission.cs"
+    },
+    {
       "source": "src/ProjectForge.Auth.Runtime/ProjectAuthRecoveryAdmission.cs",
       "destination": "tools/project-forge-auth-kit/src/ProjectForge.Auth.Runtime/ProjectAuthRecoveryAdmission.cs"
     },

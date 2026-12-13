@@ -206,3 +206,41 @@ deployments and ordinary SQLite backup behavior remain unchanged.
 ## Non-scope
 
 This contract does not implement generic secret archival, provider-specific secret storage, key transport, key rotation, session/token mutation, or a general database/application restore workflow. Those require separate requirements, plan approval, implementation review, and release/adoption gates.
+
+
+## Reviewed protected Production Auth admission (coordinated recovery scope)
+
+An affected protected Production Auth store must have separately accepted
+same-image isolated recovery evidence before ordinary serving or public opening.
+Use the existing private reviewed deployment plan and a separate mode-0600
+`--production-recovery-review` JSON file with `remote-auth serve`, `resume`,
+`public-activate`, or `public-reactivate`. The review binds the accepted
+component revision/artifact, exact immutable image/config, policy, selected
+Production topology and nonconnector plan projection, distinct isolated
+source/destination scope, verified backup inventory, completion and closed
+runtime evidence, and separate durable owner acceptance. The review digest is
+recorded in the existing owner journal when private serving is established;
+public opening and its read-only planning observation must present the same
+committed digest. Do not construct a review
+from a health probe, a generic readiness flag or unaccepted synthetic evidence.
+This is an owner-reviewed input under the established trusted operator boundary,
+not a signed or remotely verified attestation.
+
+`observe` and `forward-open` accept the same review file for ordinary
+Production serving; an observation without the matching review does not report
+serving admission. Closed setup/capture and exact stop/forward-close/removal
+remain separate; they neither need nor accept serving authority merely to close.
+All existing Production and public-route authorization phrases still apply.
+This does not authorize a live restore/failover, Production deployment, passkey
+activation, or valuable-data acceptance. The complete application backup set,
+compatible rollback and operational backup readiness remain separate obligations.
+
+### Disposable Production public and connector lifecycle qualification
+
+The focused `PF_PRODUCTION_PUBLIC_ONLY=1` SSH fixture exercises Production-class dual authority and recovery-review admission for public activation and GET-only reactivation, followed by closure. Its actual internal-only Docker Compose connector runs the pinned image with a credential-free static probe and a single extra read-only fixture bind. Only the executable, probe bind and corresponding expected Compose bytes are substituted in the embedded test source. The normal unmodified connector admission rejects that probe; separate canonical stopped-create and live-network tests remain required. The fixture exercises actual owner and scope locks, stop/create/attribute/start/commit, exact same-pin observation, local receipt loss and committed successor reconstruction, unchanged provider state and enrolled custody. This is not a real Cloudflare edge connection, registry-image or Production acceptance.
+
+Connector replacement comparison retains the exact per-container fingerprint and independently verified canonical Compose and effective mount inventory. Docker Compose v2.40.3 `buildContainerMountOptions` iterates a map keyed by target before `buildContainerVolumes` appends short bind strings; equivalent order permutations may occur across recreations. Normalize only the ordering of exact short-form read-only binds whose destinations are distinct and disjoint, with no additional Mount API declarations. Refuse changed source, mode, destination, duplicate or overlapping bind and all other fingerprint differences. This does not normalize the generic container fingerprint or permit adoption of an unknown CID.
+
+### Source-review interruption custody
+
+Recovery planning is a logical source/backup observation, but the Auth command acquires writable SQLite/runtime/admin leases. The host now durably fences this observation with the existing owner intent and retained one-shot job mechanism: create stopped, record exact CID and fingerprint, start, verify clean exit, mark closure, remove exact stopped job, re-observe unchanged source/backup and only then clear the transient review intent. The previous committed backup and sequence remain unchanged. Loss before attribution never starts the unknown container; loss after attribution leaves HOLD and allows only existing `recover-stop` with the original exact pending operation and app authority. Stop-only does not remove the job, clear HOLD, repeat review, restore or resume. Unknown identity remains held for explicit disposition. Connector stop-only likewise uses original durable Production custody and both existing authorities despite current topology drift; normal planning/admission still requires current topology.

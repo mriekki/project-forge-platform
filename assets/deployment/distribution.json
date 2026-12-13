@@ -260,6 +260,18 @@
       "destination": "tools/project-forge-deployment/project_forge_deployment/remote_auth_state.py"
     },
     {
+      "source": "src/project_forge_deployment/remote_auth_public.py",
+      "destination": "tools/project-forge-deployment/project_forge_deployment/remote_auth_public.py"
+    },
+    {
+      "source": "src/project_forge_deployment/remote_auth_public_scope.py",
+      "destination": "tools/project-forge-deployment/project_forge_deployment/remote_auth_public_scope.py"
+    },
+    {
+      "source": "src/project_forge_deployment/remote_auth_public_session.py",
+      "destination": "tools/project-forge-deployment/project_forge_deployment/remote_auth_public_session.py"
+    },
+    {
       "source": "src/project_forge_deployment/registry_access.py",
       "destination": "tools/project-forge-deployment/project_forge_deployment/registry_access.py"
     },

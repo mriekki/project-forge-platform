@@ -15,7 +15,7 @@ AUTHENTICATED_ORIGIN="${6:-false}"
 PLATFORM_ROOT="__PLATFORM_ROOT__"
 NETWORK_NAME="__NETWORK_NAME__"
 CADDY_CONTAINER="__CADDY_CONTAINER__"
-CLOUDFLARED_IMAGE="__CLOUDFLARED_IMAGE__@sha256:c6c7ae1d5dfdcb094ad344ed68ccffc26635c9c6be80965664c33baf064b0515"
+CLOUDFLARED_IMAGE="__CLOUDFLARED_IMAGE__"
 SCHEMA_VERSION="__SCHEMA_VERSION__"
 INGRESS_VERSION="__INGRESS_VERSION__"
 DISTRIBUTION="__DISTRIBUTION__"
@@ -51,6 +51,15 @@ MIGRATION_RECEIPT="$ROOT/.authenticated-origin-migration.receipt"
 CONTAINER="project-forge-cloudflared-$SCOPE"
 LOCK_FILE="/run/lock/project-forge-cloudflare-$SCOPE.lock"
 PLATFORM_LOCK_FILE="/run/lock/project-forge-platform.lock"
+
+# Root-owned scope link and owner-pending discovery. The encoded program
+# is the same bounded implementation used by the protected Auth driver.
+protected_public_scope_guard() {
+    local mode="$1" hostname="${2:-}"
+    local program
+    program="$(printf '%s' '__PROTECTED_PUBLIC_SCOPE_PROGRAM__' | base64 -d)"
+    python3 -c "$program" "$SCOPE" "$ROUTE_ROOT" "$REMOTE_AUTH_OWNER_ROOT/owners" "$mode" "$hostname"
+}
 
 marker_value() {
     local key="$1"
@@ -723,6 +732,7 @@ metadata_matches() {
 route_register() {
     parse_spec_value "$SPEC"
     remote_auth_refuse_reserved "$R_APP" "$R_ENV"
+    protected_public_scope_guard route "$R_PUBLIC"
     [[ "$(status | sed -n 's/^state=//p' | head -n1)" == ready ]] || {
         echo "Cloudflare ingress runtime is not ready." >&2; exit 31;
     }
@@ -768,6 +778,7 @@ EOF
 route_remove() {
     parse_spec_value "$SPEC"
     remote_auth_refuse_reserved "$R_APP" "$R_ENV"
+    protected_public_scope_guard route "$R_PUBLIC"
     local path
     path="$(route_path "$R_ROUTE")"
     [[ -f "$path" && ! -L "$path" ]] || { echo "Managed public-ingress route does not exist." >&2; exit 34; }
@@ -785,12 +796,23 @@ case "$ACTION" in
         flock -n 8 || { echo "Another platform/route operation holds the lock." >&2; exit 75; }
         exec 9>>"$LOCK_FILE"
         flock -n 9 || { echo "Another Cloudflare ingress operation holds the lock." >&2; exit 75; }
+        protected_public_scope_guard "${META:-route}"
         printf 'LOCKED\n'
         cat >/dev/null
         ;;
     install|upgrade)
+        exec 8>>"$PLATFORM_LOCK_FILE"
+        flock -n 8 || { echo "Another platform/route operation holds the lock." >&2; exit 75; }
         exec 9>>"$LOCK_FILE"
         flock -n 9 || { echo "Another Cloudflare ingress operation holds the lock." >&2; exit 75; }
+        protected_public_scope_guard connector
+        install_or_upgrade
+        status
+        ;;
+    install-locked|upgrade-locked)
+        # Legacy generic connector transaction, never a protected operation.
+        protected_public_scope_guard connector
+        ACTION="${ACTION%-locked}"
         install_or_upgrade
         status
         ;;
@@ -801,12 +823,15 @@ case "$ACTION" in
         migration_inspect
         ;;
     migrate-authenticated)
+        protected_public_scope_guard connector
         migrate_authenticated_origin
         ;;
     rollback-authenticated)
+        protected_public_scope_guard connector
         rollback_authenticated_origin
         ;;
     finalize-authenticated)
+        protected_public_scope_guard connector
         finalize_authenticated_origin
         ;;
     verify-authenticated)

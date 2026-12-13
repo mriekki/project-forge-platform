@@ -154,16 +154,32 @@ USAGE_FIELDS = {
 
 
 def _is_nonusage_interaction(record: dict) -> bool:
-    # VS Code 1.149.0 also writes untagged interaction/timing spans to this
-    # file. Do not treat them as missing-parent usage spans or sum metrics
-    # from them. Recognize the observed envelope only, not arbitrary JSON.
+    # VS Code 1.149.0 and 1.150.0 write untagged interaction/timing spans to
+    # this file. Agent Host timing spans may carry a conversation ID, but no
+    # usage attributes. Treat that one field as structural metadata only; do
+    # not retain or derive usage from it. Recognize the observed envelope only.
     if set(record) != INTERACTION_FIELDS:
         return False
     attrs, resource, events = _span_attributes(record)
     maps = [attrs, resource, *events]
     keys = {key for mapping in maps for key in mapping}
-    if any(key in USAGE_FIELDS or key.startswith("gen_ai.") for key in keys):
+    gen_ai_keys = {key for key in keys if key.startswith("gen_ai.")}
+    if any(key in USAGE_FIELDS for key in keys) or gen_ai_keys - {"gen_ai.conversation.id"}:
         return False
+    if "gen_ai.conversation.id" in gen_ai_keys:
+        # The compatibility exception is confined to the observed Agent Host
+        # attribute envelope. Do not let a timing prefix bless unrelated
+        # attributes or a conversation ID embedded in an event.
+        conversation_id = attrs.get("gen_ai.conversation.id")
+        if not isinstance(conversation_id, str) or not conversation_id:
+            return False
+        if any("gen_ai.conversation.id" in mapping for mapping in (resource, *events)):
+            return False
+        if not any(key.startswith("vscode.agent_host.") for key in attrs):
+            return False
+        if any(key != "gen_ai.conversation.id" and not key.startswith(INTERACTION_PREFIXES)
+               for key in keys):
+            return False
     if keys and not any(key.startswith(INTERACTION_PREFIXES) for key in keys):
         return False
     if not all(isinstance(record[key], str) and 0 < len(record[key]) <= 512
