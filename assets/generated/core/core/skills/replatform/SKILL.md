@@ -154,27 +154,19 @@ OUTPUT
 PROJECT_BOOTSTRAP.json — REVIEW
 ```
 
-Then make `PROJECT_BOOTSTRAP.json` the PRIMARY review subject. Before asking for Bootstrap approval:
+Present the exact `PROJECT_BOOTSTRAP.json` and target repository identity under HUMAN_GATES.md for normal material Bootstrap manifest approval. Opening the manifest is read-only presentation and never authorizes generation.
 
-1. identify the exact manifest path and target repository identity;
-2. foreground/open the formatted manifest in the best available review/editor surface when the host supports it;
-3. keep source requirements/catalog evidence as CONTEXT/TRACEABILITY rather than opening everything;
-4. only then render the normal material Bootstrap manifest approval gate.
-
-In VS Code, when available, use `projectForge.openReviewArtifact` with the exact workspace-relative `PROJECT_BOOTSTRAP.json` path. Opening the manifest is read-only presentation and never authorizes generation.
-
-Present an explicit surface summary such as:
+For example:
 
 ```text
 HUMAN REVIEW REQUIRED
 
 Gate: BOOTSTRAP MANIFEST APPROVAL
-Primary artifact: PROJECT_BOOTSTRAP.json
+Artifact: PROJECT_BOOTSTRAP.json
 State: REVIEW
-Opened: formatted editor preview / <fallback surface>
 Target: <owner/repository>
 ```
 
-If the manifest changes materially after review, foreground the changed manifest and reopen approval rather than reusing stale authorization.
+If the manifest changes materially after review, present the changed manifest and reopen approval rather than reusing stale authorization.
 
 Approval of replatform intent or manifest review is not approval to merge, release, or deploy the resulting implementation.

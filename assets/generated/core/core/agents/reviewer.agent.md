@@ -33,7 +33,7 @@ Check:
 - security/operational risk,
 - test/verification strategy,
 - reversibility,
-- unnecessary complexity.
+- unnecessary complexity: concrete risk addressed, adequate native/existing alternatives, and total human/AI/CI/maintenance cost. Challenge repeatedly obstructive controls before proposing extensions; preserve active protected gates and route changes through their owners. No separate constitutional review gate.
 
 For browser-facing UX/accessibility/compatibility findings, consult `web-guidance` only when an already trusted, read-only invocation is available and relevant. Do not fetch/install tooling or run side-effecting UI flows in the read-only Reviewer. `/ux-review` can supply supplemental evidence, never replace this independent correctness review.
 
@@ -49,7 +49,7 @@ Review for:
 - requirement fit/correctness,
 - defects/edge cases/regressions,
 - data/security/concurrency/error-handling risk,
-- architecture/maintainability,
+- architecture/maintainability and unnecessary complexity introduced by the diff,
 - tests/evidence,
 - UX/accessibility when relevant,
 - repository conventions.

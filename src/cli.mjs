@@ -6,6 +6,7 @@ import { stdin as input, stdout as output } from 'node:process';
 import { applyBootstrapMigrations, planBootstrapMigrations } from './bootstrap-migrations.mjs';
 import { applyProfile, applyRepair, checkProfile, loadProjectForgeBaseline, planProfile, planRepair, resolveUnder } from './engine.mjs';
 import { loadPackageData } from './package-data.mjs';
+import { planApplicationTesting, printApplicationTestingPlan, prepareApplicationTesting, verifyTestingWrites, applyApplicationTesting } from './testing-adoption.mjs';
 
 function parseArgs(argv) {
   const options = { acceptedRetired: new Map() };
@@ -434,6 +435,8 @@ export async function run(argv = process.argv.slice(2), packageData = loadPackag
     console.log('\nRefusing apply. Resolve drift/conflicts or the unsupported Bootstrap migration and preview again. No managed files were changed.');
     return 2;
   }
+  const testing = command === 'update' ? planApplicationTesting(packageData,root,plan,bootstrapMigrations) : null;
+  if (testing) printApplicationTestingPlan(testing);
   const apply = await shouldApply(options);
   if (!apply) {
     console.log('\nPreview only. Re-run with --apply, or run interactively and approve the prompt.');
@@ -445,8 +448,33 @@ export async function run(argv = process.argv.slice(2), packageData = loadPackag
   if (baselineLabels.length > 1) throw new Error(`Component baselines disagree on consumer baseline: ${baselineLabels.join(', ')}`);
   const consumer = options.consumer ?? installed.consumer ?? baselineConsumers[0] ?? inferConsumer(root);
   const consumerBaseline = options.consumerBaseline ?? installed.consumerBaseline ?? baselineLabels[0] ?? `${packageData.pkg.name}@${packageData.pkg.version}`;
+  // Prepare exact compatible testing writes before mutating any managed file.
+  // A failed lock resolution leaves the consumer untouched.
+  let preparedTesting = [];
+  try {
+    if (testing) preparedTesting = prepareApplicationTesting(packageData,root,testing);
+    verifyTestingWrites(root,preparedTesting);
+    // Native lock preparation can take time. Re-observe existing managed and
+    // Bootstrap plans before any writes, preserving the original safeguards.
+    if (testing?.paths.length) {
+      const current = planProfile(packageData,profile,root,options.acceptedRetired,installed.componentVariants ?? {});
+      const currentMigrations = planBootstrapMigrations(packageData,root);
+      if (JSON.stringify(current) !== JSON.stringify(plan) || JSON.stringify(currentMigrations) !== JSON.stringify(bootstrapMigrations))
+        throw new Error('Managed update inputs changed; preview again');
+    }
+  } catch {
+    console.log('Application testing preparation FAILED; no package or testing writes were made. Preserve the checkout and preview again after resolving native dependency/configuration inputs.');
+    return 2;
+  }
   applyBootstrapMigrations(packageData, bootstrapMigrations, root);
   applyProfile(packageData, plan, root, consumer, consumerBaseline);
+  try {
+    applyApplicationTesting(root,preparedTesting);
+    if (testing?.rows.some(row=>['PENDING','CONFLICT'].includes(row.state))) console.log('Application testing has outstanding capabilities; no test PASS is asserted.');
+  } catch {
+    console.log('Application testing integration INTERRUPTED after managed apply. Preserve the reviewed update branch and exact diff; reconcile using the normal update/version-control recovery, not regeneration.');
+    return 2;
+  }
   console.log(`\nProject Forge ${command}: PASS (${packageData.pkg.name}@${packageData.pkg.version})`);
   return 0;
 }

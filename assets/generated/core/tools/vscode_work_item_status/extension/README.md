@@ -78,12 +78,32 @@ or writes learning progress automatically.
 Usage is also initially hidden. Usage Report selects the exact Project from its
 local GitHub origin and refreshes the explicitly enabled registered local
 reporter before showing the selected UTC period. A failed refresh is visibly
-stale; no observations does not mean zero. Usage Setup offers optional reuse,
-configure from a previously prepared private native export, skip, or disable
-the reporter. Normal Setup offers onboarding only for an unregistered Project
-without a remembered Later or Skip choice. Native exporter settings, activation and disablement
-remain separately controlled and verified by the Developer; no AI call or
-automatic collection is performed.
+stale; no observations does not mean zero. Usage Setup can discover the
+selected personal private export on the observed supported stable
+Remote-WSL hosts, reuse configuration, defer, skip or disable the reporter.
+After explicit personal consent, Usage Setup can prepare a private host-local
+destination and copy suggested native settings when no exporter is configured.
+The Developer applies these in the actual Remote Machine scope; the extension
+never writes editor settings. Existing configured paths are checked and
+probed without storing observations before initial registration. Missing
+or empty files wait for ordinary usage. Advanced import remains explicit;
+unsupported/conflicting hosts use native guidance. Normal Setup offers
+onboarding only for an unregistered Project without a remembered Later or Skip
+choice. Inspect effective settings/overrides and confirm native activity and
+disablement separately; no AI call or automatic collection is performed.
+
+Usage Insights provides a private source-backed request timeline, observed
+token/cache/duration and conditional tool diagnostics with measured,
+correlated and unknown attribution. Retained canonical period totals remain
+separate. Start Usage Watch explicitly selects an observed Project session and
+advisory input+output limit. The status bar shows observed totals, not complete
+usage or billing; click it or Stop Usage Watch to stop. Advisory warnings
+require valid diagnostic linkage and new completed evidence; tool failure
+findings remain manual Insights. Results are refused after observed external
+disablement or configuration change. Watch is editor-window
+only, non-storing, bounded and disabled by default; no AI call, collection
+change, account action or automatic session switch. Native exporter
+completeness and supported metadata require actual host verification.
 
 Update Project Forge is a read-only stable identity check: pin the public
 descriptor commit, verify its immutable documents, compare the exact receipt

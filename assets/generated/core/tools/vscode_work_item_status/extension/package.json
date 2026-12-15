@@ -2,7 +2,7 @@
   "name": "project-forge-work-item-status",
   "displayName": "Project Forge",
   "description": "Native Project Forge Developer Console, work-item status and review-artifact helpers.",
-  "version": "0.7.0",
+  "version": "0.7.2",
   "publisher": "project-forge",
   "license": "UNLICENSED",
   "engines": {
@@ -55,7 +55,10 @@
     "onCommand:projectForge.console.testIntegration",
     "onCommand:projectForge.console.testBrowser",
     "onCommand:projectForge.console.testCoverage",
-    "onCommand:projectForge.console.testAccessibility"
+    "onCommand:projectForge.console.testAccessibility",
+    "onCommand:projectForge.console.usageInsights",
+    "onCommand:projectForge.console.usageWatchStart",
+    "onCommand:projectForge.console.usageWatchStop"
   ],
   "main": "./extension.js",
   "extensionKind": [
@@ -219,6 +222,21 @@
         "command": "projectForge.console.testAccessibility",
         "title": "Project Forge: Run Accessibility Tests",
         "icon": "$(accessibility)"
+      },
+      {
+        "command": "projectForge.console.usageInsights",
+        "title": "Project Forge: Usage Insights",
+        "icon": "$(graph)"
+      },
+      {
+        "command": "projectForge.console.usageWatchStart",
+        "title": "Project Forge: Start Usage Watch",
+        "icon": "$(graph)"
+      },
+      {
+        "command": "projectForge.console.usageWatchStop",
+        "title": "Project Forge: Stop Usage Watch",
+        "icon": "$(graph)"
       }
     ],
     "languageModelTools": [

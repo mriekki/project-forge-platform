@@ -178,3 +178,7 @@ Project Forge maintainers use a gated release workflow that resolves accepted co
 Publication uses npm Trusted Publishing (OIDC), reconstructs the exact package from pinned sources, verifies registry identity and integrity, and smoke-tests the public package from a neutral directory.
 
 See [`docs/RELEASE_PROCESS.md`](docs/RELEASE_PROCESS.md) for the technical release contract.
+
+### Existing Project application testing
+
+When supported by the exact target package, normal `update` previews compatible Project-owned application testing changes alongside the whole-profile plan. No separate updater or AI is needed. Existing tests, frameworks, custom config and mandatory validation are preserved; unresolved compatibility or missing application assertions are reported. The approved update may prepare locked native dependencies in scratch without running consumer scripts, add compatible test assets and native editor/CI bindings, and verify the reviewed write set. It never starts an app, installs browsers or accesses persistent data or providers. Custom or protected topology remains a review boundary. Actual normal tests and optional coverage/browser/accessibility are run through the Project's native commands; a package check is not test acceptance. Recover interrupted writes using the existing reviewed update branch/version control, never regeneration.

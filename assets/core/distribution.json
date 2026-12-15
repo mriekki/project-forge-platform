@@ -152,6 +152,10 @@
       "destination": "docs/process/DEPLOYMENT_ENABLEMENT.md"
     },
     {
+      "source": "core/process/CONSTITUTION.md",
+      "destination": "docs/project-forge/CONSTITUTION.md"
+    },
+    {
       "source": "core/process/HUMAN_GATES.md",
       "destination": "docs/process/HUMAN_IN_LOOP_GATES.md"
     },

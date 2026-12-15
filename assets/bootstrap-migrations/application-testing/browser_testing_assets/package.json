@@ -1,0 +1,19 @@
+{
+  "name": "project-browser-tests",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "browser:install": "playwright install chromium",
+    "test:browser": "playwright test --project=chromium",
+    "test:accessibility": "playwright test --project=accessibility",
+    "test:report": "playwright show-report"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.65.1",
+    "axe-core": "4.14.1"
+  },
+  "engines": {
+    "node": ">=22.12.0"
+  }
+}

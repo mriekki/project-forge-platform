@@ -58,6 +58,50 @@ Do not commit it or share its contents. Configure does not change IDE settings.
 Disable stops reporter refresh, not the native exporter; follow the native
 disable procedure separately.
 
+## Consent-led Usage Setup
+
+Open **Project Forge: Usage Setup** in the trusted Project. Choose Enable
+Usage Reporting (local only), Later or Skip. The explicit personal consent
+covers local discovery, private path preparation and the initial reporter
+registration/weekly refresh; never use it for employer or shared-device
+activity. No configuration is written on activation, install, update,
+Later or Skip. Existing local reporting configuration and aliases are reused.
+
+Automatic discovery is intentionally restricted to the observed stable
+Remote-WSL VS Code 1.149.0 and 1.150.0 host/settings shapes. The workspace
+extension must identify its actual Linux WSL distro and local filesystem.
+Editor inspection is not proof of effective runtime settings; verify the
+actual Remote Machine scope, no network exporter or conflicting inherited
+environment/managed policy, and that content and named identity capture are
+disabled. If any of these cannot be verified, do not enable collection.
+
+If no destination is configured, the consented Setup prepares an owner-private
+raw file below the host-specific ~/.project-forge/copilot-agent-host directory,
+separate from the reporting database. Existing data is not truncated or
+replaced. The Copy native settings action copies only the proposed keys and
+destination; it never writes editor settings. Merge the keys into the
+actual Preferences: Open Remote Settings (JSON), not Workspace settings;
+preserve unrelated settings. If the installed host does not expose an
+identity capture setting, verify the supported effective identity controls
+separately. Save work, fully restart the relevant VS Code host if needed,
+and reopen Usage Setup after ordinary activity. No automatic restart,
+background polling or additional AI invocation is required.
+
+When the configured private source is found, Setup checks that it is on the
+same host, outside Git, a regular owner-private unlinked file in a private
+directory; it rejects symlinks, unsafe ancestors and shared destinations.
+Missing or empty files wait; nonempty files receive a non-storing probe before
+initial configuration. Probe success is format evidence only; zero/partial
+observations and cached/stale reports are not complete capture or billing.
+Advanced manual import remains available on supported POSIX hosts; on unknown
+hosts, unsupported versions or conflicting configuration, follow native
+guidance rather than overriding settings or scanning unrelated files.
+
+Disable Usage Reporting stops and checks the reporter state for all configured
+Projects. It does not disable the native exporter. Follow the native
+disable/removal/restart procedure above and verify actual cessation; retain
+the private raw source and history.
+
 ## Routine use
 
     python3 -B tools/project-forge-copilot-usage/usage.py status
@@ -79,8 +123,11 @@ repository attribution. An Agent Host timing record may carry
 metadata and never persists it. This exception requires a nonempty string
 conversation ID in the span attributes, an Agent Host attribute in the same
 map and only the existing interaction attribute namespaces otherwise.
-Additional GenAI fields, unrelated attributes and event-level conversation
-IDs are not admitted by this exception. Interaction records are retained only as
+The exact service.namespace and service.name keys may also appear in that
+span attribute map as nonblank strings of at most 512 characters. They are
+structural only: their values never enter observations or attribution.
+Additional GenAI fields, unrelated attributes, event/resource service keys
+and event-level conversation IDs are not admitted by this exception. Interaction records are retained only as
 in-memory structural parent evidence when their identifiers match;
 interaction/metric records and wholly non-usage tagged traces are coverage,
 not token observations. Unknown shapes still fail explicitly. Use only a
@@ -91,13 +138,30 @@ verify with the non-storing probe before configuring reporting.
 Reports are observed usage, not a complete billing statement. Ambiguous
 repository scope and unlinked usage are excluded with coverage counts.
 Sibling invocations linked to the same recognized non-usage interaction
-can contribute observed requests when each invocation has the same approved
-repository and every tagged child is directly linked and time-contained
-by its invocation. The short-lived interaction must precede the invocations;
-it is causal linkage, not their lifecycle duration. Missing parents,
-unlinked spans and ambiguous scope do not qualify. Such traces are counted
-in partial_parent_traces; whole-invocation aggregates and nano-AIU are
-unavailable, never assumed or added from the child spans. Wholly non-usage
+can contribute observed requests when every invocation explicitly declares
+the same approved repository and shares the actual recognized interaction
+parent. Only direct, time-contained chat children qualify. Missing or
+non-direct children are not admitted; a verified direct chat may still
+qualify when other children are unlinked. The short-lived interaction must
+precede the invocations; it is causal linkage, not their lifecycle duration.
+Mixed/invalid repository scope, contradictory observed parent topology or
+time containment reject the affected trace; absent evidence is not inferred.
+Such accepted interaction-parented traces are counted in partial_parent_traces;
+partial_linkage_traces identifies those with other unlinked/non-direct tagged
+children. Whole-invocation aggregates and nano-AIU are unavailable, never
+assumed or added from the child spans. The observed_chat_spans field counts unique chat spans in the selected export; admitted_chat_spans
+counts normalized chat observations; excluded_chat_spans is their difference
+across all rejection paths. unlinked_chat_spans counts the missing/non-direct
+chat children in otherwise eligible sibling topology (including traces with
+no eligible chats); contradictory_linkage_traces counts definite sibling
+topology contradictions. These are request coverage counts, not percentages
+of tokens, total provider requests or billing. A zero admitted count is not
+zero usage. Existing retained detail is deduplicated by stable trace/span
+keys; definite observed contradictions can remove the affected detailed
+group only. Missing/rotated files and deselection do not erase history.
+Previously compacted daily totals cannot be reconciled by trace group, and
+missing historical source may prevent detection of a contradiction. Reports
+remain observed-only and must not be treated as complete or reconciled. Wholly non-usage
 tagged traces are reported separately (nonusage_traces/nonusage_spans). A complete parentless invocation retains existing
 aggregate fallback rather than summing both layers. Unsupported fractional
 or unsafe floating-point counts stay unknown (unavailable_metric_values);
@@ -167,3 +231,52 @@ Normal setup/update does not prompt again after either choice; use **Usage
 Setup** explicitly when ready. A registered/disabled Project remains governed
 by its actual configuration. Project status reads the existing database in
 read-only mode; a busy/recovery state is reported as unavailable, not repaired.
+
+
+## Personal Usage Insights and Watch
+
+Open **Usage Insights** in the existing Usage group. Explicitly confirm saved
+personal local sources, choose Project or My Usage (approved Projects only),
+a UTC period and optionally an observed session. The separate retained period
+report uses existing canonical aggregation and may be stale. Source timelines
+show at most the latest 100 admitted chat requests, with omitted count, exact
+UTC intervals and unknown/ambiguous coverage. A selected session is
+source-backed, not complete session history. Aggregate fallback and AIU are
+not added to chat totals. Cache and reasoning are subsets; tool durations and
+counts are not tokens, credits or dollars. Retention remains 90-day detail
+and 12-month daily totals; six-month detail and persistent request metadata
+are deferred.
+
+Diagnostics use the same parser and existing lock without persisting
+additional metadata. Tool and skill categories depend on supported non-content
+fields and validated scope/time linkage. Only fixed safe built-in and managed
+skill labels are displayed; MCP names/hashes, arbitrary names, tool inputs,
+results and raw identities are not emitted. Explicit failures are not inferred
+retries. Unknown/missing metadata is not zero. Input growth and tool activity
+can be measured or temporally associated, never allocated causal token cost.
+Use native Agent Debug Logs Summary and Cache Explorer for instruction/tool
+definitions and context; these may contain sensitive content, so inspect
+locally only. No automatic log export or AI analysis.
+
+**Start Usage Watch** explicitly selects one observed Project session and a
+soft observed input+output limit (0 = no limit). No retrospective crossing
+alert; newly completed observations with verified diagnostic linkage may
+cause one advisory crossing and newly evidenced comparable-context suggestions
+(five-minute cooldown). Historical tool failure findings remain in manual
+Insights, not proactive popups. Uncertain linkage or overlapping order
+suppresses warnings, not canonical observations. No interruption or settings
+change. Reporter enablement and approved configuration identity are rechecked
+before consuming each diagnostic result, including after session selection. One editor-window timer checks approximately every 30
+seconds; unchanged sources skip parsing. It recomputes the observed set
+without store writes or additional collection. It stops on unsafe/changed
+configuration or source identity, truncation, unavailable session or failed
+check; a changing source is stale until successfully rechecked. Late or
+changed earlier observations rebase the subtotal without inferring a crossing.
+Click the indicator or **Stop Usage Watch**; closing the editor or losing the
+trusted Project also stops monitoring. A bounded already-running read may
+finish but its result is discarded. No auto-start after restart, OS daemon,
+network or AI calls. Stop before manual Insights. Diagnostic cap: 64 MiB
+total and 250,000 records, 100 recent timeline rows and 50 session choices;
+ordinary reporting limits unchanged. Native metadata/capture and polling
+behavior require installed-host acceptance. If a dimension is unavailable,
+use native diagnostics rather than enabling additional content capture.

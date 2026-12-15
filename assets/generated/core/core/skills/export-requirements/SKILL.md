@@ -179,13 +179,7 @@ Implementation-specific material excluded: ...
 Items requiring reconciliation: ...
 ```
 
-Then make the artifact itself the PRIMARY review subject. Before asking for approval:
-1. identify `PROJECT_REQUIREMENTS.json` explicitly;
-2. foreground/open the formatted JSON in the best available editor/preview surface when the host supports it;
-3. keep source authorities and Bootstrap validation evidence as CONTEXT/TRACEABILITY rather than opening them all;
-4. only then ask the approval question.
-
-In VS Code, when available, use `projectForge.openReviewArtifact` with `PROJECT_REQUIREMENTS.json`. Opening the file is read-only presentation and never changes its state.
+Present the exact `PROJECT_REQUIREMENTS.json` for approval under HUMAN_GATES.md, with canonical validation and any unresolved reconciliation. Opening the file is read-only presentation and never changes its state.
 
 Present a gate equivalent to:
 
@@ -193,8 +187,7 @@ Present a gate equivalent to:
 HUMAN REVIEW REQUIRED
 
 Gate: PORTABLE REQUIREMENTS APPROVAL
-Primary artifact: PROJECT_REQUIREMENTS.json
-Opened: formatted editor preview / <fallback surface>
+Artifact: PROJECT_REQUIREMENTS.json
 Canonical Bootstrap validation: PASS @ <exact revision>
 Items requiring reconciliation: NONE / list
 
@@ -209,7 +202,7 @@ Only explicit human approval may set `state: "approved"`.
 python tools/project_requirements.py <path-to-PROJECT_REQUIREMENTS.json> --require-approved
 ```
 
-If final validation fails, restore/report review state as applicable and do not claim the portable baseline is approved. If the artifact changed materially since review for any reason beyond the bounded approval-state transition, reopen the review surface and require approval again.
+If final validation fails, restore/report review state as applicable and do not claim the portable baseline is approved. If the artifact changed materially since review for any reason beyond the bounded approval-state transition, present the revised artifact and require approval again.
 
 ## Safety and scope
 

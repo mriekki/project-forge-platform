@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 import sqlite3
+import stat
 import sys
 import tempfile
 from contextlib import contextmanager
@@ -16,7 +17,7 @@ from pathlib import Path
 
 from billing import parse_personal_ai_usage_csv
 from native import read_native_files, repository_identity
-from reporting import MAX_BYTES, SOURCE, UsageError, _day, _label, decode_snapshot, encode_snapshot, household_report
+from reporting import MAX_BYTES, SOURCE, UsageError, _day, _label, decode_snapshot, encode_snapshot, household_report, diagnostic_insights
 from store import UsageStore, _private
 
 
@@ -26,6 +27,85 @@ def now() -> str:
 
 def default_directory() -> Path:
     return Path.home() / ".project-forge" / "copilot-usage"
+
+
+def setup_source(args: argparse.Namespace) -> dict:
+    """Inspect exactly one consented POSIX path, or prepare a private host path.
+
+    No exporter/settings/store writes; only explicit --prepare may create the
+    dedicated raw-file directory and an empty file, never replace existing data.
+    Return path/identity to the calling local setup UI, not a diagnostic log.
+    """
+    if os.name != "posix" or not hasattr(os, "O_NOFOLLOW"):
+        raise UsageError("Automatic private export preparation requires a supported POSIX host")
+    if args.prepare:
+        key = args.host_key
+        if not isinstance(key, str) or len(key) != 64 or any(c not in "0123456789abcdef" for c in key):
+            raise UsageError("Expected a verified local editor-host key")
+        home = Path.home()
+        target = home / ".project-forge" / "copilot-agent-host" / key / "usage.jsonl"
+        create_from = len(home.parts)
+    else:
+        if args.host_key:
+            raise UsageError("Host key applies only to private export preparation")
+        target = Path(args.trace)
+        create_from = None
+    if not target.is_absolute() or ".." in target.parts or len(target.parts) < 3 or target.anchor != "/":
+        raise UsageError("Select an absolute local export path")
+    uid = os.getuid()
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+
+    def no_git(fd):
+        try:
+            os.stat(".git", dir_fd=fd, follow_symlinks=False)
+        except FileNotFoundError:
+            return
+        raise UsageError("Native export must be outside Git repositories")
+
+    def checked_directory(fd, *, private=False):
+        info = os.fstat(fd)
+        # System-owned sticky ancestors (e.g. /tmp) are permitted; the
+        # immediate source directory must always be owner-private.
+        safe_sticky = info.st_uid == 0 and bool(info.st_mode & stat.S_ISVTX)
+        if info.st_uid not in {0, uid} or (info.st_mode & 0o022 and not safe_sticky):
+            raise UsageError("Unsafe native export directory ancestry")
+        if private and (info.st_uid != uid or info.st_mode & 0o077):
+            raise UsageError("Native export directory must be private to the current user")
+        no_git(fd)
+
+    fd = os.open("/", flags)
+    try:
+        checked_directory(fd)
+        for index, part in enumerate(target.parts[1:-1], 1):
+            if args.prepare and index >= create_from:
+                try:
+                    os.mkdir(part, mode=0o700, dir_fd=fd)
+                except FileExistsError:
+                    pass
+            child = os.open(part, flags, dir_fd=fd)
+            os.close(fd)
+            fd = child
+            checked_directory(fd, private=index == len(target.parts) - 2)
+        if args.prepare:
+            try:
+                raw = os.open(target.name, os.O_WRONLY | os.O_CREAT | os.O_EXCL |
+                              os.O_NOFOLLOW, 0o600, dir_fd=fd)
+            except FileExistsError:
+                pass
+            else:
+                os.close(raw)
+        try:
+            info = os.stat(target.name, dir_fd=fd, follow_symlinks=False)
+        except FileNotFoundError:
+            return {"state": "waiting-for-file", "path": str(target), "identity": None}
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != uid or info.st_mode & 0o077
+                or info.st_nlink != 1 or not info.st_mode & stat.S_IRUSR):
+            raise UsageError("Native export must be an owner-private regular file without links")
+        identity = hashlib.sha256(f"{info.st_dev}:{info.st_ino}".encode()).hexdigest()
+        return {"state": "present" if info.st_size else "empty", "path": str(target),
+                "identity": identity}
+    finally:
+        os.close(fd)
 
 
 def period(args: argparse.Namespace) -> tuple[str, str]:
@@ -212,6 +292,36 @@ def remember_choice(directory: Path, repo: str, *, later: bool = False) -> None:
             os.unlink(tmp)
 
 
+def configuration_identity(cfg: dict) -> str:
+    return hashlib.sha256(json.dumps(cfg, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def reuse_selection(cfg: dict, repo: str) -> dict:
+    """Transient setup-only selection; caller holds the existing operation lock."""
+    paths = cfg["paths"]
+    if not isinstance(paths, list) or not paths or len(set(paths)) != len(paths):
+        raise UsageError("Saved export selection is ambiguous; inspect native guidance")
+    sources = []
+    for path in paths:
+        if not isinstance(path, str) or any(ord(ch) < 32 or ord(ch) == 127 for ch in path):
+            raise UsageError("Saved export selection is unsupported; inspect native guidance")
+        source = setup_source(argparse.Namespace(prepare=False, host_key=None, trace=path))
+        if source["state"] == "waiting-for-file" or source["path"] != path:
+            raise UsageError("Saved private export unavailable; inspect native guidance")
+        sources.append({"path": path, "identity": source["identity"]})
+    fingerprint = configuration_identity(cfg)
+    identity = hashlib.sha256(json.dumps(
+        [repo, fingerprint, sources], sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    return {"configuration_identity": fingerprint, "sources": sources, "setup_identity": identity}
+
+
+def require_reuse_selection(cfg: dict, repo: str, expected: str) -> dict:
+    selection = reuse_selection(cfg, repo)
+    if selection["setup_identity"] != expected:
+        raise UsageError("Saved usage configuration or private export changed; reopen Usage Setup")
+    return selection
+
+
 def project_status(directory: Path, repo: str, cfg: dict | None) -> dict:
     alias = cfg["projects"].get(repo) if cfg else None
     enabled = bool(cfg and cfg["enabled"])
@@ -233,15 +343,18 @@ def project_status(directory: Path, repo: str, cfg: dict | None) -> dict:
     else:
         state = "not-configured"
     return {"project_state": state, "project_alias": alias, "host_configured": bool(cfg),
-            "reporting_enabled": enabled, "native_collection": "not-inspected"}
+            "reporting_enabled": enabled, "native_collection": "not-inspected",
+            "configuration_identity": configuration_identity(cfg) if cfg else None}
 
 
-def refresh_store(store: UsageStore, cfg: dict) -> dict:
+def refresh_store(store: UsageStore, cfg: dict, *, setup_check=None) -> dict:
     if not cfg["enabled"]:
         raise UsageError("Refresh disabled; configure explicitly to resume")
     events, coverage, excluded = read_native_files(
         [Path(path) for path in cfg["paths"]], cfg["projects"]
     )
+    if setup_check is not None:
+        setup_check()
     counts = store.record(events, projects=set(cfg["projects"].values()), excluded_groups=excluded)
     store.retain(datetime.now(timezone.utc).date())
     with store.db:
@@ -261,13 +374,27 @@ def register_project(store: UsageStore, cfg: dict, args: argparse.Namespace) -> 
     projects[repo] = alias
     if len(set(projects.values())) != len(projects):
         raise UsageError("Project aliases must be distinct")
+    expected = getattr(args, "setup_identity", None)
+    selection = require_reuse_selection(cfg, repo, expected) if expected is not None else None
     events, coverage, _ = read_native_files([Path(p) for p in cfg["paths"]], projects)
+    if selection is not None:
+        require_reuse_selection(config(store), repo, expected)
     # Use the original configuration API and identity-history checks.
     configure(store, argparse.Namespace(developer=cfg["developer"],
               project=[a + "=" + r for r, a in projects.items()], trace=cfg["paths"]))
-    return {"project_state": "registered", "project_alias": alias,
-            "reporting_enabled": True, "native_collection": "not-inspected",
-            "coverage": coverage, "project_observations": sum(e["project"] == alias for e in events)}
+    result = {"project_state": "registered", "project_alias": alias,
+              "reporting_enabled": True, "native_collection": "not-inspected",
+              "coverage": coverage, "project_observations": sum(e["project"] == alias for e in events)}
+    if selection is not None:
+        # Bind the optional immediate weekly report to the just-registered
+        # configuration and the SAME reviewed file identities, not a fresh
+        # selection that could silently bless a changed file after registration.
+        current = config(store)
+        fingerprint = configuration_identity(current)
+        result["setup_identity"] = hashlib.sha256(json.dumps(
+            [repo, fingerprint, selection["sources"]], sort_keys=True,
+            separators=(",", ":")).encode()).hexdigest()
+    return result
 
 
 def report_project(store: UsageStore, cfg: dict, args: argparse.Namespace) -> dict:
@@ -277,8 +404,16 @@ def report_project(store: UsageStore, cfg: dict, args: argparse.Namespace) -> di
         return {**status, "refresh_state": "not-run"}
     refresh_state = "success"
     diagnostic = None
+    expected = getattr(args, "setup_identity", None)
+    def setup_check():
+        require_reuse_selection(config(store), repo, expected)
+
+    # This is only the optional setup-triggered report. Ordinary CLI/runtime
+    # refresh behavior is unchanged. Check before reading and before recording.
+    if expected is not None:
+        setup_check()
     try:
-        refresh_store(store, cfg)
+        refresh_store(store, cfg, setup_check=setup_check if expected is not None else None)
     except UsageError as error:
         refresh_state, diagnostic = "failed", str(error)
     except (OSError, sqlite3.Error, ValueError):
@@ -289,6 +424,66 @@ def report_project(store: UsageStore, cfg: dict, args: argparse.Namespace) -> di
                   capture_coverage=json.loads(store._metadata("coverage") or "null"))
     return {**status, "refresh_state": refresh_state, "stale": refresh_state != "success",
             "diagnostic": diagnostic, "report": report}
+
+
+def usage_insights(store: UsageStore, cfg: dict, args: argparse.Namespace) -> dict:
+    """Explicit non-storing diagnostics with the existing local operation lock."""
+    repo = repository_arg(args.repository)
+    status = project_status(Path(args.directory).expanduser().resolve(), repo, cfg)
+    if status["project_state"] != "registered":
+        raise UsageError("Usage disabled or unregistered; use Usage Setup")
+    selection = require_reuse_selection(cfg, repo, args.setup_identity)
+    paths = [Path(s["path"]) for s in selection["sources"]]
+    def source_state():
+        # Only stat the already checked saved paths. Do not persist identities.
+        states = [(p.stat().st_size, p.stat().st_mtime_ns) for p in paths]
+        if sum(x[0] for x in states) > 64 * 1024 * 1024:
+            raise UsageError("Diagnostic export exceeds 64 MiB; use ordinary report")
+        return states
+    before = source_state()
+    fingerprint = hashlib.sha256(json.dumps([selection["setup_identity"], before]).encode()).hexdigest()
+    if args.session is not None and (len(args.session) != 64 or any(c not in "0123456789abcdef" for c in args.session)):
+        raise UsageError("Select an observed local session")
+    if args.command == "watch-scan" and not args.session:
+        raise UsageError("Watch requires an explicitly selected observed session")
+    if args.through is not None:
+        try:
+            stamp = datetime.fromisoformat(args.through)
+            if stamp.tzinfo is None or stamp.utcoffset() != timedelta(0) or stamp.isoformat(timespec="microseconds") != args.through:
+                raise ValueError
+        except ValueError:
+            raise UsageError("Expected observed UTC completion boundary") from None
+    if args.command == "watch-scan" and args.previous == fingerprint:
+        require_reuse_selection(config(store), repo, args.setup_identity)
+        if source_state() != before:
+            raise UsageError("Native source changed during check; reopen Usage Watch")
+        return {"state":"unchanged","fingerprint":fingerprint,"stored":False,"checked_at":now()}
+    projection = {}
+    _, coverage, _ = read_native_files(paths, cfg["projects"], diagnostics=projection)
+    require_reuse_selection(config(store), repo, args.setup_identity)
+    after = source_state()
+    # A concurrent append is normal, but cannot certify a complete stable
+    # snapshot; caller retries explicitly without advancing the watermark.
+    if after != before:
+        return {"state":"changing","stored":False,"checked_at":now()}
+    start, end = period(args)
+    projects = set(cfg["projects"].values()) if args.mine and args.command == "insights" else {status["project_alias"]}
+    if args.session_project is not None:
+        if args.command != "insights" or args.session is None or args.session_project not in projects:
+            raise UsageError("Select an approved Project session")
+        projects = {args.session_project}
+    elif args.session is not None and len(projects) != 1:
+        raise UsageError("Select the exact Project for this observed session")
+    report = diagnostic_insights(projection, projects, start, end, session=args.session, through=args.through)
+    result = {"state":"observed","stored":False,"fingerprint":fingerprint,"checked_at":now(),
+              "start":start,"end":end,"coverage":coverage,"source_sizes":[x[0] for x in before],
+              "diagnostics":report}
+    if args.command == "insights" and args.session is None:
+        retained = store.report(start, end, projects=projects)
+        result["retained"] = {**retained, "rows":retained["rows"][-200:],
+                              "rows_omitted":max(0,len(retained["rows"])-200),
+                              "last_refresh":store._metadata("last_refresh")}
+    return result
 
 
 def snapshot(store: UsageStore, cfg: dict, args: argparse.Namespace) -> bytes:
@@ -315,6 +510,8 @@ def export_file(path: str, payload: bytes) -> None:
 
 def run(args: argparse.Namespace) -> dict:
     directory = Path(args.directory).expanduser().resolve()
+    if args.command == "setup-source":
+        return setup_source(args)
     if args.command in {"skip-project", "defer-project"}:
         repo = repository_arg(args.repository)
         later = args.command == "defer-project"
@@ -327,7 +524,7 @@ def run(args: argparse.Namespace) -> dict:
         if directory.exists():
             private_directory(directory)
         return {**project_status(directory, repo, None), "refresh_state": "not-run"}
-    if args.command in {"configure", "register-project", "refresh", "disable", "report-project"}:
+    if args.command in {"configure", "register-project", "refresh", "disable", "report-project", "setup-reuse", "insights", "watch-scan"}:
         with local_operation(directory, create=args.command == "configure"):
             return _run(args)
     return _run(args)
@@ -345,7 +542,7 @@ def _run(args: argparse.Namespace) -> dict:
         return {"reporting_enabled": False, "native_collection": "not-inspected",
                 "coverage": "not-configured"}
     with UsageStore(directory, create=args.command in {"configure", "household-import", "billing-import"},
-                    read_only=args.command in {"status", "project-status"}) as store:
+                    read_only=args.command in {"status", "project-status", "setup-reuse", "insights", "watch-scan"}) as store:
         if args.command == "configure":
             if args.initial_only and store._metadata("configuration"):
                 raise UsageError("Local reporting already configured; use register-project")
@@ -381,6 +578,10 @@ def _run(args: argparse.Namespace) -> dict:
                 store._put_metadata("billing", json.dumps(sorted([*remaining, value], key=lambda row: row["start"])))
             return {"imported": True, "scope": value["scope"], "excluded_rows": value["excluded_rows"]}
         cfg = config(store)
+        if args.command == "setup-reuse":
+            return reuse_selection(cfg, repository_arg(args.repository))
+        if args.command in {"insights", "watch-scan"}:
+            return usage_insights(store, cfg, args)
         if args.command == "project-status":
             return project_status(directory.resolve(), repository_arg(args.repository), cfg)
         if args.command == "register-project":
@@ -425,9 +626,11 @@ def arguments(argv: list[str] | None = None) -> argparse.Namespace:
     setup.add_argument("--project", action="append", required=True, help="alias=owner/repository")
     setup.add_argument("--trace", action="append", required=True)
     setup.add_argument("--initial-only", action="store_true", help="Refuse to replace existing host configuration")
-    for name in ("project-status", "skip-project", "defer-project", "register-project", "report-project"):
+    for name in ("project-status", "skip-project", "defer-project", "register-project", "report-project", "setup-reuse"):
         project = commands.add_parser(name)
         project.add_argument("--repository", required=True)
+        if name in {"register-project", "report-project"}:
+            project.add_argument("--setup-identity", help="Bind an explicitly reviewed local setup selection")
         if name == "register-project":
             project.add_argument("--alias", required=True)
             project.add_argument("--resume", action="store_true")
@@ -435,6 +638,23 @@ def arguments(argv: list[str] | None = None) -> argparse.Namespace:
             project.add_argument("--period", choices=("day", "week", "month"), default="week")
             project.add_argument("--start")
             project.add_argument("--end")
+    for name in ("insights", "watch-scan"):
+        diagnostic = commands.add_parser(name, help="Explicit private non-storing source diagnostics")
+        diagnostic.add_argument("--repository", required=True)
+        diagnostic.add_argument("--setup-identity", required=True)
+        diagnostic.add_argument("--period", choices=("day", "week", "month"), default="week")
+        diagnostic.add_argument("--start")
+        diagnostic.add_argument("--end")
+        diagnostic.add_argument("--mine", action="store_true")
+        diagnostic.add_argument("--session")
+        diagnostic.add_argument("--session-project")
+        diagnostic.add_argument("--through")
+        diagnostic.add_argument("--previous")
+    source = commands.add_parser("setup-source", help="Inspect a selected private export or explicitly prepare a host-local path")
+    mode = source.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--trace")
+    mode.add_argument("--prepare", action="store_true")
+    source.add_argument("--host-key")
     probe = commands.add_parser("probe", help="Check selected native files without storing any observations")
     probe.add_argument("--project", action="append", required=True, help="alias=owner/repository")
     probe.add_argument("--trace", action="append", required=True)
