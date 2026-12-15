@@ -1,4 +1,5 @@
 import { readFile } from 'node:fs/promises';
+import { execFileSync } from 'node:child_process';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -11,8 +12,38 @@ const OPTIONAL = new Set(['greenfield-household-project', 'greenfield-household-
 const MAX_BYTES = 1024 * 1024;
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
+class OptionalPolicyError extends Error {}
+
 function need(condition, message) {
-  if (!condition) throw new Error(message);
+  if (!condition) throw new OptionalPolicyError(message);
+}
+
+// A positive allowlist of existing distribution/receipt paths, not a list of
+// presumed harmless changes. Unknown or mixed deltas require live proof.
+export function isUnrelatedReleaseDelta(paths) {
+  return Array.isArray(paths) && paths.length > 0 && paths.every(file =>
+    typeof file === 'string' &&
+    file.split('/').every(part => part && part !== '.' && part !== '..' && !/[\\\x00-\x1f\x7f]/.test(part)) &&
+    (['README.md', 'package.json', 'package-lock.json'].includes(file) ||
+      /^(?:assets|bin|src|tools)\/.+/.test(file) ||
+      /^release\/(?:native-selections|receipts)\/(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.json$/.test(file)));
+}
+
+export function canSkipLiveForReleaseDelta(root, base) {
+  if (!exact(base, SHA) || /^0+$/.test(base)) return false;
+  const git = (...args) => execFileSync('git', args, {
+    cwd: root, encoding: 'utf8', timeout: 10000, maxBuffer: MAX_BYTES,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  try {
+    if (git('rev-parse', '--verify', base + '^{commit}').trim() !== base) return false;
+    git('merge-base', '--is-ancestor', base, 'HEAD');
+    git('diff', '--quiet', 'HEAD', '--');
+    const changed = git('diff', '--name-only', '--no-renames', '-z', base, 'HEAD', '--');
+    return changed.endsWith('\0') && isUnrelatedReleaseDelta(changed.slice(0, -1).split('\0'));
+  } catch {
+    return false;
+  }
 }
 function record(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -30,7 +61,7 @@ function exact(value, re) {
 export function parseStrictJson(text, { integerOnly = false } = {}) {
   need(typeof text === 'string' && Buffer.byteLength(text) <= MAX_BYTES, 'Invalid JSON size');
   let value;
-  try { value = JSON.parse(text); } catch { throw new Error('Invalid JSON'); }
+  try { value = JSON.parse(text); } catch { throw new OptionalPolicyError('Invalid JSON'); }
   let i = 0;
   const quoted = /"(?:[^"\\\u0000-\u001f]|\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4}))*"/y;
   const primitive = /(?:true|false|null|-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)/y;
@@ -129,39 +160,49 @@ export function validateOptionalPolicy(descriptor, policy, previousDescriptor) {
 
 // No caller-supplied URL or credential. One total deadline includes all body
 // reads; a bounded stream avoids allocating an unbounded response.
-async function fetchJson(url, fetchImpl, signal) {
-  const response = await fetchImpl(url, {
-    redirect: 'error', credentials: 'omit', cache: 'no-store', signal,
-    headers: { 'cache-control': 'no-cache', 'user-agent': 'project-forge-optional-policy',
-      accept: url === REF_URL ? 'application/vnd.github+json' : 'application/json' },
-  });
-  need(response.status === 200 && response.url === url && !response.redirected,
-    'Canonical Control Plane response unavailable');
-  const length = response.headers.get('content-length');
-  need(length === null || (/^[0-9]+$/.test(length) && Number(length) <= MAX_BYTES),
-    'Control Plane response exceeds limit');
-  need(response.body, 'Control Plane response body missing');
-  const reader = response.body.getReader();
-  const chunks = [];
-  let bytes = 0;
+async function fetchJson(url, fetchImpl, signal, stage) {
   try {
-    for (;;) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      need(value instanceof Uint8Array, 'Invalid Control Plane response body');
-      bytes += value.byteLength;
-      need(bytes <= MAX_BYTES, 'Control Plane response exceeds limit');
-      chunks.push(value);
+    const response = await fetchImpl(url, {
+      redirect: 'error', credentials: 'omit', cache: 'no-store', signal,
+      headers: { 'cache-control': 'no-cache', 'user-agent': 'project-forge-optional-policy',
+        accept: url === REF_URL ? 'application/vnd.github+json' : 'application/json' },
+    });
+    const status = Number.isInteger(response.status) && response.status >= 100 && response.status <= 599
+      ? response.status : 'unknown';
+    const exhausted = (status === 403 || status === 429) &&
+      response.headers.get('x-ratelimit-remaining') === '0';
+    need(status === 200, 'HTTP ' + status + (exhausted ? ' (rate-limit remaining is zero)' : ''));
+    need(response.url === url && !response.redirected, 'Unexpected response origin or redirect');
+    const length = response.headers.get('content-length');
+    need(length === null || (/^[0-9]+$/.test(length) && Number(length) <= MAX_BYTES),
+      'Control Plane response exceeds limit');
+    need(response.body, 'Control Plane response body missing');
+    const reader = response.body.getReader();
+    const chunks = [];
+    let bytes = 0;
+    try {
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        need(value instanceof Uint8Array, 'Invalid Control Plane response body');
+        bytes += value.byteLength;
+        need(bytes <= MAX_BYTES, 'Control Plane response exceeds limit');
+        chunks.push(value);
+      }
+    } finally {
+      reader.releaseLock();
     }
-  } finally {
-    reader.releaseLock();
+    const text = new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks, bytes));
+    return parseStrictJson(text, { integerOnly: true });
+  } catch (error) {
+    // Only fixed messages created here (or numeric HTTP status) may escape.
+    throw new OptionalPolicyError(stage + ': ' +
+      (error instanceof OptionalPolicyError ? error.message : 'network or response read failed'));
   }
-  const text = new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks, bytes));
-  return parseStrictJson(text, { integerOnly: true });
 }
 
-async function resolveMain(fetchImpl, signal) {
-  const ref = await fetchJson(REF_URL, fetchImpl, signal);
+async function resolveMain(fetchImpl, signal, stage) {
+  const ref = await fetchJson(REF_URL, fetchImpl, signal, stage);
   need(record(ref) && ref.ref === 'refs/heads/main' && ref.url === 'https://api.github.com/repos/' + CP + '/git/refs/heads/main' &&
     record(ref.object) && ref.object.type === 'commit' && exact(ref.object.sha, SHA) &&
     ref.object.url === 'https://api.github.com/repos/' + CP + '/git/commits/' + ref.object.sha,
@@ -176,7 +217,7 @@ export async function verifyLiveOptionalPolicy(descriptor, {
   let timer;
   const deadline = new Promise((_, reject) => {
     timer = setTimeout(() => {
-      reject(new Error('Control Plane verification deadline exceeded'));
+      reject(new OptionalPolicyError('Control Plane verification deadline exceeded'));
       controller.abort();
     }, timeoutMs);
   });
@@ -184,11 +225,11 @@ export async function verifyLiveOptionalPolicy(descriptor, {
     return await Promise.race([deadline, (async () => {
       // Validate the descriptor before making any request.
       advertisement(descriptor);
-      const commit = await resolveMain(fetchImpl, controller.signal);
+      const commit = await resolveMain(fetchImpl, controller.signal, 'initial main ref');
       const policy = await fetchJson(RAW_ROOT + commit + '/config/optional-generation-approvals.json',
-        fetchImpl, controller.signal);
+        fetchImpl, controller.signal, 'immutable policy');
       const selected = validateOptionalPolicy(descriptor, policy, previousDescriptor);
-      need(await resolveMain(fetchImpl, controller.signal) === commit,
+      need(await resolveMain(fetchImpl, controller.signal, 'main ref recheck') === commit,
         'Control Plane main moved during verification');
       return { controlPlaneCommit: commit, ...selected };
     })()]);
@@ -198,23 +239,43 @@ export async function verifyLiveOptionalPolicy(descriptor, {
   }
 }
 
-export async function checkOptionalPolicy(repositoryRoot = ROOT, previousPath) {
+export async function checkOptionalPolicy(repositoryRoot = ROOT, previousPath, {
+  ciBase, fetchImpl = fetch,
+} = {}) {
   const read = async file => parseStrictJson(await readFile(file, 'utf8'), { integerOnly: true });
   const descriptor = await read(path.join(repositoryRoot, 'chatgpt/current.json'));
   const previousDescriptor = previousPath === undefined ? undefined : await read(previousPath);
-  return verifyLiveOptionalPolicy(descriptor, { previousDescriptor });
+  if (ciBase !== undefined && canSkipLiveForReleaseDelta(repositoryRoot, ciBase) &&
+      (previousDescriptor === undefined || JSON.stringify(previousDescriptor) === JSON.stringify(descriptor))) {
+    return { skipped: true, ...advertisement(descriptor) };
+  }
+  return verifyLiveOptionalPolicy(descriptor, { previousDescriptor, fetchImpl });
+}
+
+export function optionalPolicyHoldMessage(error) {
+  return 'HOLD: canonical Control Plane optional generation qualification — ' +
+    (error instanceof OptionalPolicyError ? error.message : 'local input or verification unavailable');
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   try {
     const args = process.argv.slice(2);
-    need(args.length === 0 || (args.length === 2 && args[0] === '--previous-descriptor'),
-      'Invalid argument');
-    const result = await checkOptionalPolicy(ROOT, args[1]);
-    console.log('Exact advertised optional generation tuples verified at Control Plane main ' +
-      result.controlPlaneCommit + ' (' + result.profiles.length + ' optional profiles).');
-  } catch {
-    console.error('HOLD: canonical Control Plane optional generation qualification unavailable, invalid, changed, or unmatched.');
+    const options = new Map();
+    for (let i = 0; i < args.length; i += 2) {
+      need(['--previous-descriptor', '--ci-base'].includes(args[i]) &&
+        i + 1 < args.length && !options.has(args[i]), 'Invalid argument');
+      options.set(args[i], args[i + 1]);
+    }
+    const result = await checkOptionalPolicy(ROOT, options.get('--previous-descriptor'),
+      { ciBase: options.get('--ci-base') });
+    if (result.skipped) {
+      console.log('Live optional generation qualification not applicable: exact unchanged-contract distribution/receipt delta.');
+    } else {
+      console.log('Exact advertised optional generation tuples verified at Control Plane main ' +
+        result.controlPlaneCommit + ' (' + result.profiles.length + ' optional profiles).');
+    }
+  } catch (error) {
+    console.error(optionalPolicyHoldMessage(error));
     process.exitCode = 1;
   }
 }
