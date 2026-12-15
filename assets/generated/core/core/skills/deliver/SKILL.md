@@ -250,7 +250,7 @@ If a Draft PR was required earlier and all readiness conditions are now satisfie
 
 ## 8. Single merge + finalize gate
 
-When PR evidence still matches the accepted implementation (or the eligible LIGHT/STANDARD authorized scope and actual reviewed diff), and CI/policy are satisfactory, combine final PR acceptance and merge authorization into one meaningful gate. For eligible LIGHT/STANDARD this is the first human implementation acceptance; present the exact PR diff as PRIMARY, exact base/head, scope/risk, actual review type, and current CI. Do not fabricate Reviewer READY for self-review. First show:
+When PR evidence still matches the accepted implementation (or the eligible LIGHT/STANDARD authorized scope and actual reviewed diff), and CI/policy are satisfactory, combine final PR acceptance and merge authorization into one meaningful gate. For eligible LIGHT/STANDARD this is the first human implementation acceptance; present the exact PR diff, base/head, scope/risk, actual review type and current CI under HUMAN_GATES.md. Do not fabricate Reviewer READY for self-review. First show:
 
 ```text
 MERGE READY

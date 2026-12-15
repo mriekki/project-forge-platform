@@ -20,42 +20,9 @@ A human gate is meaningful only when the human understands what is being approve
 
 ## Human review surface contract
 
-Before asking for any substantive human approval, identify the exact **review subject** and put the best available review surface in front of the human.
+Before substantive approval, present the exact work item, decision, review subject (plan, artifact or meaningful diff) and consequences. Include its exact link/path or substantive inline plan in the approval question; the subject must match what is shown and belong to this work item, not a focus-derived or unrelated artifact. Use the best available native review surface when helpful. Opening is optional and never a separate gate; if unavailable, provide the exact link or inline plan and explain any material limitation without claiming an open occurred. Supporting material, presentation labels and status reports are optional.
 
-Classify review material when more than one artifact is relevant:
-
-```text
-PRIMARY — the artifact/diff/plan the human is deciding on
-CONTEXT — supporting material that may help review
-TRACEABILITY — provenance/reference material that is not itself being approved
-```
-
-When the current host supports opening or foregrounding the PRIMARY review surface, do so automatically immediately before the gate. Prefer the surface that best matches the decision:
-
-- Markdown requirements, briefs, ADRs, and design documents → rendered Markdown preview when available;
-- structured JSON approval artifacts → formatted source/editor preview plus a concise human-readable summary;
-- implementation plans → the host's native plan surface, or a durable plan document when one exists;
-- implementation acceptance → the meaningful local diff / Source Control review rather than a prose-only file list;
-- final PR acceptance → the observed PR/diff at the exact reviewed head;
-- other repository artifacts → the host's safest read-only preview/editor surface.
-
-Do not open every supporting document and steal focus. Open the PRIMARY surface; name CONTEXT and TRACEABILITY material explicitly and make it easy to open when needed.
-
-Every artifact-backed approval question must be self-contained. The gate itself must identify:
-
-- the specific work item or approval scope;
-- the exact approval purpose/subject;
-- the exact PRIMARY artifact path or clickable link that is being approved;
-- presentation status when an automatic open was attempted (`rendered Markdown opened`, `editor fallback opened`, `automatic opening unavailable/failed`, or equivalent truthful evidence);
-- the consequence labels for each action.
-
-Do not rely on an artifact link in earlier commentary, the active editor, a global plan, or another work item's document. The PRIMARY artifact named in the gate must be the same artifact that was requested/opened for presentation.
-
-If the host cannot open the review surface automatically, provide the exact path/link inside the approval question and a deterministic manual fallback. For Markdown in VS Code on Windows, the fallback may say to open that exact file and press `Ctrl+Shift+V`. Never imply that a path reference alone is equivalent to review.
-
-Opening, previewing, foregrounding, or navigating to a review surface is **read-only presentation**. It never communicates approval, authorization, or acceptance. Only the explicit gate choice does that.
-
-If the PRIMARY artifact changes materially after approval, present and link the revised PRIMARY artifact before asking again. Navigation, preview, cancellation, or a `where is it?` question never preserves or creates approval for a materially changed subject.
+Opening, preview, navigation and cancellation are read-only, never approval. Material changes require renewed review and approval of the revised subject; do not reuse stale authorization. Do not substitute a prose summary for meaningful diff review.
 
 An unambiguous natural-language approval of the exact pending decision is sufficient. Record actual human authorization and scope/subject against the Issue or PR; action labels are explanatory, not magic tokens. Vague assent, skill invocation or agent-authored evidence is not authority. Never ask the human to copy a prompt back to the same agent. Continue in the capable current session; hand off only for genuine independence, unavailable tools, credentials, human action or execution limits. Do not gate routine mechanics individually after a bounded action is already authorized.
 
@@ -65,7 +32,7 @@ Missing access to GitHub admin policy metadata is not itself a human gate. Use c
 
 For genuinely bounded LIGHT/STANDARD work, when repository policy permits, the human may explicitly authorize a bounded implementation and preparation of its PR for review together (or authorize the PR preparation separately). This is permission for scoped branch/code/commit/push/PR/CI mechanics, not acceptance of the implementation or permission to merge. Do not infer that permission from a skill invocation, risk label, prior unrelated approval, or agent recommendation.
 
-Record the exact scope, risk rationale, implementation diff, appropriate review evidence (self-review only when policy permits), and satisfactory focused checks. No separate pre-PR human diff acceptance is required on this path. Prepare only the authorized diff; present the exact PR as PRIMARY and require explicit human merge and finalization authorization after applicable exact-head CI is green, current base/head/diff and enforced policy are verified, and review is satisfactory. That single decision is both meaningful implementation acceptance and authorization to merge that exact evidence. Show the actual diff or exact review link and presentation status; do not replace review with a prose summary. Do not auto-merge or preapprove unseen changes.
+Record the exact scope, risk rationale, implementation diff, appropriate review evidence (self-review only when policy permits), and satisfactory focused checks. No separate pre-PR human diff acceptance is required on this path. Prepare only the authorized diff; present the exact PR and require explicit human merge and finalization authorization after applicable exact-head CI is green, current base/head/diff and enforced policy are verified, and review is satisfactory. That single decision is both meaningful implementation acceptance and authorization to merge that exact evidence. Show the actual diff or exact review link; do not replace review with a prose summary. Do not auto-merge or preapprove unseen changes.
 
 Exclude ELEVATED work, governance or review-policy changes, consequential security/authentication/authorization, credentials/trust, release/admission/publication integrity, deployment/Production risks, destructive operations, schema/data-loss, concurrency/recovery risks, and any unclear or consequential scope. Risk escalation, scope expansion, changed accepted diff/base/head or checks, new dependency/security evidence, conflicts, or policy changes invalidate the affected gate; reclassify and obtain required review/approval before proceeding. Only reuse accepted evidence after verifying it is unchanged and applicable. Existing stricter repository policy wins; never skip independent review when required. ELEVATED retains explicit plan approval, meaningful pre-PR implementation acceptance and final merge gate; protected authorization and independent release/admission/Production gates remain separate.
 
@@ -78,13 +45,13 @@ When a plan approval gate is required, the boundary is:
 ```text
 requirements/context ready
 → implementation plan produced
-→ PRIMARY plan review surface opened/foregrounded when supported
+→ exact plan presented for review
 → HUMAN IMPLEMENTATION-PLAN APPROVAL
 → short-lived work branch setup
 → substantive implementation
 ```
 
-Before the approval choice, state unambiguously that implementation has **not** started. The gate should identify the work item, risk level, exact review subject/artifact, presentation status, key plan coverage, and any unresolved material decisions.
+Before the approval choice, state unambiguously that implementation has **not** started. Identify the work item, risk, exact plan, key coverage and unresolved material decisions.
 
 Use an explicit action set equivalent to:
 
@@ -93,8 +60,7 @@ IMPLEMENTATION PLAN REVIEW REQUIRED
 
 Work item: <ID / key / concise change>
 Approval subject: final proposed implementation plan
-Primary artifact: <exact clickable plan link/path | native plan surface>
-Presentation: <rendered Markdown opened | editor fallback opened | automatic opening unavailable/failed | native plan foregrounded>
+Plan: <exact link/path | native plan surface | substantive inline plan>
 
 Implementation has NOT started.
 
@@ -104,11 +70,11 @@ Implementation has NOT started.
 4. Stop [NO ACTION]
 ```
 
-When the host exposes structured choice UI, render these as a single-select decision instead of a numbered menu while preserving the consequence labels and the same work-item/artifact context in the question itself.
+When the host exposes structured choice UI, render these as a single-select decision instead of a numbered menu while preserving the meaning of each action and exact review subject.
 
 For ELEVATED work, an independent Reviewer challenges unresolved consequential design/trust/authorization/recovery decisions before the human gate, or when stricter policy requires it. If an already accepted exact bounded design resolves the material choices, record why another plan challenge adds no assurance. Reconcile material Reviewer findings into the final proposed plan, then put that final plan in front of the human. Do not ask the human to approve an initial plan while separate Reviewer objections remain unresolved.
 
-After approval, routine implementation details may evolve without ceremonial re-approval. Reopen the plan gate when evidence requires a **material** change to approved architecture, scope, schema/data handling, security model, externally visible behavior, major dependencies, or verification strategy. Show what changed, why it changed, and the revised plan before implementation continues. The renewed gate must link/present the revised PRIMARY artifact rather than relying on the stale approved plan.
+After approval, routine implementation details may evolve without ceremonial re-approval. Reopen the plan gate when evidence requires a **material** change to approved architecture, scope, schema/data handling, security model, externally visible behavior, major dependencies, or verification strategy. Show what changed, why it changed, and the revised plan before implementation continues. Present the revised plan rather than relying on stale approval.
 
 ## Implementation branch setup
 

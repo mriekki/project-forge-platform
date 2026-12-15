@@ -47,39 +47,11 @@ Presentation rules:
 
 ### Human review surface presentation
 
-Before a substantive approval gate, follow the review-surface contract in `HUMAN_GATES.md`.
+Follow the exact-subject and explicit-approval rule in `HUMAN_GATES.md`. Prefer native plan, Markdown preview, formatted JSON or meaningful diff surfaces when useful; otherwise present the exact link/path or substantive inline plan. Do not make navigation or presentation a separate human task.
 
-1. Identify the exact PRIMARY review subject for the current work item/gate.
-2. Separate supporting CONTEXT and TRACEABILITY material when useful.
-3. Put the best available PRIMARY review surface in front of the human before asking for approval.
-4. Capture the actual presentation result when the host reports one.
-5. Render the explicit approval/action choice with the same exact work-item/artifact identity inside the question itself.
+In VS Code, `projectForge.openReviewArtifact` or the language-model review tool is an optional presentation convenience. Pass the exact workspace-relative artifact path; reject outside-workspace and ambiguous multi-root targets. The tool may report resolved artifact URI, requested/actual mode, cancellation or failure. Use stronger native surfaces when available; do not claim an open succeeded without evidence. If helpful, tell the human to open the exact linked file and press `Ctrl+Shift+V` for Markdown preview.
 
-Use the host's native surface when it is stronger than prose:
-
-- Markdown artifact → rendered Markdown preview when supported;
-- JSON approval artifact → formatted editor/preview plus a concise summary;
-- implementation plan → native plan surface or durable plan document;
-- implementation acceptance → Source Control / meaningful diff review;
-- PR acceptance → exact PR/diff surface at the observed head.
-
-In VS Code, when the Project Forge companion extension is installed and the host can invoke VS Code commands, `projectForge.openReviewArtifact` is the preferred Project Forge-owned action for repository artifacts. Pass the exact workspace-relative artifact path. The command is presentation-only and must reject targets outside the open workspace and ambiguous multi-root matches rather than guessing from editor focus.
-
-On hosts that expose the Project Forge language-model review tool, use it only with the exact already-resolved PRIMARY artifact path. Its result is presentation evidence, not approval. The result should distinguish resolved artifact URI, requested presentation mode, actual opened mode, cancellation, and failure/unavailable state. For Markdown, distinguish rendered Markdown from ordinary editor-preview fallback.
-
-If the host exposes its own safe resource-opening or diff-opening capability, it may use that directly instead. Do not require the Project Forge command/tool when the host already provides a stronger native review surface.
-
-Do not automatically open every supporting document. Foreground only the PRIMARY review subject and list supporting context explicitly.
-
-For every artifact-backed gate, put the exact artifact path/link inside the approval question itself. Do not make the human hunt through earlier commentary for the link. The question should also identify the work item, approval purpose, and truthful presentation status.
-
-If automatic opening is unavailable or fails, say so briefly in the gate and provide a deterministic fallback. For Markdown in VS Code on Windows, tell the human to open the exact linked file and press `Ctrl+Shift+V`. Do not block planning merely because automatic opening is unavailable, and never fabricate a successful open.
-
-Opening a review surface is never approval. A preview event, editor focus, file read, diff display, navigation action, cancellation, or `where is it?` question is read-only presentation and must not advance a gate.
-
-For an implementation-plan gate, explicitly state that implementation has **not** started before offering approval. The approval action must be distinct from plan revision/read-only review actions.
-
-When the approval subject changes materially, present and link the revised PRIMARY artifact before asking again. Do not reuse stale presentation evidence or stale approval for the revised subject.
+Opening a review surface is never approval. No mandatory classification or presentation-status ceremony. For a required plan gate, state implementation has **not** started and distinguish approval from read-only alternatives. Do not reuse stale approval for a materially revised subject.
 
 ### Recommendations inside choices
 

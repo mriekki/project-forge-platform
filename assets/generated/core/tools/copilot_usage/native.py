@@ -145,6 +145,7 @@ INTERACTION_FIELDS = {
     "attributes", "endTime", "events", "name", "spanId", "startTime", "status", "traceId",
 }
 INTERACTION_PREFIXES = ("vscode.agent_host.", "vscode.chat.user_interaction.")
+INTERACTION_SERVICE_KEYS = {"service.namespace", "service.name"}
 USAGE_FIELDS = {
     "gen_ai.operation.name", "github.copilot.git.repository",
     "github.copilot.nano_aiu", "github.copilot.cost", "github.copilot.turn_count",
@@ -166,6 +167,14 @@ def _is_nonusage_interaction(record: dict) -> bool:
     gen_ai_keys = {key for key in keys if key.startswith("gen_ai.")}
     if any(key in USAGE_FIELDS for key in keys) or gen_ai_keys - {"gen_ai.conversation.id"}:
         return False
+    service_keys = keys & INTERACTION_SERVICE_KEYS
+    if service_keys and (
+        "gen_ai.conversation.id" not in gen_ai_keys
+        or any(INTERACTION_SERVICE_KEYS.intersection(mapping) for mapping in (resource, *events))
+        or any(not isinstance(attrs.get(key), str) or not attrs[key].strip()
+               or len(attrs[key]) > 512 for key in service_keys)
+    ):
+        return False
     if "gen_ai.conversation.id" in gen_ai_keys:
         # The compatibility exception is confined to the observed Agent Host
         # attribute envelope. Do not let a timing prefix bless unrelated
@@ -177,8 +186,8 @@ def _is_nonusage_interaction(record: dict) -> bool:
             return False
         if not any(key.startswith("vscode.agent_host.") for key in attrs):
             return False
-        if any(key != "gen_ai.conversation.id" and not key.startswith(INTERACTION_PREFIXES)
-               for key in keys):
+        if any(key != "gen_ai.conversation.id" and key not in INTERACTION_SERVICE_KEYS
+               and not key.startswith(INTERACTION_PREFIXES) for key in keys):
             return False
     if keys and not any(key.startswith(INTERACTION_PREFIXES) for key in keys):
         return False
@@ -264,7 +273,40 @@ def _span(record: dict) -> dict:
     }
 
 
-def read_native_files(paths: list[Path], allowlist: dict[str, str]) -> tuple[list[dict], dict, set[str]]:
+# Only fixed public tool/managed skill labels can leave the diagnostic parser.
+DIAGNOSTIC_TOOLS = {"readFile", "runCommand", "listDirectory", "findFiles", "grepSearch",
+                    "read_file", "run_in_terminal", "list_dir", "grep_search", "skill"}
+DIAGNOSTIC_SKILLS = {"start-work", "deliver", "reviewer", "project-forge-update",
+                     "platform-work", "platform-validation", "retro", "setup"}
+DIAGNOSTIC_FORBIDDEN = {"github.copilot.tool.parameters.command",
+                        "github.copilot.tool.parameters.file_path",
+                        "github.copilot.tool.parameters.mcp_server_name"}
+
+
+def _diagnostic_tool(record: dict, span: dict) -> dict | None:
+    attrs, resource, events = _span_attributes(record)
+    if any(DIAGNOSTIC_FORBIDDEN.intersection(mapping) for mapping in (attrs, resource, *events)):
+        raise UsageError("Sensitive tool content found; inspect native privacy settings")
+    if span["operation"] != "execute_tool":
+        return None
+    name = attrs.get("gen_ai.tool.name")
+    kind = attrs.get("gen_ai.tool.type")
+    skill = attrs.get("github.copilot.tool.parameters.skill_name")
+    # Never output MCP names/hashes, arbitrary custom tool names or errors.
+    if kind == "extension":
+        label = "MCP (name withheld)"
+    elif kind == "function" and isinstance(name, str) and name in DIAGNOSTIC_TOOLS:
+        label = name
+        if name == "skill" and isinstance(skill, str) and skill in DIAGNOSTIC_SKILLS:
+            label = "skill:" + skill
+    else:
+        label = "unknown tool"
+    error = attrs.get("error.type")
+    return {"tool": label, "failure": True if isinstance(error, str) and bool(error.strip()) else None}
+
+
+def read_native_files(paths: list[Path], allowlist: dict[str, str], *,
+                      diagnostics: dict | None = None) -> tuple[list[dict], dict, set[str]]:
     """Parse selected files once per refresh, deduplicating identical spans.
 
     Admit only observed linked requests with a single allowlisted repository.
@@ -286,7 +328,14 @@ def read_native_files(paths: list[Path], allowlist: dict[str, str]) -> tuple[lis
                 "unsupported_records": 0, "incomplete_traces": 0, "excluded_traces": 0,
                 "accepted_traces": 0, "interaction_records": 0,
                 "partial_parent_traces": 0, "unavailable_metric_values": 0,
-                "nonusage_traces": 0, "nonusage_spans": 0}
+                "nonusage_traces": 0, "nonusage_spans": 0,
+                "partial_linkage_traces": 0, "unlinked_chat_spans": 0,
+                "contradictory_linkage_traces": 0, "observed_chat_spans": 0,
+                "admitted_chat_spans": 0, "excluded_chat_spans": 0}
+    diagnostic_meta = {}
+    consumed = records = 0
+    if diagnostics is not None:
+        diagnostics.update(chats=[], tools=[], agents=[], ambiguous_tool_metadata=0)
     for path in paths:
         path = Path(path).expanduser().resolve()
         if any((parent / ".git").exists() for parent in path.parents):
@@ -294,6 +343,11 @@ def read_native_files(paths: list[Path], allowlist: dict[str, str]) -> tuple[lis
         _private(path, directory=False)
         with path.open("rb") as stream:
             while line := stream.readline(MAX_LINE + 1):
+                if diagnostics is not None:
+                    consumed += len(line)
+                    records += 1
+                    if consumed > 64 * 1024 * 1024 or records > MAX_SPANS:
+                        raise UsageError("Diagnostic export exceeds 64 MiB or 250000 records; use ordinary report")
                 if len(line) > MAX_LINE:
                     raise UsageError("Oversized native record")
                 if not line.endswith(b"\n"):
@@ -329,6 +383,14 @@ def read_native_files(paths: list[Path], allowlist: dict[str, str]) -> tuple[lis
                     coverage["unsupported_records"] += 1
                     continue
                 span = _span(record)
+                if diagnostics is not None:
+                    key = (span["trace"], span["span"])
+                    meta = _diagnostic_tool(record, span)
+                    if key in diagnostic_meta and diagnostic_meta[key] != meta:
+                        diagnostics["ambiguous_tool_metadata"] += 1
+                        diagnostic_meta[key] = None
+                    elif key not in diagnostic_meta:
+                        diagnostic_meta[key] = meta
                 if (span["trace"], span["span"]) in interactions:
                     raise UsageError("Conflicting native interaction identity")
                 group = traces.setdefault(span["trace"], {})
@@ -351,6 +413,9 @@ def read_native_files(paths: list[Path], allowlist: dict[str, str]) -> tuple[lis
     excluded = set()
     for trace, spans in traces.items():
         group_key = _hash("trace", trace)
+        coverage["observed_chat_spans"] += sum(
+            span["operation"] == "chat" for span in spans.values()
+        )
         if not any(span["usage_related"] for span in spans.values()):
             coverage["nonusage_traces"] += 1
             coverage["nonusage_spans"] += len(spans)
@@ -373,14 +438,69 @@ def read_native_files(paths: list[Path], allowlist: dict[str, str]) -> tuple[lis
             continue
         project = projects[next(iter(repos))]
 
+        diagnostic_parents = {}
+        def diagnostic_invocation(root, span):
+            # Memoized nearest agent in a proven time-contained chain.
+            current = span
+            trail = []
+            while current["span"] not in diagnostic_parents:
+                if current["span"] == root["span"]:
+                    diagnostic_parents[current["span"]] = current["span"]
+                    break
+                parent = spans.get(current["parent"])
+                if parent is None or not parent["start"] <= current["start"] <= current["end"] <= parent["end"]:
+                    diagnostic_parents[current["span"]] = None
+                    break
+                trail.append(current)
+                current = parent
+            nearest = diagnostic_parents[current["span"]]
+            for child in reversed(trail):
+                if nearest is not None and child["operation"] == "invoke_agent":
+                    nearest = child["span"]
+                diagnostic_parents[child["span"]] = nearest
+            return _hash("span", trace, nearest, "invoke") if nearest is not None else None
+
         def event(root: dict, span: dict, kind: str, metrics: dict, *, group_day: str | None = None) -> dict:
-            return {
+            result = {
                 "event_key": _hash("span", trace, span["span"], kind),
                 "group_key": group_key, "group_day": group_day or root["day"], "day": span["day"],
                 "project": project, "model": span["model"] if kind == "chat" else None,
                 "session_key": root["session_key"], "skill": None, "kind": kind,
                 "metrics": {key: metrics.get(key) for key in KINDS[kind]},
             }
+            if diagnostics is not None and kind == "chat":
+                diagnostics["chats"].append({**result, "start": span["start"].isoformat(timespec="microseconds"),
+                    "end": span["end"].isoformat(timespec="microseconds"), "invocation": diagnostic_invocation(root, span)})
+            return result
+
+        def project_activity(root, span):
+            if diagnostics is None:
+                return
+            common = {"project": project, "session_key": root["session_key"],
+                      "invocation": diagnostic_invocation(root, span),
+                      "start": span["start"].isoformat(timespec="microseconds"), "end": span["end"].isoformat(timespec="microseconds"),
+                      "duration_ms": (span["end"] - span["start"]) // timedelta(milliseconds=1)}
+            if span["operation"] == "invoke_agent":
+                diagnostics["agents"].append(common)
+            elif span["operation"] == "execute_tool":
+                meta = diagnostic_meta.get((trace, span["span"]))
+                if meta is not None:
+                    diagnostics["tools"].append({**common, **meta})
+
+        def contradictory_linkage():
+            # A definite contradiction in the observed sibling topology can
+            # invalidate only this retained trace group. Mere missing evidence
+            # or deselection must not erase prior observations.
+            coverage["incomplete_traces"] += 1
+            coverage["contradictory_linkage_traces"] += 1
+            excluded.add(group_key)
+
+        if roots and any((trace, agent["parent"]) in interactions for agent in invocations):
+            # A real parentless invocation and an interaction-parented agent
+            # cannot form the supported sibling-only topology or a complete
+            # single-root tree. Do not retain a previously admitted group.
+            contradictory_linkage()
+            continue
 
         if not roots and invocations:
             # VS Code can start multiple sibling agents from the same
@@ -389,35 +509,83 @@ def read_native_files(paths: list[Path], allowlist: dict[str, str]) -> tuple[lis
             # actual recognized parent and explicit scope on every invocation;
             # an absent parent or arbitrary tagged wrapper is not enough.
             parents = {root["parent"] for root in invocations}
-            parent_id = next(iter(parents)) if len(parents) == 1 else None
+            # Validate all present tagged edges, including excluded children.
+            # The short untagged interaction is causal evidence, not a span
+            # duration envelope. Missing edges remain unknown, not inferred.
+            invalid = any(
+                span["parent"] in spans and not (
+                    spans[span["parent"]]["start"] <= span["start"]
+                    <= span["end"] <= spans[span["parent"]]["end"]
+                )
+                for span in spans.values()
+            )
+            # Walk observed parent pointers once per node, without recursion
+            # or following absent parents. No ancestry-based admission.
+            finished = set()
+            for span_id in spans:
+                trail = set()
+                current = span_id
+                while current in spans and current not in finished:
+                    if current in trail:
+                        invalid = True
+                        break
+                    trail.add(current)
+                    current = spans[current]["parent"]
+                finished.update(trail)
+                if invalid:
+                    break
+            if invalid:
+                contradictory_linkage()
+                continue
+            if len(parents) != 1:
+                # Different parent IDs without a recognized interaction may
+                # be an incomplete nested invocation tree after file rotation.
+                # Absence alone cannot revoke previously admitted history.
+                if any((trace, parent) in interactions for parent in parents):
+                    contradictory_linkage()
+                else:
+                    coverage["incomplete_traces"] += 1
+                continue
+            parent_id = next(iter(parents))
             interval = interactions.get((trace, parent_id))
-            by_id = {root["span"]: root for root in invocations}
-            if interval is None or any(
-                set(root["repos"]) != repos or root["start"] < interval[0]
-                for root in invocations
-            ):
+            if interval is not None and any(root["start"] < interval[0] for root in invocations):
+                contradictory_linkage()
+                continue
+            if interval is None or any(set(root["repos"]) != repos for root in invocations):
                 coverage["incomplete_traces"] += 1
                 continue
+            by_id = {root["span"]: root for root in invocations}
             leaves = []
-            valid = True
+            partial = False
             for span in spans.values():
                 if span["span"] in by_id:
                     continue
                 parent = by_id.get(span["parent"])
-                if parent is None or not parent["start"] <= span["start"] <= span["end"] <= parent["end"]:
-                    valid = False
-                    break
+                if parent is None:
+                    partial = True
+                    if span["operation"] == "chat":
+                        coverage["unlinked_chat_spans"] += 1
+                    continue
                 if span["operation"] == "chat":
                     leaves.append((parent, span))
-            if not valid or not leaves:
+            if not leaves:
                 coverage["incomplete_traces"] += 1
                 continue
+            if partial:
+                coverage["partial_linkage_traces"] += 1
             # One stable trace-level group preserves mixed-scope invalidation
             # and replay identities even when later siblings arrive. Anchor
             # retention to the interaction day, not a changing earliest agent.
             day = interval[0].date().isoformat()
             output.extend(event(parent, leaf, "chat", leaf["metrics"], group_day=day)
                           for parent, leaf in leaves)
+            if diagnostics is not None:
+                for root in invocations:
+                    project_activity(root, root)
+                for span in spans.values():
+                    parent = by_id.get(span["parent"])
+                    if parent is not None and span["operation"] == "execute_tool":
+                        project_activity(parent, span)
             coverage["partial_parent_traces"] += 1
             coverage["accepted_traces"] += 1
             continue
@@ -443,5 +611,12 @@ def read_native_files(paths: list[Path], allowlist: dict[str, str]) -> tuple[lis
         output.append(event(root, root, "root_aiu", {"nano_aiu": root["aiu"]}))
         output.extend(event(root, span, "chat", span["metrics"])
                       for span in spans.values() if span["operation"] == "chat")
+        if diagnostics is not None:
+            for span in spans.values():
+                # Require containment on every edge for diagnostic activity.
+                if span["operation"] in {"execute_tool", "invoke_agent"} and diagnostic_invocation(root, span) is not None:
+                    project_activity(root, span)
         coverage["accepted_traces"] += 1
+    coverage["admitted_chat_spans"] = sum(event["kind"] == "chat" for event in output)
+    coverage["excluded_chat_spans"] = coverage["observed_chat_spans"] - coverage["admitted_chat_spans"]
     return output, coverage, excluded

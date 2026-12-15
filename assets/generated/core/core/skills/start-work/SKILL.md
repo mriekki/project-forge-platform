@@ -42,7 +42,7 @@ Resolve only the context needed:
 
 Do not require local briefs when the repository uses Jira/Issues. Do not invent external content.
 
-When the host can open repository review surfaces, foreground the PRIMARY authoritative requirement/work-item artifact when human review is needed. Treat additional briefs/ADRs/design documents as CONTEXT or TRACEABILITY unless they are themselves the approval subject.
+Present the exact authoritative requirements when human review is needed; include supporting material only when useful.
 
 ### GitHub Issues with existing local Markdown
 
@@ -73,7 +73,7 @@ Are material decisions unresolved?
 
 If detailed precision is warranted but incomplete, recommend `/refine-requirements` or `/grill-me` rather than silently inventing behavior. `/grill-me` may remain read-only or, when the human selects its session-level reconciliation option, write resolved decisions into permitted authorities.
 
-If local requirements are DRAFT and carry material behavior, human approval is the gate before substantive planning/implementation. Before that approval, follow `HUMAN_GATES.md`: identify and foreground the PRIMARY requirements review surface when the host supports it.
+If local requirements are DRAFT and carry material behavior, human approval is the gate before substantive planning/implementation. Follow the exact-subject review rule in `HUMAN_GATES.md`.
 
 If requirements are already sufficient/approved under the configured model, do not force another refinement cycle.
 
@@ -142,61 +142,19 @@ For STANDARD/ELEVATED work:
 
 For ELEVATED work, apply the independent plan challenge rule above and in HUMAN_GATES.md. Reconcile material Reviewer findings into the final proposed plan first. The human reviews that final plan, not an earlier plan plus unresolved reviewer objections.
 
-### Present the review surface before asking for approval
+### Plan approval
 
-Only when a separate plan gate is required, follow the human-review-surface contract from `HUMAN_GATES.md` and `INTERACTIVE_SESSION_GUIDE.md`.
-
-PRIMARY review subject is the final proposed implementation plan. Prefer:
-1. the host's native plan surface when it can be foregrounded;
-2. a durable plan document when one exists and is useful;
-3. otherwise the full substantive plan in the conversation.
-
-If a durable plan is a repository artifact, resolve its exact work-item-specific path from the current work-item authority/gate state before opening it. Do not select a global plan, another work item's artifact, or a focus-derived file.
-
-In VS Code, when the Project Forge companion review command/tool is available, request presentation of that exact artifact. Record the actual presentation outcome when the host reports one, including rendered Markdown vs editor fallback vs unavailable/failed. If the host exposes a stronger native plan/review surface, use that instead.
-
-If automatic opening is unavailable or fails, keep the gate usable: include the exact plan link/path inside the question and provide a deterministic manual fallback. For Markdown in VS Code on Windows, tell the human to open the exact linked file and press `Ctrl+Shift+V`.
-
-Before rendering the gate, state explicitly:
-
-```text
-Implementation has NOT started.
-```
-
-Then present a gate equivalent to:
-
-```text
-IMPLEMENTATION PLAN REVIEW REQUIRED
-
-Work item: <ID / key / concise change>
-Risk: <STANDARD | ELEVATED>
-Approval subject: final proposed implementation plan
-Primary artifact: <exact clickable work-item plan link/path | native plan surface>
-Presentation: <rendered Markdown opened | editor fallback opened | automatic opening unavailable/failed | native plan foregrounded>
-
-Plan covers:
-- approach
-- affected areas
-- key technical decisions
-- risks / mitigations
-- verification strategy
-- explicit non-scope
-
-Open material decisions: <NONE | list>
+When a separate plan gate is required, follow `HUMAN_GATES.md`. Present the final plan (native surface, exact work-item link/path, or substantive inline plan), risk, approach, affected areas, decisions, risks, verification and non-scope. Resolve material decisions before affected writes.
 
 Implementation has NOT started.
 
-1. Approve plan and begin implementation [PLAN APPROVAL + CODE WRITE]
-2. Request changes to the plan [PLAN ONLY]
-3. Review assumptions / risks [READ ONLY]
-4. Stop [NO ACTION]
-```
+Offer:
+- Approve plan and begin implementation [PLAN APPROVAL + CODE WRITE]
+- Request changes to the plan [PLAN ONLY]
+- Review assumptions / risks [READ ONLY]
+- Stop [NO ACTION]
 
-The exact PRIMARY artifact link/path must be present in the approval question itself; do not rely on a link in earlier commentary. The artifact named in the gate must be the same artifact requested/opened for presentation.
-
-When the host exposes structured choice UI, render the actions as a single-select control rather than a numbered menu while preserving the consequence labels and the same work-item/artifact context in the question. Do not preselect or infer `Approve plan and begin implementation` merely because the plan exists, was opened, or the human invoked `/start-work`.
-
-Only option 1 (or equivalent explicit free-text authorization) authorizes substantive implementation at this gate. Options 2-4 do not. Preview, navigation, cancellation, or a question asking where the plan is never counts as approval.
+Use native choices when available or plain conversation. Do not preselect or infer approval. Only explicit approval of the exact final plan authorizes implementation; opening, selecting a preview or invoking the skill does not.
 
 ### Material plan changes after approval
 
@@ -209,18 +167,7 @@ Routine implementation details may evolve inside the approved approach. Reopen t
 - major dependencies/integration strategy,
 - verification strategy when the change materially weakens or alters the approved proof.
 
-Before continuing, show:
-
-```text
-APPROVED PLAN CHANGED
-
-Material change: ...
-Reason: ...
-Revised PRIMARY artifact: <exact revised plan link/path | native plan surface>
-Presentation: <actual presentation evidence>
-```
-
-Foreground the revised PRIMARY plan review surface when supported, then require renewed plan approval using the revised exact link/path inside the question. Do not silently continue implementation under stale authorization or reuse stale presentation evidence.
+Explain the material change and reason, present the revised plan, and obtain renewed approval before affected implementation. Do not continue under stale authorization.
 
 ## 6. Working branch setup
 

@@ -27,7 +27,7 @@ Read only the minimum relevant context. Do not preload unrelated work items. Do 
 
 Never assume `Jira Epic == Feature Brief`.
 
-When review/approval will concern a local artifact, classify it as the PRIMARY review subject. Supporting Feature/Product briefs, ADRs, and design documents are CONTEXT or TRACEABILITY unless they are themselves the decision subject.
+Use the exact requirements artifact as the review subject under HUMAN_GATES.md; include supporting material when useful.
 
 ## 2. Decide whether detail is warranted
 
@@ -132,7 +132,7 @@ Then present only relevant actions as a **single-select structured choice** when
 - `Approve local requirements` `[REQUIREMENTS GATE]` when applicable
 - `Stop` `[NO ACTION]`
 
-When the human selects `Review full requirements/work item`, foreground the PRIMARY review surface when the host supports it. For local Markdown requirements, prefer rendered Markdown preview. In VS Code, use `projectForge.openReviewArtifact` with the exact workspace-relative path when available. For an external-primary work item, use the best available external issue/item surface instead of creating a local surrogate solely for preview.
+For `Review full requirements/work item`, present the exact requirements or external item; use native review surfaces when helpful. Do not create a local surrogate solely for preview.
 
 Make a recommendation only when current requirement evidence or a clear engineering tradeoff supports one. If so, mark exactly one choice with the host's `recommended` indicator when that metadata exists; otherwise append `[RECOMMENDED]` to exactly one option label. Briefly explain why in the option description or surrounding prompt. A default/preselected value may match the recommendation, but a default alone must never communicate advice or approval. If there is no clear basis, show the choices without a recommendation and without a preference-implying default. The selected answer, not the recommendation, controls what the session does or records.
 
@@ -203,24 +203,7 @@ APPROVED
 
 Human approval is explicit. Do not infer approval from review/planning/implementation.
 
-Before approval:
-1. report coverage and open material decisions;
-2. identify the exact PRIMARY local requirements artifact;
-3. foreground/open that artifact in the best available review surface when the host supports it;
-4. only then render the `[REQUIREMENTS GATE]` choice.
-
-For Markdown requirements in VS Code, prefer rendered preview; when the Project Forge companion command is available, invoke `projectForge.openReviewArtifact` with the exact workspace-relative requirements path. If automatic opening is unavailable, provide the exact path/link and explicitly tell the human that this is the artifact being approved.
-
-The gate should make the review subject unmistakable, for example:
-
-```text
-HUMAN REVIEW REQUIRED
-
-Gate: REQUIREMENTS APPROVAL
-Primary artifact: docs/work-items/<work-item>/requirements.md
-Opened: Markdown Preview / <fallback surface>
-Open material decisions: NONE / list
-```
+Before approval, report coverage and open material decisions, present the exact local requirements artifact and ask the explicit requirements approval question under HUMAN_GATES.md. For example: approve `docs/work-items/<work-item>/requirements.md` [REQUIREMENTS GATE]? Use the best available review surface; opening is not a prerequisite.
 
 Only an explicit `[REQUIREMENTS GATE]` choice may change local status to `APPROVED`. Opening the document, viewing the preview, or selecting a read-only review action never changes approval state. When the host offers structured choices, render this approval gate as a single-select action, not a numbered chat menu.
 

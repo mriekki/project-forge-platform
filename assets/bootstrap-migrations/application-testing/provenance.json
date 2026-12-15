@@ -1,0 +1,65 @@
+{
+  "schemaVersion": 1,
+  "owner": "bootstrap",
+  "source": {
+    "component": "bootstrap",
+    "revision": "b454e3c95bd03c969ff5247f555ec9ab0ed32c1c"
+  },
+  "assets": [
+    {
+      "path": "browser_testing.py",
+      "source": "runtime/browser_testing.py",
+      "gitBlob": "1055d39d91136ccad0698e9b2ee48bc7d9b707d0"
+    },
+    {
+      "path": "browser_testing_assets/gitignore.template",
+      "source": "runtime/browser_testing_assets/.gitignore",
+      "gitBlob": "945fcd0d86c1b95fa8612428db05ff311b02bf34"
+    },
+    {
+      "path": "browser_testing_assets/README.md",
+      "source": "runtime/browser_testing_assets/README.md",
+      "gitBlob": "d71323055a32b2c37af0df83625c4f0676c4cfaf"
+    },
+    {
+      "path": "browser_testing_assets/fixtures.mjs",
+      "source": "runtime/browser_testing_assets/fixtures.mjs",
+      "gitBlob": "3f99b774bb3960e5a296e3d271882e460f1cccd4"
+    },
+    {
+      "path": "browser_testing_assets/package-lock.json",
+      "source": "runtime/browser_testing_assets/package-lock.json",
+      "gitBlob": "693717168753a53cb84f5e41fb00203ca7d95400"
+    },
+    {
+      "path": "browser_testing_assets/package.json",
+      "source": "runtime/browser_testing_assets/package.json",
+      "gitBlob": "aada8931306fc44b4c5ffbbac0d650d28997da50"
+    },
+    {
+      "path": "browser_testing_assets/playwright.config.mjs",
+      "source": "runtime/browser_testing_assets/playwright.config.mjs",
+      "gitBlob": "94814b4092ba5fb6079e013c7f7e44c9ee99604c"
+    },
+    {
+      "path": "browser_testing_assets/specs/starter.accessibility.spec.mjs",
+      "source": "runtime/browser_testing_assets/specs/starter.accessibility.spec.mjs",
+      "gitBlob": "418b2d5f2e1356223881638fb311b60034bed4af"
+    },
+    {
+      "path": "browser_testing_assets/specs/starter.browser.spec.mjs",
+      "source": "runtime/browser_testing_assets/specs/starter.browser.spec.mjs",
+      "gitBlob": "57641fa37b87e6c7b7d65ba1ea1b5043497641de"
+    },
+    {
+      "path": "dotnet_testing.py",
+      "source": "runtime/dotnet_testing.py",
+      "gitBlob": "ae0a60a04eaf24ef95ce8819aa31ea9930578361"
+    },
+    {
+      "path": "frontend_testing.py",
+      "source": "runtime/frontend_testing.py",
+      "gitBlob": "fe5a4d9bbc678adc7642a91111681b451f446a20"
+    }
+  ]
+}

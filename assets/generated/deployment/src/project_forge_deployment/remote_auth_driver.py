@@ -1392,7 +1392,10 @@ def start_proxy(store, pending, candidate, plan, tls, network_id):
     verified_effect_container(candidate, cid, store.inspect()["pending"]["effects"]["caddyConfigSha256"])
     if public_plan is not None:
         verify_public_host(store, proxy_id=cid)
-        verify_public_closed(cid, running=True)
+        verify_started_proxy_closed(store, candidate, plan, tls, cid, network_id,
+            proxy_address(plan, cid, network_id),
+            store.inspect()["pending"]["effects"]["caddyConfigSha256"],
+            store.inspect()["pending"]["effects"]["proxyConfigSha256"])
     return cid
 
 def start_application(store, pending, candidate, spec, plan, names, roots, network_id, address, mode):
@@ -1907,7 +1910,9 @@ def private_transition(store, candidate, operation, spec, selection=None):
         assert_no_volume_writers(paths)
         docker_observe("start", caddy_id)
         if public_plan is not None:
-            verify_public_closed(caddy_id, running=True)
+            verify_started_proxy_closed(store, candidate, plan, tls, caddy_id,
+                evidence["networkId"], evidence["trustedProxyAddress"],
+                evidence["caddyConfigSha256"], evidence["proxyConfigSha256"])
         require(proxy_address(plan, caddy_id, evidence["networkId"]) == evidence["trustedProxyAddress"],
                 "Private proxy peer changed; no automatic rebind.")
         evidence["appContainerId"] = start_application(
@@ -1922,7 +1927,9 @@ def private_transition(store, candidate, operation, spec, selection=None):
                          "keyCount": str(observed_auth["keyCount"])})
         docker_observe("start", caddy_id)
         if public_plan is not None:
-            verify_public_closed(caddy_id, running=True)
+            verify_started_proxy_closed(store, candidate, plan, tls, caddy_id,
+                evidence["networkId"], evidence["trustedProxyAddress"],
+                evidence["caddyConfigSha256"], evidence["proxyConfigSha256"])
         require(proxy_address(plan, caddy_id, evidence["networkId"]) == evidence["trustedProxyAddress"],
                 "Private proxy peer changed; no automatic rebind.")
         docker_observe("start", app_id)
@@ -3363,6 +3370,82 @@ def verify_public_closed(cid, *, running):
     if running:
         require(live_public_config(cid) == private_adapted_config(cid),
                 "Live proxy is not using the immutable private-closed configuration.")
+
+
+def verify_started_proxy_closed(store, candidate, plan, tls, cid, network_id,
+                                address, fingerprint, config_sha):
+    # Only immediately after the caller's single, durably attributed start.
+    # Never retry a mutation, change the recorded peer, or relax steady-state
+    # observation. The pending intent remains unresolved on any failure.
+    deadline = time.monotonic() + 6
+
+    def remaining():
+        left = deadline - time.monotonic()
+        require(left > 0, "Protected proxy startup readiness deadline expired.")
+        return left
+
+    def observe_closed_identity():
+        remaining()
+        verify_public_link(store)
+        verify_public_directory(store.inspect()["publicIngress"])
+        verify_unix_closed()
+        require(not os.path.lexists(public_plan.socket_path),
+                "Stale public socket requires exact stopped custody.")
+        info = verified_effect_container(candidate, cid, fingerprint)
+        verify_private_proxy(info, plan, cid)
+        container_state(info, running=True)
+        require(set(info["NetworkSettings"]["Networks"]) == (
+            {plan["networkName"], plan["syntheticNetworkName"]}
+            if plan["syntheticProviderId"] else {plan["networkName"]}),
+            "Dedicated Auth network membership changed.")
+        endpoint = info["NetworkSettings"]["Networks"][plan["networkName"]]
+        require(endpoint["NetworkID"] == network_id and endpoint["IPAddress"] == address,
+                "Private proxy peer changed; no automatic rebind.")
+        observe_network(candidate, plan, network_id, active=True, expected=[cid])
+        synthetic_provider(plan, cid)
+        require(exact_caddy_file(candidate, plan, tls) == config_sha,
+                "Private proxy configuration identity changed.")
+        remaining()
+
+    observe_closed_identity()
+    # Adapt the immutable private configuration, using the same exact Caddy
+    # command as the one-shot verifier. Do not retry adaptation failures.
+    try:
+        expected = json.loads(docker_observe("exec", cid, "caddy", "adapt", "--config",
+            "/etc/caddy/Caddyfile", "--adapter", "caddyfile", timeout=min(3, remaining())))
+    except (ValueError, subprocess.TimeoutExpired):
+        raise RuntimeError("Protected proxy startup configuration observation failed.") from None
+    require(isinstance(expected, dict), "Malformed private proxy startup configuration.")
+
+    while True:
+        observe_closed_identity()
+        try:
+            completed = subprocess.run(
+                ["docker", "--host", "unix:///var/run/docker.sock", "exec", cid,
+                 "wget", "-O-", "http://127.0.0.1:2019/config/"],
+                env={"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "HOME": "/root", "LC_ALL": "C"},
+                capture_output=True, text=True, timeout=min(3, remaining()), check=False)
+        except (OSError, UnicodeError, subprocess.TimeoutExpired):
+            raise RuntimeError("Protected proxy startup admin observation failed.") from None
+        if completed.returncode == 0:
+            try:
+                live = json.loads(completed.stdout)
+            except ValueError:
+                raise RuntimeError("Malformed protected proxy startup admin configuration.") from None
+            require(isinstance(live, dict) and live == expected,
+                    "Live proxy is not using the immutable private-closed configuration.")
+            observe_closed_identity()
+            return
+        # BusyBox wget inside the exact pinned image reports this refusal.
+        # Match the whole diagnostic, never a generic Docker error substring.
+        # Neither raw stderr nor configuration bytes leave this function.
+        refused = (completed.returncode == 1 and not completed.stdout.strip() and
+                   re.fullmatch(r"(?:Connecting to 127\.0\.0\.1:2019 \(127\.0\.0\.1:2019\)\n)?"
+                                r"wget: can't connect to remote host"
+                                r"(?: \(127\.0\.0\.1(?::2019)?\))?: Connection refused",
+                                completed.stderr.strip()) is not None)
+        require(refused, "Protected proxy startup admin observation failed.")
+        time.sleep(min(0.1, remaining()))
 
 
 def observe_public_exposure(record, cid, running):

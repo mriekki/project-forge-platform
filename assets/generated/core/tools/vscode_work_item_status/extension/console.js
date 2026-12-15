@@ -4,6 +4,7 @@
 // No shell snippets from issue text, automatic model invocation or collector.
 const fs = require('fs');
 const path = require('path');
+const crypto = require('crypto');
 
 // Exact repository-declared task labels; never synthesize or infer a test command.
 const TEST_ACTIONS = new Map([["testAll","test all"],["testUnit","test unit"],["testIntegration","test integration"],["testBrowser","test browser"],["testCoverage","test coverage"],["testAccessibility","test accessibility"]]);
@@ -23,6 +24,9 @@ const ACTIONS = [
   ['learning','Learning & Coaching','mortar-board'],
   ['update','Update Project Forge','cloud-download'], ['usageReport','Usage Report','graph'],
   ['usageSetup','Usage Setup','gear'],
+  ['usageInsights','Usage Insights','graph-line'],
+  ['usageWatchStart','Start Usage Watch','play'],
+  ['usageWatchStop','Stop Usage Watch','debug-stop'],
 ];
 const prefix = 'projectForge.console.';
 const taskActions = new Set(['build', 'run', 'stop', 'restart', 'test', 'status', 'setup', 'debug preparation', ...TEST_ACTIONS.keys()]);
@@ -31,7 +35,7 @@ const GROUPS = [
   {name:'Testing', actions:[...TEST_ACTIONS.keys()]},
   {name:'Workspace', actions:['status','gitStatus','pullLatest','ciStatus','backlog']},
   {name:'Project Forge', actions:['doctor','setup','update','docs']},
-  {name:'Usage', actions:['usageReport','usageSetup']},
+  {name:'Usage', actions:['usageReport','usageSetup','usageInsights','usageWatchStart','usageWatchStop']},
   {name:'Learning & Coaching', actions:['learning']},
 ];
 const GROUP_STATE = 'projectForge.console.hiddenGroups';
@@ -280,11 +284,93 @@ async function runTask(vscode, task) {
     processEnd.dispose(); taskEnd.dispose();
   }
 }
+// Workspace extension runs on the selected editor host. Be deliberately
+// conservative about automatic discovery: only the observed stable WSL
+// versions qualify, and only a positively identified local distro/filesystem.
+// Editor settings are an inspection result, never effective exporter proof.
+function usageNativeState(vscode, folder, host={platform:process.platform,distro:process.env.WSL_DISTRO_NAME}) {
+  const remote=vscode.env?.remoteName, scheme=folder.uri?.scheme;
+  const wsl=remote==='wsl' && host.platform==='linux' && typeof host.distro==='string' &&
+    /^[A-Za-z0-9._ -]{1,100}$/.test(host.distro) &&
+    (scheme==='file' || (scheme==='vscode-remote' &&
+      folder.uri.authority==='wsl+'+host.distro));
+  const manual=wsl || (!remote && ['linux','darwin'].includes(host.platform) && scheme==='file');
+  if(!wsl || vscode.env?.appName!=='Visual Studio Code' || !['1.149.0','1.150.0'].includes(vscode.version))
+    return {state:'unsupported',manual};
+  try {
+    const config=vscode.workspace.getConfiguration('chat.agentHost.otel',folder.uri);
+    const values={}, explicit={};
+    const keys=['enabled','exporterType','outfile','captureContent','captureIdentity'];
+    let identitySetting=false;
+    for(const key of keys) {
+      const entry=config.inspect(key);
+      if(!entry) {
+        if(key==='captureIdentity') continue;
+        return {state:'unsupported',manual};
+      }
+      if(key==='captureIdentity') identitySetting=true;
+      // A workspace or language-specific override is not machine scope.
+      if(['workspaceValue','workspaceFolderValue','defaultLanguageValue','globalLanguageValue',
+          'workspaceLanguageValue','workspaceFolderLanguageValue'].some(k=>entry[k]!==undefined))
+        return {state:'conflict',manual};
+      const expected=entry.globalValue===undefined?entry.defaultValue:entry.globalValue;
+      if(config.get(key)!==expected) return {state:'conflict',manual};
+      values[key]=expected; explicit[key]=entry.globalValue!==undefined;
+    }
+    const hostKey=crypto.createHash('sha256').update('wsl-stable\0'+host.distro).digest('hex');
+    if(values.enabled===true && values.exporterType==='file' && values.captureContent===false &&
+       (!identitySetting || values.captureIdentity===false) &&
+       typeof values.outfile==='string' && path.posix.isAbsolute(values.outfile) &&
+       !/[\r\n\0]/.test(values.outfile))
+      return {state:'configured',manual,hostKey,path:values.outfile,identitySetting};
+    if(values.enabled===false && (values.outfile===undefined || values.outfile==='') &&
+       (!explicit.exporterType || values.exporterType==='file') &&
+       !(explicit.captureContent && values.captureContent!==false) &&
+       !(explicit.captureIdentity && values.captureIdentity!==false))
+      return {state:'unconfigured',manual,hostKey,identitySetting};
+    return {state:'conflict',manual};
+  } catch {return {state:'unsupported',manual};}
+}
+
+// Pure decision logic. A late/changed historical observation is not a new
+// completed request and cannot generate a limit or pattern notification.
+function watchDecision(previous, current, limit, warned, now, lastAdvice) {
+  const a=previous.diagnostics,b=current.diagnostics;
+  const continuous=a.latest_completion && b.prior_identity===a.observation_identity &&
+    b.latest_completion>a.latest_completion && b.observed_chat_count>a.observed_chat_count &&
+    !current.coverage.partial_lines && !current.coverage.contradictory_linkage_traces &&
+    !a.ambiguous_order && !b.ambiguous_order &&
+    a.uncertain_diagnostic_linkage===0 && b.uncertain_diagnostic_linkage===0;
+  const known=x=>Number.isSafeInteger(x)&&x>=0;
+  const crossed=Boolean(continuous&&!warned&&limit>0&&known(a.observed_token_subtotal)&&
+    known(b.observed_token_subtotal)&&a.observed_token_subtotal<limit&&b.observed_token_subtotal>=limit);
+  const previousKinds=new Set(a.findings.map(f=>f.kind));
+  // Tool failures remain manual Insights evidence. Their historical arrival
+  // is not a new completed failure, and the chat prefix cannot prove it.
+  const pattern=continuous&&now-lastAdvice>=300000&&b.findings.find(f=>
+    f.kind==='input-growth'&&f.new_completed_evidence===true&&!previousKinds.has(f.kind));
+  return {crossed,pattern:pattern||null,continuous:Boolean(continuous)};
+}
+
 function activateConsole(context, vscode, deps) {
   const {command, checkoutEvidence, workspaceSource, githubOrigin} = deps;
   const channel = vscode.window.createOutputChannel('Project Forge Developer Console');
   const emitter = new vscode.EventEmitter();
   const busy = new Set();
+  let watch=null, watchEpoch=0, watchStarting=false, watchReading=false, disposed=false;
+  let watchStatus;
+  const schedule=deps.watchSchedule || ((fn,ms)=>setTimeout(fn,ms));
+  const cancelSchedule=deps.watchCancel || (handle=>clearTimeout(handle));
+  function stopWatch(reason='Stopped') {
+    watchEpoch++;
+    const old=watch;
+    watch=null;
+    if(old?.timer!==undefined) cancelSchedule(old.timer);
+    watchStatus?.hide();
+    if(old&&!disposed) channel.appendLine('Usage Watch — '+reason+'; no further monitoring. Last snapshot is not current.');
+    if(!disposed) refresh();
+  }
+  context.subscriptions.push({dispose(){disposed=true;stopWatch('Editor closed');watchStatus?.dispose();}});
   const folders = () => (vscode.workspace.workspaceFolders || []).filter(f => isProject(f.uri.fsPath));
   const allowed = folder => vscode.workspace.isTrusted === true && folders().some(f => sameFolder(f,folder));
   const notify = msg => vscode.window.showInformationMessage('Project Forge: '+msg);
@@ -473,6 +559,8 @@ function activateConsole(context, vscode, deps) {
     if(!result.ok) throw Error(result.error==='Another local usage operation is active'?
       'Another local usage operation is active; retry when it finishes':
       result.error==='Unsupported native export'? 'Unsupported native export; check Usage Setup and the reporter README before configuring':
+      ['setup-source','setup-reuse'].includes(args[0])||args.includes('--setup-identity')?
+      'Saved usage configuration or private export unavailable, changed or refused. Reopen Usage Setup; check same-host private permissions, no links, and location outside Git. Inspect native guidance if needed.':
       'Usage operation unavailable or refused. Use Usage Setup and the reporter README for the focused diagnostic.');
     try {return JSON.parse(result.value);}
     catch {throw Error('Unsupported usage reporter response; update Project Forge or use the existing reporter CLI');}
@@ -480,12 +568,14 @@ function activateConsole(context, vscode, deps) {
   async function usageStatus(folder,repo) {
     return usageCommand(folder,['project-status','--repository',repo],15000);
   }
-  async function usageReport(folder) {
+  async function usageReport(folder, initialPeriod, expectedRepo, setupIdentity) {
     const repo=await repoFor(folder);
-    const period=await vscode.window.showQuickPick(['week','day','month'],{placeHolder:'Usage period (UTC), week is default'});
+    if(expectedRepo && repo!==expectedRepo) throw Error('Project identity changed; retry');
+    const period=initialPeriod || await vscode.window.showQuickPick(['week','day','month'],{placeHolder:'Usage period (UTC), week is default'});
     if(!period) return;
     if(await repoFor(folder)!==repo) throw Error('Project identity changed; retry');
-    const result=await usageCommand(folder,['report-project','--repository',repo,'--period',period]);
+    const result=await usageCommand(folder,['report-project','--repository',repo,'--period',period,
+      ...(setupIdentity?['--setup-identity',setupIdentity]:[])]);
     ensureSelected(folder);
     if(result.refresh_state==='not-run') {
       await refuse('Usage '+String(result.project_state||'unavailable')+'; use Usage Setup. No refresh was run.');
@@ -507,67 +597,391 @@ function activateConsole(context, vscode, deps) {
       (row.total===null?'unknown':row.total)+' (known '+row.known+'; missing '+row.missing+')');
     channel.show(true);
   }
+  const hashPattern=/^[0-9a-f]{64}$/;
+  async function diagnosticSelection(folder, epoch) {
+    const repo=await repoFor(folder);
+    const status=await usageStatus(folder,repo);
+    if(status.project_state!=='registered'||status.reporting_enabled!==true)
+      throw Error('Enable personal reporting through Usage Setup first');
+    const native=JSON.stringify(usageNativeState(vscode,folder));
+    if(!JSON.parse(native).manual) throw Error('Private diagnostics unsupported on this host; use Usage Setup guidance');
+    if(await vscode.window.showWarningMessage('Read existing consented personal local export metadata for Usage Insights/Watch? No new collection, AI calls, billing inference or sharing. Confirm effective native privacy controls separately.',{modal:true},'Inspect personal usage')!=='Inspect personal usage') return;
+    if(epoch!==undefined&&epoch!==watchEpoch) return;
+    const pre=await usageCommand(folder,['setup-reuse','--repository',repo],15000);
+    if(!hashPattern.test(status.configuration_identity||'')||
+       pre.configuration_identity!==status.configuration_identity||!hashPattern.test(pre.setup_identity||'')||
+       !Array.isArray(pre.sources)||!pre.sources.length||pre.sources.some(s=>typeof s?.path!=='string'||
+         !path.isAbsolute(s.path)||/[\x00-\x1f\x7f]/.test(s.path)||!hashPattern.test(s.identity||'')))
+      throw Error('Saved private configuration changed or unavailable; use Usage Setup');
+    if(await vscode.window.showWarningMessage('Confirm these exact saved sources are personal, local and consented. No source or settings will be changed.',
+      {modal:true,detail:pre.sources.map(s=>s.path).join('\n')},'Use these private sources')!=='Use these private sources') return;
+    if(epoch!==undefined&&epoch!==watchEpoch) return;
+    if(await repoFor(folder)!==repo||JSON.stringify(await usageStatus(folder,repo))!==JSON.stringify(status)||
+       JSON.stringify(usageNativeState(vscode,folder))!==native)
+      throw Error('Project, host or reporting configuration changed; retry');
+    return {folder,repo,identity:pre.setup_identity,configuration:status.configuration_identity,native};
+  }
+  async function diagnosticCurrent(selection, epoch) {
+    const cancelled=()=>disposed||(epoch!==undefined&&epoch!==watchEpoch);
+    if(cancelled()) return false;
+    const repo=await repoFor(selection.folder);
+    if(cancelled()) return false;
+    if(repo!==selection.repo) throw Error('Project identity changed; reopen Usage Insights/Watch');
+    // The subprocess releases the existing local operation lock before its
+    // result reaches the Console. Recheck read-only consent/configuration
+    // immediately before use, including cached Insights after a picker.
+    const status=await usageStatus(selection.folder,selection.repo);
+    if(cancelled()) return false;
+    ensureSelected(selection.folder);
+    if(status.project_state!=='registered'||status.reporting_enabled!==true||
+       status.configuration_identity!==selection.configuration||
+       JSON.stringify(usageNativeState(vscode,selection.folder))!==selection.native)
+      throw Error('Reporting disabled or approved configuration/host changed; reopen Usage Insights/Watch');
+    return true;
+  }
+  async function diagnosticRead(selection, args, epoch) {
+    if(!await diagnosticCurrent(selection,epoch)||disposed||(epoch!==undefined&&epoch!==watchEpoch)) return;
+    const result=await usageCommand(selection.folder,[args[0],'--repository',selection.repo,
+      '--setup-identity',selection.identity,...args.slice(1)],30000);
+    if(!await diagnosticCurrent(selection,epoch)||disposed||(epoch!==undefined&&epoch!==watchEpoch)) return;
+    if(result.stored!==false||!['observed','unchanged','changing'].includes(result.state))
+      throw Error('Invalid private diagnostic response');
+    if(result.state==='observed'&&(!result.diagnostics||!Array.isArray(result.diagnostics.findings)||
+       !Array.isArray(result.diagnostics.sessions)||!Number.isSafeInteger(result.diagnostics.uncertain_diagnostic_linkage)||
+       result.diagnostics.uncertain_diagnostic_linkage<0||!result.coverage||!hashPattern.test(result.fingerprint||'')))
+      throw Error('Invalid private diagnostic snapshot');
+    return result;
+  }
+  function diagnosticOutput(result, heading) {
+    const d=result.diagnostics;
+    channel.appendLine(heading+' — observed source snapshot '+result.checked_at+' UTC; native activity not verified.');
+    channel.appendLine('Observed chat requests: '+d.observed_chat_count+'; unknown session: '+d.unknown_session_chats+
+      '; observed input+output subtotal: '+(d.observed_token_subtotal??'unknown')+' (not complete usage or charges).');
+    for(const [key,m] of Object.entries(d.metrics)) channel.appendLine(key+': '+(m.total??'unknown')+
+      ' (known '+m.known+', missing '+m.missing+')');
+    channel.appendLine('Selected-file coverage, across configured Projects: '+JSON.stringify(result.coverage));
+    channel.appendLine('Tool evidence: '+d.tool_coverage+'; observed agent invocations '+d.observed_agents+
+      '; ambiguous tool metadata '+d.ambiguous_tool_metadata+'. Missing evidence is not zero activity.');
+    for(const t of d.tools) channel.appendLine(t.tool+': '+t.count+' observed calls; '+t.failures+
+      ' explicit failures; '+t.unknown_outcome+' unknown outcomes; '+t.duration_ms+' ms summed duration (not cost).');
+    for(const f of d.findings) {
+      const evidence=Object.fromEntries(Object.entries(f).filter(([k])=>!['kind','evidence','action'].includes(k)));
+      channel.appendLine(f.evidence.toUpperCase()+' '+f.kind+' '+JSON.stringify(evidence)+' — '+f.action);
+    }
+    channel.appendLine('Source-backed observed chats only; timestamp order may be ambiguous ('+d.ambiguous_order+
+      ' overlaps). '+d.uncertain_diagnostic_linkage+' chats have unverified diagnostic linkage; retained as observed chats, not eligible for Watch warnings. '+d.timeline_omitted+' earlier rows omitted. No aggregate fallback added to these chat totals.');
+    for(const row of d.timeline) channel.appendLine(row.start+' — '+row.end+' '+row.project+' '+(row.model||'unknown model')+
+      ' '+JSON.stringify(row.metrics));
+    if(result.retained) {
+      const r=result.retained;
+      channel.appendLine('Separate retained canonical report '+r.start+' to '+r.end+
+        '; last refresh '+(r.last_refresh||'none')+'; may be stale; '+r.session_coverage+
+        '; '+r.rows_omitted+' rows omitted. Never add to source chat subtotal.');
+      for(const row of r.rows) channel.appendLine(row.day+' '+row.project+' '+(row.model||'unknown model')+
+        ' '+row.metric+' '+(row.total??'unknown')+' (known '+row.known+', missing '+row.missing+')');
+    }
+    channel.appendLine('Native diagnostics (may contain private content; inspect locally only): https://code.visualstudio.com/docs/agents/guides/monitoring-agents ; https://code.visualstudio.com/docs/agents/agent-troubleshooting/cache-explorer');
+    channel.show(true);
+  }
+  let insightsActive=false;
+  async function usageInsights(folder) {
+    if(watch||watchStarting||watchReading||insightsActive) throw Error('Stop Usage Watch or finish the current Insights operation first');
+    insightsActive=true;
+    try {
+    const selection=await diagnosticSelection(folder);
+    if(!selection) return;
+    const scope=await vscode.window.showQuickPick(['Project Usage','My Usage'],{placeHolder:'Select already approved personal reporting scope'});
+    if(!scope) return;
+    const period=await vscode.window.showQuickPick(['week','day','month'],{placeHolder:'Usage period (UTC)'});
+    if(!period) return;
+    const args=['insights','--period',period,...(scope==='My Usage'?['--mine']:[])];
+    let result=await diagnosticRead(selection,args);
+    if(result?.state!=='observed') return notify('Source changing or unavailable; retry Insights after ordinary activity.');
+    const options=[{label:'All observed sessions',session:null},...result.diagnostics.sessions.map((s,i)=>({
+      label:'Session '+(i+1)+' · '+s.project+' · '+s.day+' · '+(s.model||'unknown model'),session:s.session_key,project:s.project}))];
+    const choice=await vscode.window.showQuickPick(options,{placeHolder:'Select source-backed session or period'});
+    if(!choice) return;
+    if(choice.session) result=await diagnosticRead(selection,[...args,'--session',choice.session,'--session-project',choice.project]);
+    else if(!await diagnosticCurrent(selection)||disposed) return;
+    if(result?.state==='observed'&&!disposed) diagnosticOutput(result,'Usage Insights');
+    else await notify('Source changing or unavailable; retry Insights.');
+    } finally {insightsActive=false;}
+  }
+  function watchIndicator(message, tooltip) {
+    if(!watchStatus&&vscode.window.createStatusBarItem) {
+      watchStatus=vscode.window.createStatusBarItem(vscode.StatusBarAlignment?.Left,10);
+      watchStatus.command=prefix+'usageWatchStop';
+    }
+    if(watchStatus) {watchStatus.text=message;watchStatus.tooltip=tooltip;watchStatus.show();}
+  }
+  function nextWatch(state) {
+    if(watch!==state||disposed) return;
+    state.timer=schedule(()=>tickWatch(state),30000);
+  }
+  async function tickWatch(state) {
+    if(watch!==state||disposed||watchReading) return;
+    state.timer=undefined;
+    watchReading=true;
+    try {
+      const old=state.snapshot;
+      const d=old.diagnostics;
+      const result=await diagnosticRead(state.selection,['watch-scan','--session',state.session,
+        '--previous',old.fingerprint,...(d.latest_completion?['--through',d.latest_completion]:[])],state.epoch);
+      if(watch!==state||!result) return;
+      if(result.state==='changing') {
+        state.stale=true;
+        watchIndicator('$(warning) Usage Watch stale','Source changing; last snapshot not current. Click to stop.');
+        return;
+      }
+      if(result.state==='unchanged') {
+        if(!state.stale) watchIndicator('$(eye) '+(d.observed_token_subtotal??'unknown')+' observed tokens',
+          'Source unchanged at '+result.checked_at+'; native exporter activity unverified. Click to stop.');
+        return;
+      }
+      if(!Array.isArray(result.source_sizes)||result.source_sizes.length!==old.source_sizes.length||
+         result.source_sizes.some((size,i)=>size<old.source_sizes[i])) {
+        stopWatch('Source truncated or rotated; verify selection and explicitly restart');return;
+      }
+      const b=result.diagnostics;
+      if(!b.observed_chat_count) {stopWatch('Selected session no longer observed; choose explicitly again');return;}
+      const decision=watchDecision(old,result,state.limit,state.warned,Date.now(),state.lastAdvice);
+      // Do not warn on a discontinuous or previously stale baseline. Rebase
+      // observed state explicitly; no accumulated additions across scans.
+      if(!state.stale&&decision.crossed) {
+        state.warned=true;
+        void vscode.window.showWarningMessage('Project Forge Usage Watch: observed input + output subtotal crossed your advisory limit. Review context at a safe task boundary; Copilot is not interrupted.');
+      }
+      if(!state.stale&&decision.pattern) {
+        state.lastAdvice=Date.now();
+        void vscode.window.showInformationMessage('Project Forge Usage Watch: '+decision.pattern.action);
+      }
+      if(d.latest_completion && b.prior_identity!==d.observation_identity)
+        channel.appendLine('Usage Watch — earlier observations changed or arrived late; rebased observed subtotal, no crossing inferred.');
+      state.snapshot=result;
+      state.stale=false;
+      watchIndicator('$(eye) '+(b.observed_token_subtotal??'unknown')+' observed tokens',
+        'Observed requests '+b.observed_chat_count+'; input/output subtotal only; checked '+result.checked_at+
+        '; partial coverage possible; uncertain diagnostic linkage '+b.uncertain_diagnostic_linkage+
+        '; click to stop.');
+      channel.appendLine('Usage Watch — '+result.checked_at+' · '+b.observed_chat_count+' observed requests · '+
+        (b.observed_token_subtotal??'unknown')+' observed input+output tokens; selected-file coverage '+JSON.stringify(result.coverage));
+    } catch {
+      if(watch===state) {
+        stopWatch('Source, trust, configuration or diagnostic check unavailable; use Usage Insights/Setup');
+        void notify('Usage Watch stopped; last snapshot stale. Check Usage Setup or use manual Insights.');
+      }
+    } finally {
+      watchReading=false;
+      if(watch===state) nextWatch(state);
+    }
+  }
+  async function startWatch(folder) {
+    if(watch||watchStarting||watchReading||insightsActive) throw Error('Stop the existing Watch or wait for the bounded diagnostic operation to finish');
+    watchStarting=true;
+    const epoch=++watchEpoch;
+    try {
+      const selection=await diagnosticSelection(folder,epoch);
+      if(!selection||epoch!==watchEpoch||disposed) return;
+      const initial=await diagnosticRead(selection,['insights','--period','month'],epoch);
+      if(epoch!==watchEpoch||!initial) return;
+      if(initial.state!=='observed'||!initial.diagnostics.sessions.length) {
+        await notify('No eligible observed session yet. Use ordinary Copilot activity, then explicitly start Watch again.');return;
+      }
+      const choices=initial.diagnostics.sessions.map((s,i)=>({label:'Session '+(i+1)+' · '+s.day+' · '+(s.model||'unknown model'),session:s.session_key}));
+      const chosen=await vscode.window.showQuickPick(choices,{placeHolder:'Choose one observed Project session to monitor'});
+      if(!chosen||epoch!==watchEpoch) return;
+      const raw=await vscode.window.showInputBox({prompt:'Advisory observed input+output token limit (0 = no limit)',value:'0',
+        validateInput:v=>/^\d{1,15}$/.test(v)&&Number.isSafeInteger(Number(v))?undefined:'Enter a nonnegative whole token limit'});
+      if(raw===undefined||epoch!==watchEpoch||!/^\d{1,15}$/.test(raw)||!Number.isSafeInteger(Number(raw))) return;
+      const baseline=await diagnosticRead(selection,['watch-scan','--session',chosen.session],epoch);
+      if(epoch!==watchEpoch||disposed||!baseline) return;
+      if(baseline.state!=='observed'||!baseline.diagnostics.observed_chat_count) {
+        await notify('Selected session unavailable; explicitly start again.');return;
+      }
+      const limit=Number(raw), subtotal=baseline.diagnostics.observed_token_subtotal;
+      watch={selection,session:chosen.session,epoch,limit,snapshot:baseline,
+        warned:limit>0&&subtotal!==null&&subtotal>=limit,lastAdvice:Date.now(),stale:false};
+      watchIndicator('$(eye) '+(subtotal??'unknown')+' observed tokens','Usage Watch · partial evidence; click to stop.');
+      diagnosticOutput(baseline,'Usage Watch baseline');
+      if(watch.warned) await notify('Observed subtotal is already at/above your advisory limit; no retrospective crossing warning.');
+      if(watch&&watch.epoch===epoch) nextWatch(watch);
+    } finally {watchStarting=false;}
+  }
   function aliasInput(prompt,value) {
     return vscode.window.showInputBox({prompt,value,ignoreFocusOut:true,
       validateInput:v=>/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(v)?undefined:'Use a non-secret alias (letters, digits, dot, underscore, hyphen)'});
+  }
+  async function usageDocs(folder) {
+    const target=safeFile(folder.uri.fsPath,path.join(path.dirname(usageHelper(folder.uri.fsPath)),'README.md'));
+    if(!target) throw Error('Reporter README unavailable');
+    await vscode.commands.executeCommand('projectForge.openReviewArtifact',{path:target});
+  }
+  async function sourceCheck(folder, trace) {
+    const result=await usageCommand(folder,['setup-source','--trace',trace],15000);
+    if(!['present','empty','waiting-for-file'].includes(result.state) || result.path!==trace ||
+       (result.state!=='waiting-for-file' && !/^[0-9a-f]{64}$/.test(result.identity||'')))
+      throw Error('Private export identity unavailable; check Usage Setup guidance');
+    return result;
   }
   async function usageSetup(folder) {
     const repo=await repoFor(folder);
     const status=await usageStatus(folder,repo);
     const choices=[];
     if(status.project_state==='registered') {
-      choices.push({label:'Usage Report',id:'report'},{label:'Disable local reporter refresh (all configured Projects)',id:'disable'});
-    } else if(status.host_configured) {
-      choices.push({label:status.reporting_enabled?'Reuse consented local configuration':'Explicitly resume local reporting',id:'reuse'});
-    } else choices.push({label:'Configure from an existing private Agent Host export',id:'configure'});
-    choices.push({label:'Read native exporter setup and disablement guidance',id:'docs'});
-    if(status.project_state!=='registered') {
-      if(readinessAvailable(folder.uri.fsPath)||isSource(folder.uri.fsPath)) choices.push({label:'Later — keep Usage Setup available',id:'later'});
-      choices.push({label:'Skip optional usage onboarding',id:'skip'});
+      choices.push({label:'Usage Report',id:'report'},
+        {label:'Disable Usage Reporting (all configured Projects)',id:'disable'});
+    } else {
+      choices.push({label:status.host_configured?(status.reporting_enabled?
+        'Enable Usage Reporting — reuse personal configuration':'Enable Usage Reporting — resume explicitly'):
+        'Enable Usage Reporting (local only)',id:'enable'});
+      if(!status.host_configured) choices.push({label:'Advanced: import an existing private export',id:'manual'});
+      choices.push({label:'Later',id:'later'},{label:'Skip',id:'skip'});
     }
-    const selected=await vscode.window.showQuickPick(choices,{placeHolder:'Usage: '+String(status.project_state||'unknown')+' · native exporter not inspected'});
+    choices.push({label:'Native settings and disablement guidance',id:'docs'});
+    const selected=await vscode.window.showQuickPick(choices,
+      {placeHolder:'Optional personal usage · '+String(status.project_state||'unknown')+' · exporter not verified'});
     if(!selected) return;
     if(await repoFor(folder)!==repo) throw Error('Project identity changed; retry');
     if(selected.id==='report') return usageReport(folder);
-    if(selected.id==='docs') {
-      const target=safeFile(folder.uri.fsPath,path.join(path.dirname(usageHelper(folder.uri.fsPath)),'README.md'));
-      if(!target) throw Error('Reporter README unavailable');
-      await vscode.commands.executeCommand('projectForge.openReviewArtifact',{path:target});
-      return;
-    }
+    if(selected.id==='docs') return usageDocs(folder);
     if(selected.id==='skip'||selected.id==='later') {
       await usageCommand(folder,[selected.id==='later'?'defer-project':'skip-project','--repository',repo],15000);
-      await notify('Optional usage onboarding '+(selected.id==='later'?'deferred':'skipped')+'; no exporter or reporting database enabled.');
+      await notify('Optional usage '+(selected.id==='later'?'deferred':'skipped')+'; no exporter or reporting database enabled.');
       return;
     }
     if(selected.id==='disable') {
-      if(await vscode.window.showWarningMessage('Disable local reporter refresh for all configured personal Projects? Native exporter is separate; follow README to disable and verify it.',{modal:true},'Disable reporting')!=='Disable reporting') return;
-      await usageCommand(folder,['disable'],15000);
-      await notify('Reporter disabled. Native collection is not controlled or verified by this action.');
-      return;
-    }
-    const consent='Use only personal VS Code Agent Host metadata in private local files. Other personal Project metadata may be present. Exclude employer/shared-device activity; keep prompt/tool content and named identity capture off. No network exporter, automatic sharing or billing import. Native settings are not changed by Forge.';
-    if(await vscode.window.showWarningMessage(consent,{modal:true},'Continue with personal reporting')!=='Continue with personal reporting') return;
-    const alias=status.project_alias || await aliasInput('Choose this Project’s local reporting alias',folder.name.replace(/[^A-Za-z0-9._-]/g,'-').slice(0,64));
-    if(!alias) return;
-    if(selected.id==='reuse') {
+      if(await vscode.window.showWarningMessage('Disable local reporter refresh for all configured personal Projects? Raw files and history are retained. Native collection must also be disabled separately.',{modal:true},'Disable reporting')!=='Disable reporting') return;
       if(await repoFor(folder)!==repo) throw Error('Project identity changed; retry');
-      const result=await usageCommand(folder,['register-project','--repository',repo,'--alias',alias,...(status.reporting_enabled?[]:['--resume'])]);
-      await notify('Project registered; non-storing format probe completed. Observations for selected Project: '+result.project_observations+'. Zero observations do not establish capture compatibility; native collection remains unverified.');
+      stopWatch('Reporting disabled by Developer');
+      await usageCommand(folder,['disable'],15000);
+      const after=await usageStatus(folder,repo);
+      if(after.reporting_enabled!==false) throw Error('Reporter disablement not verified');
+      const next=await vscode.window.showInformationMessage('Reporter disabled; native collection is NOT verified stopped. Disable the native exporter, remove its file destination and enabling overrides, restart the relevant host after saving work, and verify the file stops growing.','Open native guidance');
+      if(next==='Open native guidance') await usageDocs(folder);
       return;
     }
-    const developer=await aliasInput('Choose your private non-secret Developer reporting alias');
-    if(!developer) return;
-    const files=await vscode.window.showOpenDialog({canSelectMany:true,canSelectFiles:true,canSelectFolders:false,
-      openLabel:'Select owner-private local Agent Host export file(s)'});
-    if(!files?.length) return;
-    const selection=['--project',alias+'='+repo,...files.flatMap(file=>['--trace',file.fsPath])];
-    const probe=await usageCommand(folder,['probe',...selection]);
-    if(probe.stored!==false || !probe.coverage) throw Error('Non-storing compatibility probe not established');
-    if(await vscode.window.showWarningMessage('Probe completed: '+probe.normalized_observations+' attributable observations. No storage was created by probe; current native collection is unverified. Configure local reporting for this selection?',{modal:true},'Configure reporting')!=='Configure reporting') return;
+    if(!['enable','manual'].includes(selected.id)) return;
+    const consent='Personal, local only: raw metadata may include other personal Projects and a provider pseudonymous identifier. Never use for employer/shared-device activity. Keep prompt/response/tool content and named identity capture OFF, no network exporter, sharing or billing import. If reusing an exporter, confirm its actual personal host, private destination and effective settings (including inherited environment or managed overrides); if not verified, use native guidance instead. Forge will not change editor settings. Continue only within these boundaries.';
+    if(await vscode.window.showWarningMessage(consent,{modal:true},'Enable personal reporting')!=='Enable personal reporting') return;
     if(await repoFor(folder)!==repo) throw Error('Project identity changed; retry');
+    if(JSON.stringify(await usageStatus(folder,repo))!==JSON.stringify(status))
+      throw Error('Usage configuration changed; reopen Usage Setup');
+    async function chooseAlias() {
+      const alias=status.project_alias || await aliasInput('Private non-secret Project alias',repo.split('/').pop().slice(0,64));
+      return alias;
+    }
+    if(status.host_configured) {
+      const native=usageNativeState(vscode,folder);
+      if(!native.manual) {
+        await notify('Saved export custody cannot be verified on this editor host. No configuration changed; inspect native guidance.');
+        return usageDocs(folder);
+      }
+      const preflight=await usageCommand(folder,['setup-reuse','--repository',repo],15000);
+      const fingerprint=/^[0-9a-f]{64}$/;
+      if(!fingerprint.test(status.configuration_identity||'') ||
+         preflight.configuration_identity!==status.configuration_identity ||
+         !fingerprint.test(preflight.setup_identity||'') ||
+         !Array.isArray(preflight.sources)||!preflight.sources.length ||
+         preflight.sources.some(s=>typeof s?.path!=='string'||!path.isAbsolute(s.path)||
+           /[\x00-\x1f\x7f]/.test(s.path)||!fingerprint.test(s.identity||'')))
+        throw Error('Saved usage configuration or private export changed; reopen Usage Setup');
+      // Only this local consent dialog displays the saved paths. No paths or
+      // fingerprints in general output. Offline imports are legitimate even
+      // when there is no currently configured exporter.
+      const confirm='Confirm these exact saved private sources on this editor host are personal and consented (including any offline imports). For live exports verify effective content/identity off and no network/managed/inherited override. No settings or saved paths will be replaced.';
+      if(await vscode.window.showWarningMessage(confirm,{modal:true,detail:preflight.sources.map(s=>s.path).join('\n')},
+          'Reuse these private sources')!=='Reuse these private sources') return;
+      const alias=await chooseAlias();
+      if(!alias) return;
+      if(await repoFor(folder)!==repo || JSON.stringify(await usageStatus(folder,repo))!==JSON.stringify(status) ||
+         JSON.stringify(usageNativeState(vscode,folder))!==JSON.stringify(native))
+        throw Error('Project, editor host or usage configuration changed; retry');
+      const result=await usageCommand(folder,['register-project','--repository',repo,'--alias',alias,
+        ...(status.reporting_enabled?[]:['--resume']),'--setup-identity',preflight.setup_identity]);
+      if(result.project_state!=='registered'||result.project_alias!==alias||result.reporting_enabled!==true||
+         !fingerprint.test(result.setup_identity||'')) throw Error('Project registration not verified');
+      await notify('Project registered using the existing personal configuration. Native exporter activity remains unverified.');
+      if(JSON.stringify(usageNativeState(vscode,folder))!==JSON.stringify(native))
+        throw Error('Editor host or native settings changed; reopen Usage Setup before reporting');
+      return usageReport(folder,'week',repo,result.setup_identity);
+    }
+    const native=usageNativeState(vscode,folder);
+    const checkNative=async()=>{
+      if(await repoFor(folder)!==repo || JSON.stringify(usageNativeState(vscode,folder))!==JSON.stringify(native))
+        throw Error('Project, editor host or native settings changed; reopen Usage Setup');
+    };
+    if(selected.id==='enable' && native.state==='unconfigured') {
+      await checkNative();
+      const prepared=await usageCommand(folder,['setup-source','--prepare','--host-key',native.hostKey],15000);
+      if(!['empty','present'].includes(prepared.state) || typeof prepared.path!=='string' ||
+         !path.posix.isAbsolute(prepared.path) || !/^[0-9a-f]{64}$/.test(prepared.identity||''))
+        throw Error('Private export preparation not verified');
+      await checkNative();
+      const guidance=await vscode.window.showInformationMessage(
+        'Private destination prepared; no collection enabled. Apply the copied keys only in the verified Remote-WSL Machine settings, preserving other settings. Confirm content and named identity capture off and no inherited/managed network or identity override. If unsure, do not enable. Save work and fully restart VS Code if needed; return to Usage Setup after ordinary usage.',
+        'Copy native settings','Open native guidance');
+      if(guidance==='Copy native settings') {
+        await checkNative();
+        const settings={'chat.agentHost.otel.enabled':true,'chat.agentHost.otel.exporterType':'file',
+          'chat.agentHost.otel.outfile':prepared.path,'chat.agentHost.otel.captureContent':false};
+        if(native.identitySetting) settings['chat.agentHost.otel.captureIdentity']=false;
+        try {await vscode.env.clipboard.writeText(JSON.stringify(settings,null,2));}
+        catch {throw Error('Unable to copy native settings; use native guidance');}
+        await notify('Settings copied, not applied. Merge these keys in Preferences: Open Remote Settings (JSON), not Workspace settings. Verify effective privacy/host controls separately before enabling, then save and restart if required. Reopen Usage Setup after ordinary usage.');
+      } else if(guidance==='Open native guidance') await usageDocs(folder);
+      return;
+    }
+    let traces;
+    if(selected.id==='manual') {
+      if(!native.manual) {
+        await notify('This editor host cannot verify a private local file automatically. Use the native guidance and explicit reporter CLI.');
+        return usageDocs(folder);
+      }
+      const files=await vscode.window.showOpenDialog({canSelectMany:true,canSelectFiles:true,canSelectFolders:false,
+        openLabel:'Select existing personal private export(s) — advanced'});
+      if(!files?.length) return;
+      if(files.some(file=>file.scheme!==folder.uri.scheme ||
+          (file.scheme==='vscode-remote' && file.authority!==folder.uri.authority) ||
+          !path.isAbsolute(file.fsPath))) throw Error('Select files on the same verified editor host');
+      traces=[...new Set(files.map(file=>file.fsPath))];
+    } else if(native.state==='configured') traces=[native.path];
+    else {
+      await notify(native.state==='conflict'?'Native exporter settings conflict or are not safe for automatic discovery. No configuration was replaced. Inspect native settings and overrides.':
+        'Automatic discovery is not verified for this editor host/version. Use native guidance or advanced manual import on a supported private host.');
+      return usageDocs(folder);
+    }
+    await checkNative();
+    const sources=[];
+    for(const trace of traces) sources.push(await sourceCheck(folder,trace));
+    if(sources.some(s=>s.state!=='present')) {
+      await notify('Waiting for ordinary Copilot activity in the selected private export. No reporting store configured; no extra AI request needed. Return to Usage Setup when the file contains data.');
+      return;
+    }
+    const alias=await chooseAlias();
+    if(!alias) return;
+    const developer=await aliasInput('Private non-secret Developer alias','developer');
+    if(!developer) return;
+    const selection=['--project',alias+'='+repo,...traces.flatMap(trace=>['--trace',trace])];
+    await checkNative();
+    const probe=await usageCommand(folder,['probe',...selection]);
+    if(probe.stored!==false || !probe.coverage || !Number.isSafeInteger(probe.normalized_observations) ||
+       probe.normalized_observations<0) throw Error('Non-storing compatibility probe not established');
+    await checkNative();
+    for(let i=0;i<traces.length;i++) {
+      const current=await sourceCheck(folder,traces[i]);
+      if(current.state!=='present'||current.identity!==sources[i].identity)
+        throw Error('Private export identity changed; reopen Usage Setup');
+    }
+    if(JSON.stringify(await usageStatus(folder,repo))!==JSON.stringify(status))
+      throw Error('Usage configuration changed; reopen Usage Setup');
+    await checkNative();
     await usageCommand(folder,['configure','--initial-only','--developer',developer,...selection]);
-    await notify('Local reporting configured. Native exporter remains separately controlled and unverified.');
+    const registered=await usageStatus(folder,repo);
+    if(registered.project_state!=='registered'||registered.project_alias!==alias||registered.reporting_enabled!==true)
+      throw Error('Reporting configuration not verified; reopen Usage Setup');
+    await notify('Local reporting configured. Probe observed '+probe.normalized_observations+
+      ' normalized observations (including aggregates or AIU records where present); not a request count. Zero or partial observations are not complete capture or billing. Native activity remains separately unverified.');
+    return usageReport(folder,'week',repo);
   }
   async function offerUsage(folder,report) {
     if(!safeFile(folder.uri.fsPath,usageHelper(folder.uri.fsPath))) return;
@@ -575,10 +989,7 @@ function activateConsole(context, vscode, deps) {
       if(readinessAvailable(folder.uri.fsPath)&&report?.actions?.usage?.offer!==true) return;
       const repo=await repoFor(folder), status=await usageStatus(folder,repo);
       if(!['not-configured','not-registered'].includes(status.project_state)) return;
-      const options=readinessAvailable(folder.uri.fsPath)||isSource(folder.uri.fsPath)?['Usage Setup','Later','Skip']:['Usage Setup','Skip'];
-      const choice=await vscode.window.showInformationMessage('Optional: configure personal local Copilot usage reporting? No AI or telemetry is required for setup.',...options);
-      if(choice==='Usage Setup') await usageSetup(folder);
-      else if(['Later','Skip'].includes(choice) && await repoFor(folder)===repo) await usageCommand(folder,[choice==='Later'?'defer-project':'skip-project','--repository',repo],15000);
+      await usageSetup(folder);
     } catch {await notify('Optional usage setup is unavailable; normal Project setup is unaffected.');}
   }
   async function updateForge(folder) {
@@ -620,6 +1031,7 @@ function activateConsole(context, vscode, deps) {
     refresh();
   }
   async function dispatch(action) {
+    if(action==='usageWatchStop') {stopWatch();return;}
     let key;
     try {
       const folder = await chooseFolder(action);
@@ -664,6 +1076,10 @@ function activateConsole(context, vscode, deps) {
         await usageReport(folder);
       } else if(action==='usageSetup') {
         await usageSetup(folder);
+      } else if(action==='usageInsights') {
+        await usageInsights(folder);
+      } else if(action==='usageWatchStart') {
+        await startWatch(folder);
       } else if(action==='update') {
         await updateForge(folder);
       } else if(action==='doctor') {
@@ -719,7 +1135,8 @@ function activateConsole(context, vscode, deps) {
       function available(id) {
         if(!single) return true;
         const root=single.uri.fsPath;
-        if(id==='usageReport'||id==='usageSetup') return Boolean(safeFile(root,usageHelper(root)));
+        if(id==='usageWatchStop') return Boolean(watch||watchStarting);
+        if(['usageReport','usageSetup','usageInsights','usageWatchStart'].includes(id)) return Boolean(safeFile(root,usageHelper(root)));
         if(id==='docs'||id==='learning') return documentationChoices(root,id==='learning').length>0;
         if(id==='update') return isSource(root)||installedVersion(root)!=='Installed package unknown';
         if(id==='debug') return configs.length>0;
@@ -746,7 +1163,15 @@ function activateConsole(context, vscode, deps) {
     }
   };
   context.subscriptions.push(channel,emitter,vscode.window.registerTreeDataProvider('projectForge.console',tree),
-    vscode.workspace.onDidChangeWorkspaceFolders(refresh),vscode.workspace.onDidChangeConfiguration(refresh),
+    vscode.workspace.onDidChangeWorkspaceFolders(()=>{
+      if(watch&&!allowed(watch.selection.folder)) stopWatch('Workspace changed');
+      if(watchStarting) stopWatch('Workspace changed during setup');
+      refresh();
+    }),vscode.workspace.onDidChangeConfiguration(()=>{
+      if(watch&&(!allowed(watch.selection.folder)||JSON.stringify(usageNativeState(vscode,watch.selection.folder))!==watch.selection.native))
+        stopWatch('Trust or native settings changed');
+      refresh();
+    }),
     vscode.commands.registerCommand(prefix+'refresh',refresh),
     vscode.commands.registerCommand(prefix+'configureGroups',()=>configureGroups()),
     vscode.commands.registerCommand(prefix+'restoreGroups',()=>configureGroups(true)),
@@ -761,4 +1186,4 @@ function activateConsole(context, vscode, deps) {
   for (const [id] of ACTIONS) context.subscriptions.push(vscode.commands.registerCommand(prefix+id,()=>dispatch(id)));
 }
 
-module.exports={activateConsole,matchingTasks,pullLatest,runTask,hiddenGroups,documentationChoices,installedVersion,toolCompatibility,stableEvidence,compareVersions,observedConsoleActivation};
+module.exports={activateConsole,watchDecision,usageNativeState,matchingTasks,pullLatest,runTask,hiddenGroups,documentationChoices,installedVersion,toolCompatibility,stableEvidence,compareVersions,observedConsoleActivation};

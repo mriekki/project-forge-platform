@@ -165,6 +165,14 @@ For a Bootstrap-generated consumer, also preview the companion generated-consume
 - a recognized older Bootstrap-generated verification block may be migrated only when its embedded old package/version/integrity exactly match the currently approved manifest metadata;
 - an unrecognized or locally modified generated verification surface is a stop condition, not permission to reconstruct Bootstrap output by hand.
 
+### Application Testing Foundation V1
+
+When the exact target package supports the application-testing companion, use the existing `update` preview's APPLICATION TESTING rows and exact planned paths. The companion is read-only during preview. It detects actual compatible frameworks and generated starter inputs, preserves custom tests/configuration, and uses canonical Bootstrap testing assets and the existing native task/report interfaces. It never runs a consumer test, runtime or browser, and never changes data, provider settings or protected references.
+
+Include compatible ADD/INTEGRATE paths in the same existing update choice. Preserve CONFLICT/PENDING capabilities; explicitly show the unresolved decision or required application assertions. Do not infer missing frameworks from manifest alone. No placeholder passing tests or automatic normal CI for empty suites. The approved apply prepares native public-registry lock changes in a bounded temporary directory, without consumer lifecycle scripts, then verifies the planned paths before the existing package apply. A failed preparation refuses before managed writes. An interrupted integration after managed apply leaves the existing update branch for exact diff reconciliation; no regeneration, reset or blind repeat. Never modify a custom framework to make an automatic adoption succeed.
+
+For actual compatible testing additions, review the resulting consumer-owned test paths, dependency locks, native VS Code tasks, CI and unchanged existing tests along with the normal package diff. Use the Project's established isolated native test commands and normal CI when applicable; report tests actually run and meaningful pending application assertions separately. Coverage and accessibility remain on demand, browser installation explicit. Do not treat added files, task labels or package check as actual editor/test acceptance. Existing post-delivery readiness still refreshes the Console; no separate migration or workstation approval is needed for the reviewed repository changes. Package-only and separately adopted repositories retain their authoritative framework and update paths; do not regenerate them.
+
 ### Optional Auth Kit passkey capability and upgrade checks
 
 For an Auth-enabled consumer, compare both installed and target **exact**
@@ -259,6 +267,7 @@ Choosing `Apply the exact Project Forge package update` authorizes only:
 - removal of unchanged retired package-managed files that the reviewed preview classified as `REMOVE`;
 - when `PROJECT_BOOTSTRAP.json` is present, update of its exact `generation["project-forge"].version` and `generation["project-forge"].integrity` to the reviewed target while preserving package/profile;
 - migration of a recognized Bootstrap-generated package-verification block from duplicated current literals to the accepted manifest-driven form, only when the existing block still exactly matches the current approved metadata;
+- the exact compatible application-testing ADD/INTEGRATE paths disclosed by the target preview, including native lock preparation, with conflicts and pending application assertions preserved;
 - package/baseline/generated-consumer verification;
 - inspection of the resulting meaningful diff;
 - the exact previewed routine local Console follow-up, **only after normal accepted adoption/delivery** and exact accepted package verification in the actual trusted primary checkout, when that action was included in the reviewed choice. Optional reporting remains a separate explicit Developer choice.
@@ -315,7 +324,7 @@ Confirm:
 - when the repository contains `tools/project-forge-package/check-managed-baselines.py`, that generated baseline checker passes after all companion metadata changes;
 - generated package-verification surfaces no longer contradict the approved manifest metadata;
 - consumer-owned content was not overwritten;
-- only intended package-managed changes, reviewed generated-consumer companion changes, reviewed removals, and reviewed ownership transfers occurred.
+- only intended package-managed changes, reviewed generated-consumer companion changes, reviewed compatible application-testing paths, reviewed removals, and reviewed ownership transfers occurred.
 
 If generated CI still embeds a different package version/integrity after the update, report `GENERATED PROJECT FORGE VERIFICATION DRIFT` and stop before delivery.
 
