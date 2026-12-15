@@ -46,6 +46,7 @@ jobs:
         shell: bash
         env:
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
         run: |
           set -euo pipefail
           if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
@@ -53,9 +54,9 @@ jobs:
             previous="$(mktemp)"
             trap 'rm -f "$previous"' EXIT
             git show "${PR_BASE_SHA}:chatgpt/current.json" > "$previous"
-            node scripts/check-optional-generation-policy.mjs --previous-descriptor "$previous"
+            node scripts/check-optional-generation-policy.mjs --previous-descriptor "$previous" --ci-base "$PR_BASE_SHA"
           else
-            node scripts/check-optional-generation-policy.mjs
+            node scripts/check-optional-generation-policy.mjs --ci-base "$PUSH_BEFORE_SHA"
           fi
       - name: Check pinned npm 11 successor publisher configuration (NO PUBLISH)
         if: matrix.node == '22'

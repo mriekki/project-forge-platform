@@ -29,5 +29,6 @@ Public repositories may already receive standard hosted-runner compute without c
 - Platform owns this policy; Bootstrap owns Linux-first generated CI and should test the generated default.
 - Kits own their CI implementation and justified host-specific exceptions.
 - Preserve stable required check names and branch protection, including `CI / required` on Platform.
+- The live optional-generation qualification check is required for stable descriptor, checker, workflow and unknown changes. CI may omit its network requests only for an exact, nonempty unchanged-contract distribution/receipt delta against the event base. Missing or unprovable comparisons require the live check. Local deterministic tests, publisher and mirror verification, and live contract alignment/health checks remain required as before.
 - Do not weaken Auth/Feedback isolation, Docker/Compose, cross-service integration, or release verification in the name of cost reduction.
 - Future Windows/macOS matrices require an explicit runtime need, an owner, and a documented exception.
