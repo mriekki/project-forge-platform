@@ -1,7 +1,7 @@
 {
   "schemaVersion": 2,
   "package": "@mriekki/project-forge",
-  "version": "4.42.0",
+  "version": "4.43.0",
   "components": {
     "core": {
       "revision": "298d7bcf2e53a9ee955d2139b356d2104a9b2836",
@@ -853,7 +853,7 @@
       }
     },
     "deployment": {
-      "revision": "298d7bcf2e53a9ee955d2139b356d2104a9b2836",
+      "revision": "08729494779da3815399f37654e91ad30bfd1e4c",
       "distribution": "greenfield-project",
       "files": [
         {
@@ -919,7 +919,7 @@
         {
           "source": "src/project_forge_deployment/box_platform.py",
           "destination": "tools/project-forge-deployment/project_forge_deployment/box_platform.py",
-          "sha256": "a11603daa47e33570732e349f59720811b5fdc2ec26ea04d08896764e089b682"
+          "sha256": "dd0a381647aaa67b9f2d0ce1bbff8c963569a32e1b0bf25634ceffdd63c35ab0"
         },
         {
           "source": "src/project_forge_deployment/box_platform_assets.py",
@@ -929,7 +929,7 @@
         {
           "source": "src/project_forge_deployment/box_platform_remote.py",
           "destination": "tools/project-forge-deployment/project_forge_deployment/box_platform_remote.py",
-          "sha256": "18a47000d0755c645d5fe8a950f917331abedc332f3e11b9d6638946843a3f0e"
+          "sha256": "1408c0070b7ec83d1c7c163538ff4ab575ab5b2c65f728fe3cb85841fc449cc0"
         },
         {
           "source": "src/project_forge_deployment/cloudflare_api.py",
@@ -939,12 +939,12 @@
         {
           "source": "src/project_forge_deployment/cloudflare_ingress.py",
           "destination": "tools/project-forge-deployment/project_forge_deployment/cloudflare_ingress.py",
-          "sha256": "d66a3ce3cbf3c5a847bedb909623de887d5714e60aebe8a42e183da64350c28f"
+          "sha256": "976f5d48b343c9cf23a998aab7f54a7c46a262f87932fe354194a269b5e39059"
         },
         {
           "source": "src/project_forge_deployment/cloudflare_ingress_remote.py",
           "destination": "tools/project-forge-deployment/project_forge_deployment/cloudflare_ingress_remote.py",
-          "sha256": "fe7deb36285b92b224542bdd80e728e61815f17df4a244f3a00c4ee1b55d73bc"
+          "sha256": "05464ef078285f0f7814e27b0f77d5aac39da428b82277ddf1b4cd4b5af22acc"
         },
         {
           "source": "src/project_forge_deployment/cloudflare_route_apply.py",
@@ -1012,6 +1012,11 @@
           "sha256": "72ef7ee1cdc55680773e51a3f9b2bded923a1735e56d3ae83024f159f07996ff"
         },
         {
+          "source": "src/project_forge_deployment/hybrid_enrollment.py",
+          "destination": "tools/project-forge-deployment/project_forge_deployment/hybrid_enrollment.py",
+          "sha256": "ed92d9692dd561eb118afb3ebc3be4fb80a0e5bd43391cc2eeba15f305c29a29"
+        },
+        {
           "source": "src/project_forge_deployment/release_reconciliation.py",
           "destination": "tools/project-forge-deployment/project_forge_deployment/release_reconciliation.py",
           "sha256": "739b6d3f57a242577e18965e75435a2eebed385b5939d1e8a71bac141dc4a8d7"
@@ -1054,7 +1059,7 @@
         {
           "source": "src/project_forge_deployment/local_cli.py",
           "destination": "tools/project-forge-deployment/project_forge_deployment/local_cli.py",
-          "sha256": "f1b6f13bb36cdbc2b804d5c52f8e4fef9ab8e72def23f522bdb916c36dec960a"
+          "sha256": "23cd8c8623258bdcca7b7dcc26a33c6c2ea732fa0b7a4fa507b55012fbdf75ae"
         },
         {
           "source": "src/project_forge_deployment/local_extensions.py",
@@ -1074,7 +1079,7 @@
         {
           "source": "src/project_forge_deployment/local_runtime.py",
           "destination": "tools/project-forge-deployment/project_forge_deployment/local_runtime.py",
-          "sha256": "1fc1ab9520641bb92024351e3f4148df516c41ebfa55f2dd6f693643ea7c92f5"
+          "sha256": "f8675c9f5b9b9a4d0355c4058b88838217eea06278c95aa3d2698bb4921dbd56"
         },
         {
           "source": "src/project_forge_deployment/local_spec.py",
@@ -1124,7 +1129,7 @@
         {
           "source": "src/project_forge_deployment/proxy_peer.py",
           "destination": "tools/project-forge-deployment/project_forge_deployment/proxy_peer.py",
-          "sha256": "ae6c8cb26b83ed07765fa4740ce5c68f52cafd2209b4f055887a4457cfb41c03"
+          "sha256": "784cca2befca9f5bf39899339cd248e0d9aedcd6acc6e0986280bca138a11341"
         },
         {
           "source": "src/project_forge_deployment/auth_recovery_guard.py",
@@ -1169,12 +1174,12 @@
         {
           "source": "src/project_forge_deployment/remote_auth_driver.py",
           "destination": "tools/project-forge-deployment/project_forge_deployment/remote_auth_driver.py",
-          "sha256": "9a27c661ebc29e88f9341bb14b9b8c8cd6f02917e48fb16d11a180809231a1ae"
+          "sha256": "e61fcc13bfbfbf31761694e63318d446e5d2c7dcf4b816f89d70228c33db2cbb"
         },
         {
           "source": "src/project_forge_deployment/remote_auth_state.py",
           "destination": "tools/project-forge-deployment/project_forge_deployment/remote_auth_state.py",
-          "sha256": "7f7229855fd9de58ed2086e4e6c995b68aa6b53fed1933d1629807720862501f"
+          "sha256": "72c642b8b3ccde196e450a537e8aa2f9467133998c3b4daee98e818ddc43e67f"
         },
         {
           "source": "src/project_forge_deployment/remote_auth_public.py",
@@ -1184,7 +1189,7 @@
         {
           "source": "src/project_forge_deployment/remote_auth_public_scope.py",
           "destination": "tools/project-forge-deployment/project_forge_deployment/remote_auth_public_scope.py",
-          "sha256": "41e634964a88e35aaa1f9ede8a53785e953c444849f8a5a4a8950df3975026c5"
+          "sha256": "6c2811d78591f9d2867e075b4f067f8256ad0889a2d3b705c3e6104476292c68"
         },
         {
           "source": "src/project_forge_deployment/remote_auth_public_session.py",
@@ -1284,7 +1289,7 @@
         {
           "source": "docs/DEVELOPER_ENVIRONMENTS.md",
           "destination": "docs/project-forge/DEVELOPER_ENVIRONMENTS.md",
-          "sha256": "826a13e53163b1b96be32a7c36c4f2a348b948daf50af2a34a1cd531f1c9e280"
+          "sha256": "72fe07e92ec67ea071ef06095164baeda6c9f1cf2f4d1b41b735f97607f46846"
         },
         {
           "source": "docs/LOCAL_WORKSTATION_EXTENSIONS.md",

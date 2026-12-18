@@ -19,6 +19,13 @@ COMPOSE_B64="__COMPOSE_B64__"
 CADDYFILE_B64="__CADDYFILE_B64__"
 PUBLISH_ALIAS_B64="__PUBLISH_ALIAS_B64__"
 AVAHI_SERVICE_B64="__AVAHI_SERVICE_B64__"
+HYBRID_REFERENCE_B64="__HYBRID_REFERENCE_B64__"
+HYBRID_ROOT="/var/lib/project-forge-protected/remote-auth/hybrid"
+
+hybrid_reference() {
+    local operation="$1"; shift
+    python3 -c "$(printf '%s' "$HYBRID_REFERENCE_B64" | base64 --decode)" "$operation" "$HYBRID_ROOT" "$PLATFORM_ROOT" "$@"
+}
 
 marker_value() {
     local key="$1"
@@ -34,6 +41,7 @@ port80_in_use() {
 }
 prereqs_ready() {
     command -v docker >/dev/null 2>&1 &&
+    command -v python3 >/dev/null 2>&1 &&
     docker compose version >/dev/null 2>&1 &&
     command -v systemctl >/dev/null 2>&1 &&
     command -v avahi-publish >/dev/null 2>&1 &&
@@ -134,6 +142,7 @@ validate_candidate() {
 
 install_platform() {
     require_write_prereqs
+    hybrid_reference install
     if [[ -f "$MARKER" ]]; then
         echo "Platform marker already exists; use explicit upgrade instead of install." >&2
         exit 4
@@ -161,11 +170,11 @@ install_platform() {
     trap 'rm -rf "$candidate_dir"' RETURN
     candidate_compose="$candidate_dir/compose.yaml"
     candidate_caddy="$candidate_dir/Caddyfile"
-    printf '%s' "$COMPOSE_B64" | base64 --decode > "$candidate_compose"
+    printf '%s' "$COMPOSE_B64" | base64 --decode | hybrid_reference render-proxy > "$candidate_compose"
     printf '%s' "$CADDYFILE_B64" | base64 --decode > "$candidate_caddy"
     validate_candidate "$candidate_compose" "$candidate_caddy"
 
-    decode_to "$COMPOSE_B64" "$PROXY_ROOT/compose.yaml" 0644
+    decode_to "$(base64 -w0 "$candidate_compose")" "$PROXY_ROOT/compose.yaml" 0644
     decode_to "$CADDYFILE_B64" "$PROXY_ROOT/Caddyfile" 0644
     decode_to "$PUBLISH_ALIAS_B64" /usr/local/lib/project-forge-platform/publish-alias.sh 0755
     decode_to "$AVAHI_SERVICE_B64" /etc/systemd/system/project-forge-avahi-alias@.service 0644
@@ -196,6 +205,7 @@ upgrade_platform() {
         return 0
     fi
 
+    hybrid_reference maintenance
     install -d -m 0755 "$PROXY_ROOT/conf.d" "$PROXY_ROOT/data" "$PROXY_ROOT/config"
     install -d -m 0750 "$ROUTE_ROOT"
     if [[ ! -e "$PROXY_ROOT/conf.d/00-platform-empty.caddy" ]]; then
@@ -210,7 +220,7 @@ upgrade_platform() {
     backup_dir="$(mktemp -d)"
     candidate_compose="$candidate_dir/compose.yaml"
     candidate_caddy="$candidate_dir/Caddyfile"
-    printf '%s' "$COMPOSE_B64" | base64 --decode > "$candidate_compose"
+    printf '%s' "$COMPOSE_B64" | base64 --decode | hybrid_reference render-proxy > "$candidate_compose"
     printf '%s' "$CADDYFILE_B64" | base64 --decode > "$candidate_caddy"
     validate_candidate "$candidate_compose" "$candidate_caddy"
 
@@ -228,10 +238,14 @@ upgrade_platform() {
         systemctl daemon-reload || true
         docker compose -f "$PROXY_ROOT/compose.yaml" up -d || true
         docker exec "$CADDY_CONTAINER" caddy reload --config /etc/caddy/Caddyfile || true
+        hybrid_reference maintenance || {
+            echo "Restored shared proxy attachments are unverified; keep hybrid apps stopped." >&2
+            return 1
+        }
     }
 
     set +e
-    decode_to "$COMPOSE_B64" "$PROXY_ROOT/compose.yaml" 0644
+    decode_to "$(base64 -w0 "$candidate_compose")" "$PROXY_ROOT/compose.yaml" 0644
     rc=$?
     [[ $rc -eq 0 ]] && decode_to "$CADDYFILE_B64" "$PROXY_ROOT/Caddyfile" 0644; rc=$(( rc == 0 ? $? : rc ))
     [[ $rc -eq 0 ]] && decode_to "$PUBLISH_ALIAS_B64" /usr/local/lib/project-forge-platform/publish-alias.sh 0755; rc=$(( rc == 0 ? $? : rc ))
@@ -240,10 +254,11 @@ upgrade_platform() {
     [[ $rc -eq 0 ]] && systemctl enable --now avahi-daemon >/dev/null; rc=$(( rc == 0 ? $? : rc ))
     [[ $rc -eq 0 ]] && docker compose -f "$PROXY_ROOT/compose.yaml" up -d; rc=$(( rc == 0 ? $? : rc ))
     [[ $rc -eq 0 ]] && docker exec "$CADDY_CONTAINER" caddy reload --config /etc/caddy/Caddyfile; rc=$(( rc == 0 ? $? : rc ))
+    [[ $rc -eq 0 ]] && hybrid_reference maintenance; rc=$(( rc == 0 ? $? : rc ))
     if [[ $rc -eq 0 ]]; then write_marker; rc=$?; fi
     set -e
     if [[ $rc -ne 0 ]]; then
-        rollback
+        rollback || echo "Shared proxy rollback requires owner inspection; hybrid apps remain held." >&2
         rm -rf "$candidate_dir" "$backup_dir"
         exit "$rc"
     fi
@@ -254,7 +269,7 @@ upgrade_platform() {
 # Only selected fields are returned; no Config.Env, mounts or provider secrets.
 # This cannot make an application accept a changed proxy peer.
 proxy_peer_status() {
-    local id name state image network_id networks members
+    local id name state image network_id networks members owned
     id="$(docker inspect --format '{{.Id}}' "$CADDY_CONTAINER" 2>/dev/null)" || {
         echo "Managed proxy container is missing or unavailable." >&2; exit 31;
     }
@@ -267,8 +282,10 @@ proxy_peer_status() {
     }
     networks="$(docker inspect --format '{{json .NetworkSettings.Networks}}' "$CADDY_CONTAINER" 2>/dev/null)" || exit 33
     members="$(docker network inspect --format '{{json .Containers}}' "$NETWORK_NAME" 2>/dev/null)" || exit 33
+    owned="$(hybrid_reference peer "$id")" || exit 33
     printf 'containerId=%s\ncontainerName=%s\ncontainerState=%s\ncontainerImage=%s\nnetworkId=%s\nnetworks=%s\nmembers=%s\n' \
         "$id" "$name" "$state" "$image" "$network_id" "$networks" "$members"
+    if [[ "$owned" != '{}' ]]; then printf 'ownedAttachments=%s\n' "$owned"; fi
 }
 
 case "$ACTION" in

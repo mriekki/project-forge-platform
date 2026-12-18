@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+from pathlib import Path
 import shlex
 import subprocess
 from typing import Any
@@ -67,6 +68,8 @@ def build_remote_script() -> str:
         "__CADDYFILE_B64__": base64.b64encode(CADDYFILE.encode()).decode("ascii"),
         "__PUBLISH_ALIAS_B64__": base64.b64encode(PUBLISH_ALIAS_SH.encode()).decode("ascii"),
         "__AVAHI_SERVICE_B64__": base64.b64encode(AVAHI_SERVICE.encode()).decode("ascii"),
+        "__HYBRID_REFERENCE_B64__": base64.b64encode(
+            Path(__file__).with_name("hybrid_enrollment.py").read_bytes()).decode("ascii"),
     }
     script = REMOTE_SCRIPT
     for placeholder, value in replacements.items():

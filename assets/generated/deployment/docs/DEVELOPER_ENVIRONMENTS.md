@@ -428,6 +428,43 @@ export does not import to a dashboard. Use the existing deployment and
 acceptance workflow for any separately authorized write; no new approval,
 signer, host trust, release or Production execution path is introduced.
 
+### Ordinary workstation deployment reuse
+
+The existing loopback workstation deploy command reports `changeType` as
+`create`, `update`, `resume`, or `unchanged`. Repeating the exact healthy
+deployment is a successful read-only check: no confirmation, image pull,
+container replacement or state write. An exact stopped nonpersistent
+runtime is resumed in place after existing applicable deployment
+authorization and fresh identity, material and port checks. Automatic
+resume of a stopped directory-backed runtime is unavailable until the
+backend's storage-path admission is qualified. No backend is qualified
+for this increment. Both legacy and explicit persistent binds are
+covered by this refusal, with no automatic replacement or conversion.
+Healthy running directory-backed containers (including legacy binds)
+can still return `unchanged`. If the running runtime is unhealthy,
+inspect the problem rather than automatically replacing it.
+
+A recorded persistent directory must already exist and remain usable.
+Managed runtime path components below the resolved configuration root
+must be real directories, not redirected paths. The reviewed plan binds
+the checked persistence source and its observed directory identity and
+rechecks these before effects. Missing or redirected storage, changed
+observed identity, or a changed persistence destination requires explicit
+reconciliation. The deployment command does not intentionally create a
+replacement directory for known missing storage. Existing separately
+authorized create/update operations (including initial deployment with a
+prepared local SQLite store) retain their established setup path and
+explicit bind configuration. Keep the owner-controlled storage path stable
+throughout execution: the checks are not atomic with Docker's mount
+admission. Docker Desktop/WSL2 native diagnostics showed that late path
+disappearance can leave a stale original mount on restart or recreate an
+empty path on fresh create/start, even with an explicit bind. Do not alter
+storage concurrently with deployment. No automatic replacement follows a
+refused resume. This is ordinary local runtime reuse, not a database
+integrity, restore or Production-readiness guarantee. Changed-spec deployment still uses the established replacement
+path; automatic compatible rollback, protected Auth admission, remote
+deployment and Production authorization are not changed by this behavior.
+
 ## Protected private remote Auth (explicit opt-in)
 
 Use the existing Project-owned local HTTPS workflow for normal workstation development. The protected remote adapter shares the Auth store, administrator, lifecycle and key-ring primitives, but has distinct remote target, volume, proxy and proof identities. It is not a migration of the local store. Never copy keys, proofs or database files to make a different environment appear enrolled.

@@ -529,6 +529,32 @@ class RemoteAuthOwnerState:
         self._ensure_directory(self.owner_root, create=create)
         self._ensure_directory(self.reservation_root, create=create)
 
+    def require_fresh_reservation(self) -> None:
+        """Read-only conflict check under the caller's platform and app locks.
+
+        Refuse before creating a legacy owner slot. The exclusive reservation
+        create in reserve() remains the final check, not a substitute for this
+        preflight. Missing directories are normal on a fresh protected host.
+        """
+        self._stat_directory(self.protected_root, exact_mode=0o700)
+        for directory in (self.remote_auth_root, self.reservation_root, self.owner_root):
+            try:
+                directory.lstat()
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                raise RemoteAuthStateRefusal("Remote Auth reservation custody is uninspectable.") from exc
+            self._stat_directory(directory, exact_mode=0o700)
+        for path in (self.reservation, self.root):
+            try:
+                path.lstat()
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                raise RemoteAuthStateRefusal("Remote Auth reservation scope is uninspectable.") from exc
+            raise RemoteAuthStateRefusal(
+                "Remote Auth app/environment is already reserved; never reclaim the scope automatically.")
+
     def _open_existing_lock(self, *, create: bool) -> None:
         self._assert_protected_parent(create=create)
         created_root = False

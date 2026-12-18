@@ -564,11 +564,13 @@ def main(argv: list[str] | None = None) -> int:
         plan_view["productionClassified"] = production_classified
         _print(plan_view, as_json=False)
         phrase = PRODUCTION_APP_DEPLOY_WRITE_PHRASE if production_classified else local_deploy_write_phrase(plan)
-        _confirm(
-            args,
-            phrase,
-            f"deploy {plan['appSlug']} ({plan['environment']}) on this workstation",
-        )
+        if plan["changeType"] != "unchanged":
+            _confirm(
+                args,
+                phrase,
+                f"{'resume' if plan['changeType'] == 'resume' else 'deploy'} "
+                f"{plan['appSlug']} ({plan['environment']}) on this workstation",
+            )
         _print(apply_local_deploy(plan), as_json=args.json)
         return 0
     except DeploymentKitError as error:
