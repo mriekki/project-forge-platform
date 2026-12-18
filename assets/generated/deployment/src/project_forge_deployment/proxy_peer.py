@@ -45,10 +45,10 @@ def parse_peer_observation(stdout: str) -> dict[str, Any]:
         if "=" not in line:
             raise DeploymentKitError("Malformed managed proxy observation.")
         name, value = line.split("=", 1)
-        if name not in _KEYS or name in fields or not value:
+        if name not in _KEYS | {"ownedAttachments"} or name in fields or not value:
             raise DeploymentKitError("Unexpected or duplicate managed proxy observation field.")
         fields[name] = value
-    if set(fields) != _KEYS:
+    if set(fields) not in (_KEYS, _KEYS | {"ownedAttachments"}):
         raise DeploymentKitError("Managed proxy observation is incomplete.")
 
     container_id, network_id = fields["containerId"], fields["networkId"]
@@ -61,10 +61,19 @@ def parse_peer_observation(stdout: str) -> dict[str, Any]:
     try:
         networks = json.loads(fields["networks"])
         members = json.loads(fields["members"])
+        owned = json.loads(fields.get("ownedAttachments", "{}"))
     except json.JSONDecodeError as error:
         raise DeploymentKitError("Managed proxy Docker network observation is malformed.") from error
-    if not isinstance(networks, dict) or set(networks) != {NETWORK_NAME}:
+    if (not isinstance(owned, dict) or NETWORK_NAME in owned or not isinstance(networks, dict)
+            or set(networks) != {NETWORK_NAME} | set(owned)):
         raise DeploymentKitError("Managed proxy has an unexpected network attachment.")
+    for name, attachment in owned.items():
+        net = networks[name]
+        if (not isinstance(attachment, dict) or set(attachment) != {"networkId", "peerIp"}
+                or not isinstance(attachment["networkId"], str) or not _HEX_ID.fullmatch(attachment["networkId"])
+                or not isinstance(net, dict) or net.get("NetworkID") != attachment["networkId"]
+                or net.get("IPAddress") != _require_exact_ip(attachment["peerIp"])):
+            raise DeploymentKitError("Managed proxy owned attachment identity mismatch.")
     net = networks[NETWORK_NAME]
     if not isinstance(net, dict) or net.get("NetworkID") != network_id:
         raise DeploymentKitError("Managed proxy network identity mismatch.")

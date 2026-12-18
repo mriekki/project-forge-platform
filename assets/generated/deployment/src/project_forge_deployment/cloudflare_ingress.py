@@ -225,6 +225,7 @@ def _run_remote(
     if action not in {
         "status", "install", "upgrade", "install-locked", "upgrade-locked", "route-inventory",
         "route-register", "route-remove", "route-register-locked", "route-remove-locked",
+        "route-remove-check-locked",
         "migration-inspect", "migrate-authenticated", "rollback-authenticated",
         "finalize-authenticated", "verify-authenticated",
     }:
@@ -234,7 +235,7 @@ def _run_remote(
     args.append(_route_tsv(spec) if spec is not None else "")
     if action in {"route-register", "route-register-locked"}:
         args.append(_route_tsv(expected) if expected is not None else "NONE")
-    elif action in {"route-remove", "route-remove-locked"}:
+    elif action in {"route-remove", "route-remove-locked", "route-remove-check-locked"}:
         args.append("")
     elif action in {
         "migration-inspect", "migrate-authenticated", "rollback-authenticated",
@@ -643,14 +644,26 @@ def _parse_route_inventory(output: str) -> dict[str, Any]:
                 schema = int(parts[1])
             except ValueError as error:
                 raise DeploymentKitError("Malformed Cloudflare public-route schema.") from error
-            spec = _route_spec(
-                owner_repo=parts[2],
-                environment=parts[3],
-                app_slug=parts[4],
-                public_hostname=parts[6],
-                origin_hostname=parts[7],
-            )
-            if schema != INGRESS_SCHEMA_VERSION or spec["routeId"] != parts[5]:
+            if schema == INGRESS_SCHEMA_VERSION:
+                spec = _route_spec(
+                    owner_repo=parts[2],
+                    environment=parts[3],
+                    app_slug=parts[4],
+                    public_hostname=parts[6],
+                    origin_hostname=parts[7],
+                )
+            elif schema == 2 and parts[7] == "hybrid-auth":
+                app, environment = _slug(parts[4], "appSlug"), _slug(parts[3], "environment")
+                hostname = _hostname(parts[6], "public hostname")
+                if hostname.endswith(".local"):
+                    raise DeploymentKitError("Public hostname must not use the .local suffix.")
+                spec = {"schemaVersion": 2, "kind": "hybrid-auth",
+                        "ownerRepo": _owner_repo(parts[2]), "appSlug": app,
+                        "environment": environment, "routeId": f"{app}--{environment}",
+                        "publicHostname": hostname}
+            else:
+                raise DeploymentKitError("Unknown public-route schema.")
+            if spec["routeId"] != parts[5]:
                 raise DeploymentKitError("Cloudflare public-route schema or route ID mismatch.")
             routes.append(spec)
         else:
@@ -663,6 +676,9 @@ def _parse_route_inventory(output: str) -> dict[str, Any]:
         raise DeploymentKitError("Malformed Cloudflare managed route count.") from error
     if count != len(routes):
         raise DeploymentKitError("Cloudflare managed route count does not match inventory.")
+    if (len({item["routeId"] for item in routes}) != count or
+            len({item["publicHostname"] for item in routes}) != count):
+        raise DeploymentKitError("Duplicate public-route ownership in inventory.")
     return {"scope": summary["scope"], "managedRoutes": sorted(routes, key=lambda item: item["routeId"])}
 
 
@@ -690,6 +706,8 @@ def _route_inventory_wire_snapshot(value: dict[str, Any]) -> str:
         f"SUMMARY\tmanagedRouteCount\t{len(routes)}",
     ]
     for spec in routes:
+        if spec.get("schemaVersion") != INGRESS_SCHEMA_VERSION:
+            raise DeploymentKitError("Public-only Auth custody blocks connector migration.")
         lines.append(
             "ROUTE\t" + "\t".join(
                 str(spec[key])
@@ -707,6 +725,8 @@ def _find_route(inventory: dict[str, Any], route_id: str) -> dict[str, Any] | No
 
 
 def _lan_route(name: str, spec: dict[str, Any]) -> dict[str, Any]:
+    if spec.get("schemaVersion") != INGRESS_SCHEMA_VERSION:
+        raise DeploymentKitError("Public-only Auth custody is not a generic LAN route.")
     inventory = route_inventory(name)
     route = next((item for item in inventory["managedRoutes"] if item["routeId"] == spec["routeId"]), None)
     if route is None:
@@ -2154,6 +2174,8 @@ def plan_public_route_removal(
     route = _find_route(inventory, route_id)
     if route is None:
         raise DeploymentKitError(f"Managed Cloudflare public route does not exist: {route_id}")
+    if route.get("schemaVersion") != INGRESS_SCHEMA_VERSION:
+        raise DeploymentKitError("Public-only Auth custody cannot be removed by generic ingress.")
     if route["ownerRepo"] != owner_repo or route["environment"] != environment or route["appSlug"] != app_slug:
         raise DeploymentKitError("Cloudflare public-route removal ownership does not match.")
     config = cloudflare_api.get_tunnel_configuration(api_token, host["accountId"], host["tunnelId"])
@@ -2220,6 +2242,14 @@ def apply_public_route_removal(
     if dns is None or str(dns.get("id")) != str(plan["dnsRecord"].get("id")):
         raise DeploymentKitError("Cloudflare DNS record changed after removal planning.")
 
+    # The route transaction holds the platform/scope locks. Reuse the exact
+    # host removal guard before any provider effect, not only after DNS and
+    # tunnel changes. A refusal here must not enter provider rollback.
+    profile = load_profile(name)
+    access = verify_access(profile)
+    _run_remote(profile, access["address"], "route-remove-check-locked",
+                scope=scope, spec=route)
+
     try:
         cloudflare_api.update_tunnel_configuration(
             api_token, host["accountId"], host["tunnelId"], plan["desiredTunnelConfig"]
@@ -2262,8 +2292,6 @@ def apply_public_route_removal(
             ) from original_error
         raise
 
-    profile = load_profile(name)
-    access = verify_access(profile)
     try:
         _run_remote(profile, access["address"], "route-remove-locked", scope=scope, spec=route)
     except Exception as original_error:

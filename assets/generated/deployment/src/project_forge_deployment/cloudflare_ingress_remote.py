@@ -380,15 +380,21 @@ route_value() {
     sed -n "s/^${key}=//p" "$path" | head -n1
 }
 emit_route() {
-    local path="$1"
+    local path="$1" schema final_field
+    schema="$(route_value "$path" SCHEMA_VERSION)"
+    if [[ "$schema" == 2 ]]; then
+        final_field="$(route_value "$path" KIND)"
+    else
+        final_field="$(route_value "$path" ORIGIN_HOSTNAME)"
+    fi
     printf 'ROUTE\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
-        "$(route_value "$path" SCHEMA_VERSION)" \
+        "$schema" \
         "$(route_value "$path" OWNER_REPO)" \
         "$(route_value "$path" ENVIRONMENT)" \
         "$(route_value "$path" APP_SLUG)" \
         "$(route_value "$path" ROUTE_ID)" \
         "$(route_value "$path" PUBLIC_HOSTNAME)" \
-        "$(route_value "$path" ORIGIN_HOSTNAME)"
+        "$final_field"
 }
 route_inventory() {
     [[ -f "$MARKER" ]] || { echo "Cloudflare ingress is not installed." >&2; exit 31; }
@@ -775,7 +781,7 @@ EOF
     mv -f "$tmp" "$path"
 }
 
-route_remove() {
+route_remove_check() {
     parse_spec_value "$SPEC"
     remote_auth_refuse_reserved "$R_APP" "$R_ENV"
     protected_public_scope_guard route "$R_PUBLIC"
@@ -783,6 +789,12 @@ route_remove() {
     path="$(route_path "$R_ROUTE")"
     [[ -f "$path" && ! -L "$path" ]] || { echo "Managed public-ingress route does not exist." >&2; exit 34; }
     metadata_matches "$path" "$SPEC" || { echo "Public-ingress route ownership/state mismatch." >&2; exit 34; }
+}
+
+route_remove() {
+    route_remove_check
+    local path
+    path="$(route_path "$R_ROUTE")"
     auth_route_remove
     rm -f "$path"
 }
@@ -844,6 +856,10 @@ case "$ACTION" in
         flock -n 9 || { echo "Another Cloudflare ingress operation holds the lock." >&2; exit 75; }
         if [[ "$ACTION" == route-register ]]; then route_register; else route_remove; fi
         route_inventory
+        ;;
+    route-remove-check-locked)
+        # Read-only preflight under the caller's route transaction lock.
+        route_remove_check
         ;;
     route-register-locked|route-remove-locked)
         if [[ "$ACTION" == route-register-locked ]]; then route_register; else route_remove; fi

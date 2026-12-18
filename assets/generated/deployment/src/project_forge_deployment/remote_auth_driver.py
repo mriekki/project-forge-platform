@@ -2728,6 +2728,8 @@ def connector_snapshot(store, candidate, spec, provider, provider_sha, selected,
             and state["holdReasons"] in ([], ["pending-operation"])
             and (state["pending"] is None or state["pending"]["action"] == "connector-maintenance"),
             "Exact closed enrolled Production owner required.")
+    require(not scope_module.hybrid_route_claims(public_route_root()),
+            "Public-only Auth custody blocks connector maintenance.")
     owners = scope_module.owner_records(selected.scope, owner_root=store.owner_root)
     require(len(owners) == 1 and owners[0]["ownerSlot"] == store.root.name and not owners[0]["interrupted"],
             "Connector maintenance requires exactly one protected owner.")
@@ -2860,6 +2862,8 @@ def protected_connector_stop_only(store, candidate, spec, evidence):
             and record is not None and state["committedPhase"] in ("stopped", "enrolled-stopped")
             and record["exposure"] in ("unconfigured", "configured-closed"),
             "Exact outstanding closed connector operation required.")
+    require(not scope_module.hybrid_route_claims(public_route_root()),
+            "Public-only Auth custody blocks shared connector stop.")
     active_scope_link = scope_module.link_value(public_plan.scope, store.root.name, pending, record)
     verify_public_link(store)
     plan, names, paths, roots, tls, prior = protected_inputs(store, candidate, spec, state, verify_connector=False)
@@ -3659,6 +3663,10 @@ try:
         owner_uid=owner_uid,
         owner_gid=owner_gid,
     )
+    if operation == "reserve":
+        # The platform/app locks are held. Reject an existing exclusion
+        # before locked(create=True) can leave an incomplete owner directory.
+        store.require_fresh_reservation()
     with store.locked(create=operation == "reserve", shared=operation == "inspect"):
         recovery_review_sha = state_module.production_recovery_admission(
             operation, request["production"], request.get("evidence") or {}, candidate)

@@ -208,10 +208,75 @@ def scope_link(route_root, *, uid=0, gid=0):
         os.close(fd)
 
 
+def hybrid_route_claims(route_root, *, uid=0, gid=0):
+    """Read public-only exclusions without inventing legacy owner slots.
+
+    The existing route index is the hostname exclusion. It is not a
+    serving-state journal; a closed or partially prepared claim still owns
+    its hostname. Never interpret an unknown schema as an absent claim.
+    """
+    fd = secure_dir(route_root, uid=uid, gid=gid, missing=True)
+    if fd is None:
+        return []
+    try:
+        claims = []
+        for name in sorted(os.listdir(fd)):
+            if not name.endswith(".route"):
+                continue
+            entry = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=fd)
+            try:
+                info = os.fstat(entry)
+                named = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                require(stat.S_ISREG(info.st_mode) and info.st_uid == uid
+                        and info.st_gid == gid and stat.S_IMODE(info.st_mode) == 0o600
+                        and info.st_nlink == 1 and 0 < info.st_size <= 8192
+                        and (info.st_dev, info.st_ino) == (named.st_dev, named.st_ino),
+                        "Public route claim custody is unsafe.")
+                with os.fdopen(os.dup(entry), "rb") as stream:
+                    raw = stream.read(8193)
+                require(len(raw) == info.st_size, "Public route claim changed while reading.")
+                values = {}
+                for line in raw.decode("ascii").splitlines():
+                    key, sep, value = line.partition("=")
+                    require(bool(sep) and key not in values and value,
+                            "Malformed public route claim.")
+                    values[key] = value
+                schema = values.get("SCHEMA_VERSION")
+                if schema == "1":
+                    continue
+                require(schema == "2" and set(values) == {
+                    "SCHEMA_VERSION", "KIND", "OWNER_REPO", "APP_SLUG",
+                    "ENVIRONMENT", "ROUTE_ID", "PUBLIC_HOSTNAME"
+                } and values["KIND"] == "hybrid-auth",
+                        "Unknown public-only route claim schema.")
+                app, env, host = (values[key] for key in
+                                  ("APP_SLUG", "ENVIRONMENT", "PUBLIC_HOSTNAME"))
+                require(SLUG.fullmatch(app) and SLUG.fullmatch(env)
+                        and re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", values["OWNER_REPO"])
+                        and values["ROUTE_ID"] == app + "--" + env
+                        and name == values["ROUTE_ID"] + ".route"
+                        and 0 < len(host) <= 253 and "." in host and not host.endswith(".local")
+                        and all(SLUG.fullmatch(label) for label in host.split(".")),
+                        "Invalid public-only route claim identity.")
+                claims.append(values)
+            finally:
+                os.close(entry)
+        require(len({x["PUBLIC_HOSTNAME"] for x in claims}) == len(claims),
+                "Duplicate public-only hostname claims.")
+        return claims
+    finally:
+        os.close(fd)
+
+
 def guard_scope(scope, route_root, *, owner_root=OWNER_ROOT, uid=0, gid=0,
                 connector_change=False, hostname=None):
     """Generic writer guard. Never accepts an operation token as bypass."""
     owners = owner_records(scope, owner_root=owner_root, uid=uid, gid=gid)
+    claims = hybrid_route_claims(route_root, uid=uid, gid=gid)
+    require(not connector_change or not claims,
+            "Public-only Auth custody exists; connector replacement or migration is blocked.")
+    require(hostname is None or all(item["PUBLIC_HOSTNAME"] != hostname for item in claims),
+            "Public hostname is reserved by hybrid Auth custody.")
     # Preserve the existing generic route contract when no protected custody
     # or exclusion marker has ever been created. Orphan markers still hold.
     root = Path(route_root)
