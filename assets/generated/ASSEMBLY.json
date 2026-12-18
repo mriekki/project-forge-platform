@@ -1,7 +1,7 @@
 {
   "schemaVersion": 2,
   "package": "@mriekki/project-forge",
-  "version": "4.44.0",
+  "version": "4.44.1",
   "components": {
     "core": {
       "revision": "a3aa6d8f1e45703a1feb8b0fa25591488790f9e0",
@@ -853,7 +853,7 @@
       }
     },
     "deployment": {
-      "revision": "a3aa6d8f1e45703a1feb8b0fa25591488790f9e0",
+      "revision": "fa8d4b2de173b62018f3b00de807615887aae651",
       "distribution": "greenfield-project",
       "files": [
         {
@@ -1335,6 +1335,16 @@
           "source": "docs/RECOVERY_READINESS.md",
           "destination": "docs/project-forge/RECOVERY_READINESS.md",
           "sha256": "0f4e68fda3f06c0d5f0c36daf8dfe53b2eb5813103e4f40fada6ab4dfdc6e05a"
+        },
+        {
+          "source": "docs/SQLITE_ADAPTER.md",
+          "destination": "docs/project-forge/SQLITE_ADAPTER.md",
+          "sha256": "562a1dbfc7e3c4524fcda885988dd42fa4fc2d454fc22eaf547b202347694908"
+        },
+        {
+          "source": "docs/LOCAL_APPLICATION_DEPLOYMENT.md",
+          "destination": "docs/project-forge/LOCAL_APPLICATION_DEPLOYMENT.md",
+          "sha256": "3851cc78ae15ce3317ef6655e82496b66733d9a263732349a655e47a46a7e362"
         },
         {
           "source": "docs/images/developer-environment-journey.svg",
