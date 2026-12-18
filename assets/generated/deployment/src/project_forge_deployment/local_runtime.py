@@ -24,6 +24,7 @@ from .errors import DeploymentKitError
 from .local_extensions import bindings, normalize_bindings, normalize_mounts, snapshot_material
 from .profiles import config_root
 from .local_sqlite import _load_metadata as _load_sqlite_metadata
+from .local_scope import record_legacy_scope, refuse_volume_reservation, writer_lock
 
 LOCAL_RUNTIME_SCHEMA_VERSION = 1
 LOCAL_APP_DEPLOY_WRITE_PHRASE = "[LOCAL APP DEPLOY]"
@@ -179,7 +180,20 @@ def normalize_local_spec(
     environment_variables: dict[str, str] | Iterable[tuple[str, str]],
     additional_port_bindings: list[dict[str, int]] | None = None,
     read_only_mounts: list[dict[str, str]] | None = None,
+    database_file: str | None = None,
+    maintenance_environment: Iterable[tuple[str, str]] = (),
+    production: bool = False,
 ) -> dict[str, Any]:
+    if persistence_mode == "named-volume":
+        from .local_spec import normalize_workstation_spec
+        return normalize_workstation_spec(
+            owner_repo=owner_repo, environment=environment, app_slug=app_slug, container_name=container_name,
+            image=image, runtime_port=runtime_port, host_port=host_port, health_path=health_path,
+            run_as=run_as, persistence_mode=persistence_mode, data_container_path=data_container_path,
+            environment_variables=environment_variables, additional_port_bindings=additional_port_bindings,
+            read_only_mounts=read_only_mounts, database_file=database_file,
+            maintenance_environment=maintenance_environment, production=production,
+        )
     base = normalize_app_spec(
         owner_repo=owner_repo,
         environment=environment,
@@ -470,6 +484,12 @@ def local_inventory() -> dict[str, Any]:
     docker = _docker()
     applications: list[dict[str, Any]] = []
     for container in _managed_containers(docker):
+        mounts = container.get("configuredMounts") or []
+        if any(isinstance(mount, dict) and mount.get("Type") == "volume"
+               for mount in mounts):
+            from .local_volume_runtime import inventory_item
+            applications.append(inventory_item(container))
+            continue
         state = _load_state(container["appSlug"], container["environment"])
         item = dict(container)
         item.update(
@@ -662,6 +682,7 @@ def _verify_existing_image(docker: str, existing: dict[str, Any], spec: dict[str
 def _observe_local_plan(
     spec: dict[str, Any],
 ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any] | None, dict[str, Any] | None, str]:
+    refuse_volume_reservation(spec["appSlug"], spec["environment"])
     if spec.get("specSha256") != _digest({key: value for key, value in spec.items() if key != "specSha256"}):
         raise DeploymentKitError("Local deployment specification changed; review a fresh plan.")
     # Refuse path redirection before reading any selected runtime metadata.
@@ -737,6 +758,9 @@ def _observe_local_plan(
 
 
 def plan_local_deploy(spec: dict[str, Any]) -> dict[str, Any]:
+    if spec["persistence"]["mode"] == "named-volume":
+        from .local_volume_runtime import plan
+        return plan(spec)
     return _observe_local_plan(spec)[0]
 
 
@@ -888,6 +912,16 @@ def apply_local_deploy(plan: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(plan, dict) or not isinstance(plan.get("spec"), dict):
         raise DeploymentKitError("Malformed local application deployment plan.")
     spec = plan["spec"]
+    if spec["persistence"]["mode"] == "named-volume":
+        from .local_volume_runtime import apply
+        return apply(plan)
+    if plan.get("changeType") == "unchanged":
+        return _apply_legacy_deploy(plan, spec)
+    with writer_lock(spec["appSlug"], spec["environment"]):
+        return _apply_legacy_deploy(plan, spec)
+
+
+def _apply_legacy_deploy(plan: dict[str, Any], spec: dict[str, Any]) -> dict[str, Any]:
     fresh, current, existing, state, docker = _observe_local_plan(spec)
     if fresh != plan:
         raise DeploymentKitError("Local application state or inventory changed after plan review; create a fresh plan.")
@@ -912,6 +946,7 @@ def apply_local_deploy(plan: dict[str, Any]) -> dict[str, Any]:
             raise DeploymentKitError("Local runtime changed before resume; review a fresh plan.")
         _assert_bindable(ports, set(), reuse_ports=reuse_ports)
         _assert_storage_binding(spec, state, storage)
+        record_legacy_scope(spec["appSlug"], spec["environment"])
         stage = "start"
         try:
             started = _run(docker, ["start", existing["containerId"]], check=False)
@@ -960,6 +995,7 @@ def apply_local_deploy(plan: dict[str, Any]) -> dict[str, Any]:
             raise DeploymentKitError("Local application state or material changed before replacement.")
         _assert_bindable(ports, owned_ports, reuse_ports=reuse_ports)
         _assert_storage_binding(spec, state, storage)
+        record_legacy_scope(spec["appSlug"], spec["environment"])
         if storage is not None and storage["identity"] is None:
             # Only authorized first creation can establish a missing directory.
             data_dir = Path(storage["source"])

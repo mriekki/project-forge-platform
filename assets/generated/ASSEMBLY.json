@@ -1,10 +1,10 @@
 {
   "schemaVersion": 2,
   "package": "@mriekki/project-forge",
-  "version": "4.43.0",
+  "version": "4.44.0",
   "components": {
     "core": {
-      "revision": "298d7bcf2e53a9ee955d2139b356d2104a9b2836",
+      "revision": "a3aa6d8f1e45703a1feb8b0fa25591488790f9e0",
       "distribution": "greenfield-workspace",
       "files": [
         {
@@ -35,7 +35,7 @@
         {
           "source": "core/instructions/project-forge-workflow.instructions.md",
           "destination": ".github/instructions/project-forge-workflow.instructions.md",
-          "sha256": "a1e408bcb770d103e64371b22ad7a564ce89c26ef6e950c6a43067d9e6f9761a"
+          "sha256": "7ac2a1c3678549b476e27af6c181cb87bfccd49039140b9a6b683f600059fdbb"
         },
         {
           "source": "core/instructions/project-forge-local-development.instructions.md",
@@ -853,7 +853,7 @@
       }
     },
     "deployment": {
-      "revision": "08729494779da3815399f37654e91ad30bfd1e4c",
+      "revision": "a3aa6d8f1e45703a1feb8b0fa25591488790f9e0",
       "distribution": "greenfield-project",
       "files": [
         {
@@ -1059,7 +1059,7 @@
         {
           "source": "src/project_forge_deployment/local_cli.py",
           "destination": "tools/project-forge-deployment/project_forge_deployment/local_cli.py",
-          "sha256": "23cd8c8623258bdcca7b7dcc26a33c6c2ea732fa0b7a4fa507b55012fbdf75ae"
+          "sha256": "41a708fbca42d72b9401fff4958231a1d2d6715990083f21fda3cf6ea3953898"
         },
         {
           "source": "src/project_forge_deployment/local_extensions.py",
@@ -1079,17 +1079,37 @@
         {
           "source": "src/project_forge_deployment/local_runtime.py",
           "destination": "tools/project-forge-deployment/project_forge_deployment/local_runtime.py",
-          "sha256": "f8675c9f5b9b9a4d0355c4058b88838217eea06278c95aa3d2698bb4921dbd56"
+          "sha256": "54d8b4d37d492a00b6b7a5f0be94481629d499deee470f105928ba283d99b9f4"
         },
         {
           "source": "src/project_forge_deployment/local_spec.py",
           "destination": "tools/project-forge-deployment/project_forge_deployment/local_spec.py",
-          "sha256": "239af337be4695369f67c07047984f872a0e765212f70d9aad31a10929035595"
+          "sha256": "398dddf1c04086a1abcf424ec997f9b7ea6ed8664d68135ac926c6630cfe2e83"
         },
         {
           "source": "src/project_forge_deployment/local_sqlite.py",
           "destination": "tools/project-forge-deployment/project_forge_deployment/local_sqlite.py",
-          "sha256": "767c91f2af1f0df6f88b81a867826e4beaa1871865a97a9002a6b3fc53c781c9"
+          "sha256": "b6987614c4573c4e22c7ccdef972546078f252ee01c1afe51c059bf0824a66f2"
+        },
+        {
+          "source": "src/project_forge_deployment/local_scope.py",
+          "destination": "tools/project-forge-deployment/project_forge_deployment/local_scope.py",
+          "sha256": "30629db4cef5d72ed5868eca0e0deb9ee4795e661f218107cb78be8e7a5fc116"
+        },
+        {
+          "source": "src/project_forge_deployment/local_volume.py",
+          "destination": "tools/project-forge-deployment/project_forge_deployment/local_volume.py",
+          "sha256": "5bd70986b5510bc32d8b5adcf6d5070e7ab69e2aa8736c1c4ee19916854a8c61"
+        },
+        {
+          "source": "src/project_forge_deployment/local_volume_runtime.py",
+          "destination": "tools/project-forge-deployment/project_forge_deployment/local_volume_runtime.py",
+          "sha256": "02df44c1f2dff6a5d40e1675c7d36e6cc7d93c7cdae4b72a740429537b61d196"
+        },
+        {
+          "source": "src/project_forge_deployment/local_volume_sqlite.py",
+          "destination": "tools/project-forge-deployment/project_forge_deployment/local_volume_sqlite.py",
+          "sha256": "2ac07a09f786a8def395bdd20ca2d21f1686cb37dd5928567a0d6867caf5a3fb"
         },
         {
           "source": "src/project_forge_deployment/portable_profile.py",
@@ -1314,7 +1334,7 @@
         {
           "source": "docs/RECOVERY_READINESS.md",
           "destination": "docs/project-forge/RECOVERY_READINESS.md",
-          "sha256": "7064da0adc7a2757bacf50f39fb23272cf6c5bf1cd15a48cfc9482602a1cebeb"
+          "sha256": "0f4e68fda3f06c0d5f0c36daf8dfe53b2eb5813103e4f40fada6ab4dfdc6e05a"
         },
         {
           "source": "docs/images/developer-environment-journey.svg",

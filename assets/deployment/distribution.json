@@ -192,6 +192,22 @@
       "destination": "tools/project-forge-deployment/project_forge_deployment/local_sqlite.py"
     },
     {
+      "source": "src/project_forge_deployment/local_scope.py",
+      "destination": "tools/project-forge-deployment/project_forge_deployment/local_scope.py"
+    },
+    {
+      "source": "src/project_forge_deployment/local_volume.py",
+      "destination": "tools/project-forge-deployment/project_forge_deployment/local_volume.py"
+    },
+    {
+      "source": "src/project_forge_deployment/local_volume_runtime.py",
+      "destination": "tools/project-forge-deployment/project_forge_deployment/local_volume_runtime.py"
+    },
+    {
+      "source": "src/project_forge_deployment/local_volume_sqlite.py",
+      "destination": "tools/project-forge-deployment/project_forge_deployment/local_volume_sqlite.py"
+    },
+    {
       "source": "src/project_forge_deployment/portable_profile.py",
       "destination": "tools/project-forge-deployment/project_forge_deployment/portable_profile.py"
     },

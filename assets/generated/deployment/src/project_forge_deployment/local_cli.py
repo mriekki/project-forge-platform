@@ -17,6 +17,9 @@ from .local_runtime import (
 )
 from .local_spec import normalize_workstation_spec
 from .local_sqlite import ensure_local_sqlite, local_sqlite_status
+from .local_volume import identity as volume_identity
+from .local_volume_runtime import stop as stop_volume_runtime
+from .local_volume_sqlite import operation as volume_operation
 
 
 LOCAL_SQLITE_ENSURE_WRITE_PHRASE = "[LOCAL SQLITE ENSURE]"
@@ -133,6 +136,28 @@ def build_parser() -> argparse.ArgumentParser:
     _add_sqlite_identity(sqlite_ensure)
     sqlite_ensure.add_argument("--yes", action="store_true")
 
+    sqlite_volume = sub.add_parser("sqlite-volume", help="Manage explicitly prepared workstation SQLite volumes")
+    volume_actions = sqlite_volume.add_subparsers(dest="volume_action", required=True)
+    for action in ("status", "first-install", "backup", "migrate", "rollback-check", "restore-isolated", "stop"):
+        command = volume_actions.add_parser(action)
+        _add_sqlite_identity(command)
+        command.add_argument("--run-as", required=True)
+        command.add_argument("--production", action="store_true")
+        if action not in ("status", "stop"):
+            command.add_argument("--image", required=True)
+            command.add_argument("--maintenance-env", action="append", default=[], metavar="NAME=VALUE",
+                                 help="Non-secret image maintenance input; repeat as needed")
+        if action != "status":
+            command.add_argument("--yes", action="store_true")
+        if action in ("first-install", "restore-isolated"):
+            command.add_argument("--helper-image", required=True)
+        if action == "migrate":
+            command.add_argument("--backup-image", required=True)
+        if action == "restore-isolated":
+            command.add_argument("--source-app-slug", required=True)
+            command.add_argument("--source-environment", required=True)
+            command.add_argument("--backup-id", required=True)
+
     deploy = sub.add_parser(
         "deploy",
         help="Deploy one immutable application container bound only to loopback",
@@ -151,8 +176,11 @@ def build_parser() -> argparse.ArgumentParser:
     deploy.add_argument("--host-port", type=int, required=True)
     deploy.add_argument("--health-path", required=True)
     deploy.add_argument("--run-as", required=True)
-    deploy.add_argument("--persistence-mode", choices=("none", "directory"), required=True)
+    deploy.add_argument("--persistence-mode", choices=("none", "directory", "named-volume"), required=True)
     deploy.add_argument("--data-container-path")
+    deploy.add_argument("--database-file")
+    deploy.add_argument("--maintenance-env", action="append", default=[], metavar="NAME=VALUE",
+                        help="Non-secret named-volume image maintenance input; repeat as needed")
     deploy.add_argument("--env", action="append", default=[])
     deploy.add_argument("--additional-port", action="append", default=[], metavar="HOST_PORT:RUNTIME_PORT")
     deploy.add_argument("--read-only-mount", action="append", default=[], metavar="SOURCE::TARGET")
@@ -489,11 +517,45 @@ def _local_https_main(args: argparse.Namespace) -> int:
     return 0
 
 
+def _volume_main(args: argparse.Namespace) -> int:
+    scope = volume_identity(args.owner_repo, args.app_slug, args.environment, args.database_file,
+                            args.run_as, production=args.production)
+    action = args.volume_action
+    if action == "stop":
+        plan = stop_volume_runtime(scope)
+        if plan["running"]:
+            _print_trust_preview(plan, as_json=args.json)
+            _confirm(args, "[LOCAL SQLITE STOP]", "stop the exact workstation runtime", json_output=args.json)
+        _print(stop_volume_runtime(scope, approved=plan), as_json=args.json)
+        return 0
+    source = None
+    if action == "restore-isolated":
+        source = volume_identity(args.owner_repo, args.source_app_slug, args.source_environment,
+                                 args.database_file, args.run_as)
+    options = dict(image=getattr(args, "image", None), helper=getattr(args, "helper_image", None),
+                   backup_image=getattr(args, "backup_image", None), source=source,
+                   backup_id=getattr(args, "backup_id", None),
+                   env=_parse_env(getattr(args, "maintenance_env", [])))
+    plan = volume_operation(action, scope, **options)
+    public = {key: value for key, value in plan.items() if not key.startswith("_")}
+    if action == "status":
+        _print(public, as_json=args.json)
+        return 0
+    _print_trust_preview(public, as_json=args.json)
+    _confirm(args, "[LOCAL SQLITE WRITE]", f"{action} in {args.app_slug} ({args.environment})",
+             json_output=args.json)
+    _print(volume_operation(action, scope, **options, approved=plan), as_json=args.json)
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
         if args.command == "https":
             return _local_https_main(args)
+
+        if args.command == "sqlite-volume":
+            return _volume_main(args)
 
         if args.command == "inventory":
             _print(local_inventory(), as_json=args.json)
@@ -557,12 +619,16 @@ def main(argv: list[str] | None = None) -> int:
             environment_variables=_parse_env(args.env),
             additional_port_bindings=[_parse_mapping(value) for value in args.additional_port],
             read_only_mounts=[_parse_mount(value) for value in args.read_only_mount],
+            database_file=args.database_file,
+            maintenance_environment=_parse_env(args.maintenance_env),
+            production=args.production,
         )
         plan = plan_local_deploy(spec)
         production_classified = args.production or plan["environment"] == "production"
         plan_view = {key: value for key, value in plan.items() if key != "spec"}
         plan_view["productionClassified"] = production_classified
-        _print(plan_view, as_json=False)
+        volume_json = args.json and args.persistence_mode == "named-volume"
+        _print_trust_preview(plan_view, as_json=volume_json)
         phrase = PRODUCTION_APP_DEPLOY_WRITE_PHRASE if production_classified else local_deploy_write_phrase(plan)
         if plan["changeType"] != "unchanged":
             _confirm(
@@ -570,6 +636,7 @@ def main(argv: list[str] | None = None) -> int:
                 phrase,
                 f"{'resume' if plan['changeType'] == 'resume' else 'deploy'} "
                 f"{plan['appSlug']} ({plan['environment']}) on this workstation",
+                json_output=volume_json,
             )
         _print(apply_local_deploy(plan), as_json=args.json)
         return 0

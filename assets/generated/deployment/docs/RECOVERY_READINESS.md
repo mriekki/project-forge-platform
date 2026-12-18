@@ -205,6 +205,13 @@ deployments and ordinary SQLite backup behavior remain unchanged.
 
 ## Non-scope
 
+Ordinary workstation named-volume SQLite has a separate
+[isolated database restore path](SQLITE_ADAPTER.md#ordinary-workstation-named-volumes).
+Its same-daemon backup receipt and verified copy do not establish off-host
+recovery, application recovery readiness, or Auth/Production recovery. It
+cannot restore over an existing volume; validate the restored app separately
+in a fresh disposable loopback runtime.
+
 This contract does not implement generic secret archival, provider-specific secret storage, key transport, key rotation, session/token mutation, or a general database/application restore workflow. Those require separate requirements, plan approval, implementation review, and release/adoption gates.
 
 
