@@ -1,0 +1,54 @@
+{
+  "schemaVersion": 3,
+  "kind": "project-forge-native-source-release",
+  "package": {
+    "name": "@mriekki/project-forge",
+    "version": "4.44.1"
+  },
+  "platformSource": "af33c014b1c5baee1d9e779731647194beaa6afe",
+  "source": {
+    "previousVersion": "4.44.0",
+    "previousReceiptSha256": "9c2d4ef031dcc1641454be16c8b2f7ca42900ae8ecff7414137bac32e19b1092"
+  },
+  "components": {
+    "authentication": {
+      "revision": "2b42ae35d855bf892a5db1a7341d00ee782695c6"
+    },
+    "core": {
+      "revision": "a3aa6d8f1e45703a1feb8b0fa25591488790f9e0",
+      "version": "4.5.1"
+    },
+    "deployment": {
+      "revision": "fa8d4b2de173b62018f3b00de807615887aae651"
+    },
+    "feedback": {
+      "revision": "2398264365b45b41da572621acf85e22a1bd8a5a"
+    },
+    "release-notes": {
+      "revision": "d752769c7633797e09955ef3377fa1997f9a1114"
+    }
+  },
+  "artifact": {
+    "releaseCandidateSha256": "b670311aca726d25d826e86c2cfd39f1676b80d6637db230f75c48a9a3cdb362",
+    "registryShasum": "2675a1146fc340e65a0e2686ffd604270444e236",
+    "registryIntegrity": "sha512-RrX1kp2Fm8880qbPUAPK2hF8KhPJbEqy6lNKGKHViJZ4mwck6wOFbLJl7/DGgwuql2SueeCbwnbD8lRwavptwA=="
+  },
+  "publication": {
+    "publishedAt": "2026-12-18T23:39:07Z",
+    "workflowRunId": 50411303147,
+    "publisher": "github-oidc",
+    "registryIdentity": "verified",
+    "neutralNpxSmoke": "verified",
+    "provenance": {
+      "signed": true,
+      "transparencyLogUrl": "https://search.sigstore.dev/?logIndex=4474370102"
+    }
+  },
+  "ci": {
+    "platformMain": {
+      "result": "success",
+      "workflowRunId": 50411048228,
+      "runAttempt": 1
+    }
+  }
+}
