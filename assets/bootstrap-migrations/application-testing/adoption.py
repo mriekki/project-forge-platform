@@ -448,15 +448,26 @@ def task_plan(p, front, back, web, ordinary):
     def short(label):
         return re.sub(r"^(project|foundation|project forge|source):\s*", "", label.strip().lower())
     existing = {}
-    for task in rows:
-        existing.setdefault(short(task["label"]), []).append(task)
+    for index, task in enumerate(rows):
+        existing.setdefault(short(task["label"]), []).append(index)
     changes = []
-    def add(name, command, args, after=()):
+    repaired = 0
+    def add(name, command, args, after=(), *, repair_native=False):
+        nonlocal repaired
         proposed = native_task(name, command, args, after)
         matches = existing.get(name, [])
+        if repair_native and any(x is None for x in after):
+            p.result("task " + name, "PENDING", "No safe frontend build binding; existing tasks retained for review")
+            return None
         if matches:
-            if len(matches) == 1 and matches[0] == proposed:
-                return proposed["label"]
+            if len(matches) == 1:
+                index = matches[0]
+                if rows[index] == proposed:
+                    return proposed["label"]
+                if repair_native and rows[index] == native_task(name, command, args):
+                    rows[index] = proposed
+                    repaired += 1
+                    return proposed["label"]
             p.result("task " + name, "PRESERVED", "Existing task retained; no implicit dependency on custom task")
             return None
         if any(x is None for x in after):
@@ -467,14 +478,22 @@ def task_plan(p, front, back, web, ordinary):
     normal = []
     front_unit = None
     if front:
+        scripts = p.obj(APP + "/package.json").get("scripts", {})
+        node_unit = front["unit"] and scripts.get(front["unit"]) != "vitest run"
+        needs_build = node_unit or front["node"]
+        build = None
+        if scripts.get("build", "").strip() and (front["canonical"] or needs_build):
+            build = add("test frontend build", "npm", ["run", "build", "--prefix", APP])
         if front["unit"]:
             front_unit = add("test frontend" if back and back["unit"] else "test unit", "npm",
-                             (["test"] if front["unit"] == "test" else ["run", front["unit"]]) + ["--prefix", APP])
+                             (["test"] if front["unit"] == "test" else ["run", front["unit"]]) + ["--prefix", APP],
+                             (build,) if node_unit else (), repair_native=bool(node_unit))
             normal.append(front_unit)
         if front["node"]:
-            normal.append(add("test native node", "npm", ["run", "test:node", "--if-present", "--prefix", APP]))
-        if front["build"] and front["canonical"]:
-            normal.append(add("test frontend build", "npm", ["run", "build", "--prefix", APP]))
+            normal.append(add("test native node", "npm", ["run", "test:node", "--if-present", "--prefix", APP],
+                              (build,), repair_native=True))
+        if front["canonical"] and front["build"] and not needs_build:
+            normal.append(build)
     if back:
         settings = ["--settings", BACK_SETTINGS] if back["settings"] else []
         if back["unit"]:
@@ -506,10 +525,11 @@ def task_plan(p, front, back, web, ordinary):
             add("test browser", "npm", ["run", "test:browser", "--prefix", "tests/browser"])
         if web["access"]:
             add("test accessibility", "npm", ["run", "test:accessibility", "--prefix", "tests/browser"])
-    if changes:
+    if changes or repaired:
         tasks["tasks"] = rows + changes
         p.put(TASKS, encoded(tasks))
-        p.result("VS Code tasks", "ADD", str(len(changes)) + " applicable native task bindings; existing tasks preserved")
+        p.result("VS Code tasks", "ADD",
+                 f"{len(changes)} new bindings; {repaired} exact legacy bindings repaired; customized tasks preserved")
     elif normal or web:
         p.result("VS Code tasks", "PRESERVED", "No safe missing native binding")
     recommendations = []

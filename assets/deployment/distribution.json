@@ -388,6 +388,14 @@
       "destination": "docs/project-forge/RECOVERY_READINESS.md"
     },
     {
+      "source": "docs/SQLITE_ADAPTER.md",
+      "destination": "docs/project-forge/SQLITE_ADAPTER.md"
+    },
+    {
+      "source": "docs/LOCAL_APPLICATION_DEPLOYMENT.md",
+      "destination": "docs/project-forge/LOCAL_APPLICATION_DEPLOYMENT.md"
+    },
+    {
       "source": "docs/images/developer-environment-journey.svg",
       "destination": "docs/project-forge/images/developer-environment-journey.svg"
     },
