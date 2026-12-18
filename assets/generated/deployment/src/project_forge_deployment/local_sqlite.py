@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from .errors import DeploymentKitError
+from .local_scope import record_legacy_scope, refuse_volume_reservation, writer_lock
 from .profiles import config_root
 
 
@@ -91,6 +92,7 @@ def local_sqlite_status(
     environment = _slug(environment, "environment")
     app_slug = _slug(app_slug, "appSlug")
     database_file = _database_file(database_file)
+    refuse_volume_reservation(app_slug, environment)
     metadata = _load_metadata(app_slug, environment)
     path = _database_path(app_slug, environment, database_file)
 
@@ -161,7 +163,11 @@ def ensure_local_sqlite(
     environment = _slug(environment, "environment")
     app_slug = _slug(app_slug, "appSlug")
     database_file = _database_file(database_file)
+    with writer_lock(app_slug, environment):
+        return _ensure_local_sqlite(owner_repo, environment, app_slug, database_file)
 
+
+def _ensure_local_sqlite(owner_repo, environment, app_slug, database_file):
     status = local_sqlite_status(
         owner_repo=owner_repo,
         environment=environment,
@@ -177,6 +183,7 @@ def ensure_local_sqlite(
         return status
 
     path = _database_path(app_slug, environment, database_file)
+    record_legacy_scope(app_slug, environment)
     path.parent.mkdir(parents=True, exist_ok=True)
     try:
         with sqlite3.connect(path) as connection:

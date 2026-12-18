@@ -10,6 +10,8 @@ from typing import Any, Iterable
 from .app_runtime import normalize_app_spec
 from .errors import DeploymentKitError
 from .local_extensions import normalize_bindings, normalize_mounts
+from .local_volume import identity
+from .local_volume_sqlite import maintenance_env
 
 
 _LOCAL_IMAGE_ID_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
@@ -44,6 +46,9 @@ def normalize_workstation_spec(
     additional_port_bindings: list[dict[str, int]] | None = None,
     read_only_mounts: list[dict[str, str]] | None = None,
     allow_file_mounts: bool = False,
+    database_file: str | None = None,
+    maintenance_environment: Iterable[tuple[str, str]] = (),
+    production: bool = False,
 ) -> dict[str, Any]:
     """Normalize a loopback-only workstation spec.
 
@@ -53,6 +58,16 @@ def normalize_workstation_spec(
     """
 
     normalized_image, local_image_id = _base_image(image)
+    maintenance = maintenance_env(maintenance_environment)
+    volume = persistence_mode == "named-volume"
+    if volume:
+        if read_only_mounts:
+            raise DeploymentKitError("Named-volume SQLite does not support additional material bind mounts.")
+        if not local_image_id or data_container_path not in (None, "/data"):
+            raise DeploymentKitError("Named-volume SQLite requires an exact local image ID and /data.")
+        identity(owner_repo, app_slug, environment, database_file, run_as, production=production)
+    elif database_file is not None or maintenance:
+        raise DeploymentKitError("Database filename and maintenance inputs require named-volume persistence.")
     base = normalize_app_spec(
         owner_repo=owner_repo,
         environment=environment,
@@ -62,13 +77,16 @@ def normalize_workstation_spec(
         runtime_port=runtime_port,
         health_path=health_path,
         run_as=run_as,
-        persistence_mode=persistence_mode,
-        data_container_path=data_container_path,
+        persistence_mode="directory" if volume else persistence_mode,
+        data_container_path="/data" if volume else data_container_path,
         environment_variables=environment_variables,
     )
     base.pop("specSha256", None)
     if local_image_id:
         base["image"] = image
+    if volume:
+        base["persistence"].update(mode="named-volume", databaseFile=database_file)
+        base["maintenanceEnvironment"] = maintenance
     base.update(
         {
             "schemaVersion": 1,
