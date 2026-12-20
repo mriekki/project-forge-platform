@@ -30,6 +30,8 @@ Never blur these states:
 
 Use the primary development workspace by default. Verify the actual working directory, repository, branch, base commit, HEAD, and working-tree state before implementation. Create another worktree or clone only for necessary isolation, parallel work, or validation; reuse a suitable existing workspace when safe.
 
+Reuse a verified workspace snapshot while its subject and evidence are unchanged. Prefer one bounded read of related facts over separate discovery calls; refresh after material change or before an action that depends on current identity. For Source use its workflow helper; in a Project use native Git or the Console's Git Status for routine inspection. Read only supporting sections needed by the current phase and risk. CI/policy observation is not a start-work gate.
+
 Read `.github/project-forge-workspace.json` when present.
 
 Resolve only the context needed:
@@ -115,19 +117,13 @@ For eligible LIGHT/STANDARD work, HUMAN_GATES.md permits explicitly authorized s
 
 Material security/authentication/authorization, credentials/trust, release/admission integrity, breaking architecture/contracts, serious concurrency/data-loss/recovery risk, governance changes, destructive or Production consequences, or hard-to-reverse material decisions. Test/doc-only changes to those controls retain their actual risk. Use approved requirements/ADR as needed, proportionate plan, independent plan challenge for unresolved consequential decisions (or stricter policy), explicit final plan/code approval, stronger targeted verification and genuine independent implementation/security review, then meaningful pre-PR acceptance and normal delivery. Record why a duplicate challenge is unnecessary when an accepted exact bounded design resolves the decisions.
 
+Classify release/deployment engineering or environment enablement ELEVATED when it materially affects deployment, recovery, or security behavior.
+
 Explain the risk and actual review type. Self-review inspects the actual diff against requirements, ownership, regression/edge cases, relevant tests, residual risk and skipped checks; never label it independent. Compare accepted criteria with implementation and observed evidence; identify material residual acceptance gaps, distinguish blocking defects or mandatory missing proof from eligible deferrable gaps, and route unresolved material gaps to the material residual acceptance decision in `/deliver` before applicable acceptance/merge. Reuse an applicable explicit disposition. Discovering a gap alone does not require independent review; reassess actual risk and apply existing gates to material scope changes. Reuse applicable CI and prior evidence. Use the capable current session; request another reviewer or native evidence only when genuinely necessary.
 
 ## 4. Optional learning checkpoint
 
-For STANDARD/ELEVATED work, once requirements are ready, coaching may be offered but is never required. When the human needs to choose, render a **single-select structured choice** through the host UI when available; in VS Code use the native question surface such as `vscode_askQuestions`.
-
-Relevant choices are:
-- `Continue without coaching` — `RECOMMENDED` default;
-- `/coach` for a short pre-build concept review;
-- `/grill-me` for challenge rather than teaching;
-- `Stop`.
-
-Use a numbered text list only when structured choice UI is unavailable. For LIGHT work, do not interrupt with coaching unless requested.
+For STANDARD/ELEVATED work with ready requirements, if offering optional coaching, read only `Start Work coaching choice` in `GUIDED_NEXT_STEPS.md`. For LIGHT work, do not interrupt with coaching unless requested.
 
 ## 5. Planning rules and plan gate
 
@@ -197,25 +193,7 @@ Branch setup is part of the authorized implementation action, after any required
 
 ## 7. Deployment enabler
 
-When a work item owns release/deployment engineering or environment enablement, classify it ELEVATED when the change materially affects deployment/recovery/security behavior.
-
-Environment readiness may begin early with the normal state-driven interface:
-
-```text
-/deployment-readiness <environment>
-```
-
-It begins with existing local/repository configuration, shows simple known machine facts for confirmation, and continues only as far as current engineering/evidence safely allows. It does not authorize application deployment.
-
-After implementation review/local acceptance (or explicit eligible LIGHT/STANDARD PR preparation authorization under HUMAN_GATES.md), use `/deliver`. After `/deliver` reports the merge, default-branch CI, and applicable repository-policy evidence satisfied, return to the same state-driven readiness command for the selected environment:
-
-```text
-/deployment-readiness <environment>
-```
-
-The workflow re-discovers state and continues from the furthest safe point; do not require the human to switch from a discovery mode to an enable mode.
-
-Production remains a role with stronger policy and deployment authorization; it does not use a separate readiness workflow.
+Only for work that owns release/deployment engineering or environment enablement, read `Start Work deployment enablers` in `DEPLOYMENT_ENABLEMENT.md` for early readiness and post-delivery handoff. The state-driven entry is `/deployment-readiness <environment>`; readiness is not deployment authorization.
 
 ## 8. Guided ending
 

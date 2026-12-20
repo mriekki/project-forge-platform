@@ -248,7 +248,9 @@ def snapshot(api, repo, pr, head, expected):
         state = "QUEUED"
     else:
         state = "WAITING"
-    return {"state": state, "checks": checks, "runs": list(selected.values()),
+    return {"state": state, "head_ref": branch, "head_repository": origin,
+            "base_ref": target[2], "base_sha": target[3],
+            "checks": checks, "runs": list(selected.values()),
             "other_same_head_runs": other}
 
 
@@ -308,6 +310,8 @@ def main(argv=None):
     parser.add_argument("--wait-seconds", type=int, default=0)
     parser.add_argument("--prior-seconds", type=int, default=0,
                         help="observation time already spent in this delivery phase")
+    parser.add_argument("--compact", action="store_true",
+                        help="omit supplementary run inventory; retain exact named-check evidence")
     args = parser.parse_args(argv)
     expected = [tuple(item.split("::")) for item in args.expect]
     if (not REPO.fullmatch(args.repo) or any(part in {".", ".."} for part in args.repo.split("/"))
@@ -320,7 +324,11 @@ def main(argv=None):
     result = observe(args.repo, args.pr, args.head, expected, args.wait_seconds,
                      args.prior_seconds, progress=lambda state: print(
                          f"CI {state}; bounded observation continues", file=sys.stderr, flush=True))
-    print(json.dumps(result, indent=2))
+    if args.compact:
+        for field in ("runs", "other_same_head_runs"):
+            if field in result:
+                result[field + "_count"] = len(result.pop(field))
+    print(json.dumps(result, indent=None if args.compact else 2))
     return 0 if result["state"] == "PASSED" else 2
 
 
