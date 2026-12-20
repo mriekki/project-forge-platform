@@ -34,9 +34,11 @@ def load(path: Path) -> dict:
     return value
 
 
-def run(argv: list[str], timeout: int = 15) -> tuple[int, str]:
+def run(argv: list[str], timeout: int = 15, *, input_text: str | None = None,
+        cwd: str | None = None, env: dict[str, str] | None = None) -> tuple[int, str]:
     try:
-        result = subprocess.run(argv, capture_output=True, text=True, errors="replace", timeout=timeout, check=False)
+        result = subprocess.run(argv, input=input_text, capture_output=True, text=True,
+                                errors="replace", timeout=timeout, cwd=cwd, env=env, check=False)
         return result.returncode, (result.stdout + "\n" + result.stderr).strip()[:1000]
     except (OSError, subprocess.TimeoutExpired) as error:
         return 127, type(error).__name__
@@ -47,7 +49,39 @@ def semver(s: str | None) -> tuple[int, int, int] | None:
     return tuple(map(int, match.group(1).split("."))) if match else None
 
 
-def inventory(root: Path) -> list[dict]:
+def rtk_search(path: str) -> dict:
+    native = shutil.which("rg")
+    if not native:
+        detail = "Install ripgrep with your supported package manager, then rerun setup status."
+        if platform() == "linux" and shutil.which("apt-get"):
+            detail = "Install ripgrep with apt (sudo apt-get install ripgrep), then rerun setup status."
+        elif platform() == "macos" and shutil.which("brew"):
+            detail = "Install ripgrep with Homebrew (brew install ripgrep), then rerun setup status."
+        return {"status": "MISSING_RIPGREP", "detail": detail}
+    marker = "forge-readiness-marker"
+    args = ["--no-config", "--color=never", "--fixed-strings", marker, "-"]
+    rc, output = run([native, *args], timeout=5, input_text=marker + "\n")
+    if rc or marker not in output.splitlines():
+        return {"status": "NATIVE_SEARCH_FAILED", "exitCode": rc,
+                "detail": "Native ripgrep did not return the expected match; inspect rg locally."}
+    # RTK can track invocations locally. Keep probe state outside the Project and user profile.
+    try:
+        with tempfile.TemporaryDirectory(prefix="forge-rtk-probe-") as scratch:
+            env = {**os.environ, "RTK_TELEMETRY_DISABLED": "1"}
+            for key in ("HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "XDG_CONFIG_HOME",
+                        "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME"):
+                env[key] = scratch
+            rc, output = run([path, "rg", *args], timeout=5, input_text=marker + "\n", cwd=scratch, env=env)
+    except OSError as error:
+        return {"status": "WRAPPED_SEARCH_UNVERIFIED",
+                "detail": f"Disposable RTK probe state unavailable ({type(error).__name__}); use native rg."}
+    if rc or marker not in output.splitlines():
+        return {"status": "WRAPPED_SEARCH_FAILED", "exitCode": rc,
+                "detail": "RTK did not return the expected match; use native rg and inspect RTK locally."}
+    return {"status": "READY"}
+
+
+def inventory(root: Path, *, check_search: bool = False) -> list[dict]:
     env = load(root / "DEV_ENVIRONMENT.json")
     if env.get("schemaVersion") != 1:
         raise ValueError("unsupported DEV_ENVIRONMENT.json schema")
@@ -89,10 +123,13 @@ def inventory(root: Path) -> list[dict]:
             update = "APPROVED_PIN_CURRENT" if installed == expected and expected else (
                 "PINNED_RELEASE_UPGRADE" if installed and expected and installed < expected and name == "rtk" else "MANUAL_REVIEW"
             )
-        values.append({"id": name, "status": "INSTALLED" if rc == 0 else "NOT_INSTALLED",
-                       "installedVersion": ".".join(map(str, installed)) if installed else None,
-                       "projectPin": pin, "update": update, "manager": manager, "package": package,
-                       "approvedVersion": spec.get("version") if manager == "project-forge-pinned-release" else None})
+        row = {"id": name, "status": "INSTALLED" if rc == 0 else "NOT_INSTALLED",
+               "installedVersion": ".".join(map(str, installed)) if installed else None,
+               "projectPin": pin, "update": update, "manager": manager, "package": package,
+               "approvedVersion": spec.get("version") if manager == "project-forge-pinned-release" else None}
+        if check_search and name == "rtk" and path and rc == 0:
+            row["searchReadiness"] = rtk_search(path)
+        values.append(row)
     return values
 
 
@@ -302,7 +339,7 @@ def main() -> int:
     root = args.root.resolve()
     try:
         if args.action == "status":
-            result = {"platform": platform(), "tools": inventory(root)}
+            result = {"platform": platform(), "tools": inventory(root, check_search=True)}
             previous = marker_check(root, record=args.record_check)
             if previous is not None:
                 result["previousCheckUtc"] = previous
