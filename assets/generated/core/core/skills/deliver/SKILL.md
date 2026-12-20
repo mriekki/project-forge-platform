@@ -63,24 +63,9 @@ Phase H never changes whether engineering delivery is complete.
 
 ## 3. Resume-aware initial inspection
 
-Inspect only what is needed to determine the furthest safe delivery state. Use the native commands below or authenticated equivalent repository/PR operations; do not require a local clone merely to repeat observable remote evidence. When editing a local workspace, verify its actual state rather than infer cleanliness from remote refs. For example:
+Determine the furthest safe phase, then read its applicable procedure and gates; do not preload later-phase supporting guidance. Reuse an exact repository/base/head/PR observation while the subject is unchanged. Refresh affected facts after material change and revalidate live identity, checks, and policy before consequential actions as required below.
 
-```text
-git branch --show-current
-git status --short --branch
-git diff --stat
-git diff
-git diff --cached --stat
-git log -1 --oneline
-git remote -v
-```
-
-When available:
-
-```text
-gh auth status
-gh pr status
-```
+Prefer one bounded observation: in Source use the workflow helper; in a Project use native Git/Console for actual workspace status and the named-check observer in phase C or E when applicable. Use an authenticated equivalent if native tools are unavailable. Inspect paths, full diff, staged diff, PR association, and policy directly when needed for review or when compact evidence is missing or ambiguous. Do not require a local clone to repeat remote evidence, or infer local cleanliness from it.
 
 Resolve current work-item/review evidence and detect already-completed delivery steps. Apply the material residual acceptance check below before scoped PR preparation or implementation acceptance, whichever comes first, and again before merge.
 
@@ -201,6 +186,8 @@ Do not ask the human to open GitHub Settings and transcribe required-check names
 Inspect the configured/observable PR CI and checks without asking permission for each recheck.
 
 ### Pending
+
+For the named-check observer below, `--compact` retains exact identities and named checks; omit it for supplementary run details.
 
 When the host provides a live, cancelable terminal or GitHub watch facility, prefer **one bounded CI watch** after creating/updating the PR over asking the Builder to invoke /deliver again. The watch is an observation, not a GitHub Actions re-run or workflow_dispatch:
 
@@ -374,64 +361,7 @@ System-design relevance can include observed changes to APIs/contracts, service/
 
 A changed file proves that evidence was touched; it does not by itself prove a physical-schema or runtime-behavior change. Use `changed`/`affected` wording conservatively and verify deeper claims through the corresponding lab.
 
-### Best-effort disposable workbench preparation
-
-After merge, satisfactory post-merge/default-branch evidence, and update to the delivered default-branch checkout, `/deliver` may prepare current disposable learning artifacts automatically when all prerequisites are already safe and unambiguous.
-
-System Lab:
-- when system-design relevance is present and `tools/project-forge-system-lab/system-workbench.py` exists, it may run the exporter against the current repository;
-- use a stable per-repository temp/cache output directory so an older disposable `workbench.json` can be compared before replacement;
-- pass the accepted changed-file list via `--changed-file` when practical;
-- never write generated workbench output into tracked project paths by default.
-
-Database Lab:
-- when database relevance is present, `tools/project-forge-db-lab/sqlite-workbench.py` exists, and a safe local development/test SQLite database path is already known from project setup/configuration/evidence, it may generate the current DB workbench;
-- do not guess a database path;
-- do not create a database, apply migrations, mutate data, inspect Production, or change code merely to prepare a learning artifact.
-
-For either lab:
-- artifact generation is read-only/best-effort;
-- failure/unavailability is reported briefly and never changes `DELIVERY COMPLETE`;
-- generation does not mean the human performed the learning activity or demonstrated understanding;
-- do not open browser/UI automatically unless normal repository/local-workflow conventions make that expected and non-disruptive.
-
-### Visible optional learning reminder
-
-Keep learning visible while the change is fresh. Prefer this order:
-
-```text
-OPTIONAL LEARNING — recommended while this change is fresh
-
-★ /db-lab changes <work-item>
-  This work changed database structure or behavior.
-  Explore affected relationships, queries, indexes, constraints, and ORM behavior.
-
-★ /system-lab changes <work-item>
-  This work changed system structure or runtime behavior.
-  Explore affected components, flows, dependencies, tradeoffs, and failure modes.
-
-○ /code-walkthrough <work-item>
-  Walk through the implementation and changed-file flow.
-
-○ /learning-review <work-item>
-  Test your understanding.
-
-Learning is optional and does not affect delivery state.
-```
-
-Only use `★` for a lab supported by the accepted change evidence. If a lab is not especially relevant, keep it visible as an available option when useful, for example:
-
-```text
-○ /db-lab
-  Explore the current database schema, relationships, queries, indexes, and ORM behavior.
-
-○ /system-lab
-  Explore the current architecture, runtime flows, dependencies, scaling, and failure behavior.
-```
-
-Do not tell the human to "rebuild", "refresh", or maintain a generated diagram. Invoking a lab means inspect current evidence and generate/show the current view.
-
-Do not turn these reminders into approval prompts. The human may invoke one, continue to deployment work, start another work item, or do nothing.
+Only after engineering delivery is complete, load `Deliver optional learning handoff` in `GUIDED_NEXT_STEPS.md` for best-effort disposable workbench preparation and the visible optional reminder.
 
 ## 12. Deployment handoff
 

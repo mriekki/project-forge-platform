@@ -107,6 +107,8 @@ NEXT
 
 Do not silently repair state during `status`. When the installed shared readiness helper exists, use `python -B tools/project-forge-setup/readiness.py status` for the Console and optional usage dimensions, retaining existing local/runtime/protected status checks. It reports observed local readiness, not accepted package delivery or host activation. Do not run its apply mode during status.
 
+When reporting on a declared RTK tool, use `python -B tools/project-forge-setup/maintenance.py status` if available. Reuse an existing inventory result rather than checking twice. Report `searchReadiness` separately from RTK installation and follow its remediation if needed. RTK search acceleration is optional; it is not a blocker for ordinary development.
+
 ## 2A. Periodic tool maintenance
 
 `/setup update` previews catalog-backed workstation upgrades and stops at one approval gate. Read `docs/process/WORKSTATION_MAINTENANCE.md` and use `python tools/project-forge-setup/maintenance.py status` for read-only tool inventory when present. Run `update` without apply to get the reviewed command list and SHA-256; only then run `update --apply --plan-sha256 <reviewed-hash>` with the same selected tool IDs after explicit approval. A changed plan must be reviewed again. `/setup status` makes no writes; regular `/setup` may record a 30-day check in ignored workstation-local state. An update never implicitly alters Project-pinned runtimes, product dependencies, Project Forge package baselines, Docker/SSH trust, production environments or third-party guidance versions. Missing tool catalogs or unsupported managers are `MANUAL REVIEW`, not guesses.

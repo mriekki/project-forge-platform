@@ -188,3 +188,10 @@ Once ready:
 ```
 
 `/deploy` verifies current topology/target/artifact evidence, presents the exact installed-tool authorization gate, delegates deterministic mechanics, requires current isolation evidence when the installed adapter defines it, and verifies placement-relevant live evidence.
+## Start Work deployment enablers
+
+Environment readiness may begin early with `/deployment-readiness <environment>`. It begins with existing local/repository configuration, shows simple known machine facts for confirmation, and continues only as far as current engineering/evidence safely allows. It does not authorize application deployment.
+
+After implementation review/local acceptance (or explicit eligible LIGHT/STANDARD PR preparation authorization under HUMAN_GATES.md), use `/deliver`. After `/deliver` reports the merge, default-branch CI, and applicable repository-policy evidence satisfied, return to the same state-driven readiness command for the selected environment. It re-discovers state and continues from the furthest safe point; do not require a switch from discovery to enable mode.
+
+Production remains a role with stronger policy and deployment authorization; it does not use a separate readiness workflow.
