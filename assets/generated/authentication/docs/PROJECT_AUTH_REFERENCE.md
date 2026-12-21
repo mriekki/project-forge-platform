@@ -1127,11 +1127,42 @@ roots to checkout/engine/volume identity, guard mounts, ensure no foreign
 writers, protect backups and supply the exact local entrypoint. This is
 not yet a supported generated-runtime workflow.
 
+### Development-only synthetic dev-loopback debugging
+
+The reference sample has a dedicated `ProjectForge Auth dev-loopback` launch
+profile for VS Code F5 and an explicit `dev-loopback` command for inner-loop
+UI and breakpoint work. Select the named profile in C# Dev Kit, or run:
+
+```sh
+ASPNETCORE_ENVIRONMENT=Development dotnet run \
+  --project kits/authentication/samples/ProjectForgeAuth.Api -- dev-loopback
+```
+
+It binds Kestrel to ephemeral HTTPS on IPv4 loopback and exposes only synthetic
+`admin`, `member`, `revoked` and `anonymous` personas. Its private, Git-ignored
+`.project-forge/dev-data/dev.sqlite` database uses the standard Auth v1 schema,
+deterministic 32-hex account IDs and real `ProjectAuthStore` sessions. The
+optional consumer policy, schema provisioner and initial-data callback run on
+first initialization in the same enrollment transaction. The database is
+marked `ephemeral-dev-loopback-do-not-deploy`; protected local and remote Auth
+store entrypoints, including the public direct constructor, refuse that
+database. The mode refuses Production, containerized hosts, non-loopback
+listener settings and protected-store, recovery or trusted proxy configuration.
+It uses the standard `__Host-pf-project-session` and
+`__Host-pf-project-csrf` cookies, but does not exercise Google OAuth, gateway
+ingress or Production behavior. Its self-signed certificate is not installed
+into Windows trust. The profile only prepares the launch; native WSL2
+acceptance still requires observing a real breakpoint, step and detach. This
+mode supports Linux/WSL2 only; direct Windows-host execution is refused, and no
+Windows ACL behavior is claimed. This sample mode is not a generated-runtime
+or deployment workflow.
+
 ### Candidate local first-administrator authorization
 
 Only `local-serve` registers the one-shot coordinator and local browser
-form at `https://localhost/local-admin`. The interactive local terminal
-command `local-admin-arm` produces a short-lived, high-entropy challenge;
+form at the configured `PublicOrigin` plus `/local-admin`. The interactive
+local terminal command `local-admin-arm` prints that exact URL and produces a
+short-lived, high-entropy challenge;
 enter it only in the trusted local browser. The form uses antiforgery
 and starts the existing Google OIDC flow with protected attempt state,
 PKCE, correlation and nonce. The validated callback captures the exact

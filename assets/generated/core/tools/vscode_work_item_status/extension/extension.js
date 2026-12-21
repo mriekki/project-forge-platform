@@ -100,8 +100,8 @@ async function workspaceSource(root) {
     if (!data || data.schemaVersion !== 1 || typeof data.workItemSource !== 'string') {
       return { error: 'invalid workspace configuration' };
     }
-    if (['jira', 'hybrid'].includes(data.workItemSource)) return { source: data.workItemSource, unsupported: true };
-    if (!['local-docs', 'github-issues'].includes(data.workItemSource)) return { error: 'unsupported workItemSource' };
+    if (data.workItemSource === 'jira') return { source: data.workItemSource, unsupported: true };
+    if (!['local-docs', 'github-issues', 'hybrid'].includes(data.workItemSource)) return { error: 'unsupported workItemSource' };
     return { source: data.workItemSource };
   } catch (error) {
     if (error.code === 'ENOENT') return { source: 'local-docs' };
@@ -248,7 +248,11 @@ function resolveIssueRows(issues, prs, folders, evidence) {
       diagnostics.push('Ignored Issue with invalid or mismatched repository identity');
       continue;
     }
-    if (seenNumbers.has(issue.number)) return { rows: [], diagnostics: ['duplicate Issue numbers in GitHub response'] };
+    if (seenNumbers.has(issue.number)) return {
+      rows: [],
+      diagnostics: ['duplicate Issue numbers in GitHub response'],
+      blockedIds: folders.map(folder => folder.id).filter(Boolean),
+    };
     seenNumbers.add(issue.number);
     const markers = markerIds(issue.body);
     const links = specificationLinks(issue.body, evidence.repo, evidence.base, folders, evidence.root);
@@ -260,6 +264,14 @@ function resolveIssueRows(issues, prs, folders, evidence) {
       if (link.id) claims.add(link.id);
       if (link.verified) verifiedIds.add(link.id);
       else diagnostics.push('Issue #' + issue.number + ': linked specification not verified in this workspace');
+    }
+    const titleMatch = /^\[([A-Za-z][A-Za-z0-9]*-\d+)\]/.exec(String(issue.title || ''));
+    const titleId = titleMatch && normalizeId(titleMatch[1]);
+    if (titleId && [...claims].every(id => id === titleId) && !links.some(link => !link.id)) {
+      claims.add(titleId);
+      verifiedIds.add(titleId);
+    } else if (titleId && ([...claims].some(id => id !== titleId) || links.some(link => !link.id))) {
+      claims.add(titleId);
     }
     const conflict = claims.size > 1 || links.some(link => !link.id);
     if (conflict) diagnostics.push('Issue #' + issue.number + ': conflicting stable IDs or specification paths');
@@ -273,9 +285,13 @@ function resolveIssueRows(issues, prs, folders, evidence) {
       byId.get(id).push(record);
     }
   }
+  const blockedIds = new Set();
   for (const [id, matches] of byId) if (matches.length > 1) {
     diagnostics.push(id + ': multiple Issues claim this stable ID');
-    for (const record of matches) record.conflict = true;
+    for (const record of matches) {
+      record.conflict = true;
+      blockedIds.add(id);
+    }
   }
   for (const record of records) {
     const matching = folders.filter(f => f.id === record.id);
@@ -290,6 +306,7 @@ function resolveIssueRows(issues, prs, folders, evidence) {
       diagnostics.push(record.id + ': local specification path mismatch or unverified');
       record.conflict = true;
     }
+    if (record.conflict) for (const id of record.claims) blockedIds.add(id);
   }
   const byNumber = new Map(records.map(r => [r.issue.number, r]));
   const uniqueRecord = id => {
@@ -341,7 +358,7 @@ function resolveIssueRows(issues, prs, folders, evidence) {
       title: String(issue.title || 'Issue #' + issue.number), url: issue.html_url, prs: linkedPrs,
       folder, artifact: artifact && artifact.relative };
   });
-  return { rows, diagnostics };
+  return { rows, diagnostics, blockedIds: [...blockedIds] };
 }
 
 function resolveLocalRows(folders, prs, evidence) {
@@ -370,12 +387,12 @@ async function computeRootStatus(root, execute = command) {
   const evidence = await checkoutEvidence(root, execute);
   const diagnostics = [];
   if (evidence.error) {
-    return { source: config.source, rows: config.source === 'local-docs' ? resolveLocalRows(folders, [], evidence) : [],
+    return { source: config.source, rows: ['local-docs', 'hybrid'].includes(config.source) ? resolveLocalRows(folders, [], evidence) : [],
       diagnostics: [evidence.error] };
   }
   if (evidence.branchError) diagnostics.push('Git branch: ' + evidence.branchError);
   const queries = [githubPages(evidence.repo, 'pulls?state=all', root, execute)];
-  if (config.source === 'github-issues') queries.push(githubPages(evidence.repo, 'issues?state=all', root, execute));
+  if (['github-issues', 'hybrid'].includes(config.source)) queries.push(githubPages(evidence.repo, 'issues?state=all', root, execute));
   const [prResult, issueResult] = await Promise.all(queries);
   if (!prResult.ok) diagnostics.push('PR evidence unavailable: ' + prResult.error);
   const prs = prResult.ok ? prResult.value : [];
@@ -392,9 +409,22 @@ async function computeRootStatus(root, execute = command) {
     return { source: 'unknown', rows: [], diagnostics: ['Workspace authority or branch changed during refresh; refresh again'] };
   }
   if (config.source === 'local-docs') return { source: config.source, repo: evidence.repo, rows: resolveLocalRows(folders, prs, evidence), diagnostics };
-  if (!issueResult.ok) return { source: config.source, repo: evidence.repo, rows: [], diagnostics: [...diagnostics, 'Issue evidence unavailable: ' + issueResult.error] };
+  if (config.source === 'hybrid' && (!prResult.ok || !issueResult.ok)) {
+    if (!issueResult.ok) diagnostics.push('Issue evidence unavailable: ' + issueResult.error);
+    return { source: config.source, repo: evidence.repo, rows: resolveLocalRows(folders, [], evidence), diagnostics };
+  }
+  if (!issueResult.ok) return {
+    source: config.source,
+    repo: evidence.repo,
+    rows: config.source === 'hybrid' ? resolveLocalRows(folders, [], evidence) : [],
+    diagnostics: [...diagnostics, 'Issue evidence unavailable: ' + issueResult.error],
+  };
   const result = resolveIssueRows(issueResult.value, prs, folders, { ...evidence, root });
-  return { source: config.source, repo: evidence.repo, rows: result.rows, diagnostics: [...diagnostics, ...result.diagnostics] };
+  const rows = config.source === 'hybrid'
+    ? [...result.rows, ...resolveLocalRows(folders.filter(folder =>
+      !result.rows.some(row => row.id === folder.id) && !result.blockedIds.includes(folder.id)), prs, evidence)]
+    : result.rows;
+  return { source: config.source, repo: evidence.repo, rows, diagnostics: [...diagnostics, ...result.diagnostics] };
 }
 
 function canonicalExistingPath(value) {
@@ -444,7 +474,7 @@ async function resolveReviewUri(target) {
   if (!requested) {
     requested = (await vscode.window.showInputBox({
       prompt: 'Workspace-relative Project Forge review artifact path',
-      placeHolder: 'docs/work-items/.../requirements.md',
+      placeHolder: '.project-forge/spec.md',
       ignoreFocusOut: true,
     })) || '';
   }
@@ -648,14 +678,28 @@ class WorkItemTree {
     if (element.type === 'row') {
       const { row, snapshot } = element;
       const children = [];
+      let linkedCandidate;
       if (row.url) children.push({ type: 'link', url: row.url, label: 'Open Issue #' + row.number, icon: 'issues' });
       if (row.artifact) {
-        const candidate = path.resolve(snapshot.root, row.artifact);
-        if (verifiedSpecification(snapshot.root, row.folder, row.artifact)) {
-          children.push({ type: 'artifact', root: snapshot.root, candidate, label: 'Open linked specification' });
+        linkedCandidate = verifiedSpecification(snapshot.root, row.folder, row.artifact);
+        if (linkedCandidate) {
+          children.push({ type: 'artifact', root: snapshot.root, candidate: linkedCandidate, label: 'Open linked specification' });
+        }
+      }
+      if (row.folder) {
+        for (const name of ['brief.md', 'README.md']) {
+          const relative = path.join('docs', 'work-items', row.folder.name, name);
+          const candidate = verifiedSpecification(snapshot.root, row.folder, relative);
+          if (candidate && candidate !== linkedCandidate) {
+            children.push({ type: 'artifact', root: snapshot.root, candidate, label: 'Open ' + name });
+          }
         }
       }
       for (const pr of row.prs || []) children.push({ type: 'link', url: pr.url, label: 'Open PR #' + pr.number, icon: 'git-pull-request' });
+      if (!['complete', 'closed'].includes(row.state)) {
+        const target = row.id || (row.number ? '#' + row.number : undefined);
+        if (target) children.push({ type: 'plan', target, label: 'Copy "/plan ' + target + '"' });
+      }
       return children;
     }
     return [];
@@ -692,6 +736,9 @@ class WorkItemTree {
     } else if (element.type === 'artifact') {
       item.iconPath = new vscode.ThemeIcon('file');
       item.command = { command: 'projectForge.openWorkItemArtifact', title: element.label, arguments: [element.root, element.candidate] };
+    } else if (element.type === 'plan') {
+      item.iconPath = new vscode.ThemeIcon('clippy');
+      item.command = { command: 'projectForge.copyPlanCommand', title: element.label, arguments: [element.target] };
     } else item.iconPath = new vscode.ThemeIcon('info');
     return item;
   }
@@ -701,9 +748,12 @@ class WorkItemTree {
   }
 
   hasArtifact(root, candidate) {
-    return this.snapshots.some(snapshot => snapshot.root === root && snapshot.rows.some(row =>
-      row.artifact && path.resolve(root, row.artifact) === candidate &&
-      verifiedSpecification(root, row.folder, row.artifact)));
+    return this.snapshots.some(snapshot => snapshot.root === root && snapshot.rows.some(row => {
+      if (row.artifact && verifiedSpecification(root, row.folder, row.artifact) === candidate) return true;
+      if (!row.folder) return false;
+      return ['brief.md', 'README.md'].some(name =>
+        verifiedSpecification(root, row.folder, path.join('docs', 'work-items', row.folder.name, name)) === candidate);
+    }));
   }
 
   dispose() { this._onDidChangeTreeData.dispose(); }
@@ -938,6 +988,15 @@ function activate(context, dependencies = {}) {
         catch { if (!tree.hasArtifact(root, candidate)) return; }
       }
       await vscode.commands.executeCommand('vscode.open', uri, { preview: true, preserveFocus: false });
+    }),
+    vscode.commands.registerCommand('projectForge.copyPlanCommand', async target => {
+      if (typeof target !== 'string' || !/^(?:[A-Za-z][A-Za-z0-9]*-\d+|#[1-9]\d*)$/.test(target)) return;
+      try {
+        await vscode.env.clipboard.writeText('/plan ' + target);
+        await vscode.window.showInformationMessage('Copied "/plan ' + target + '". Run it in an Architect session (Sol / Carbon / ChatGPT) when ready; no AI was invoked.');
+      } catch {
+        await vscode.window.showWarningMessage('Project Forge: Clipboard unavailable; no AI was invoked.');
+      }
     }),
   );
 

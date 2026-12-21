@@ -1,16 +1,14 @@
 # Project Forge Constitution
 
-Project Forge exists to help one owner and a small group of trusted Builders deliver working, recoverable software.
+Project Forge helps one owner and a small group of trusted Builders deliver working, recoverable software.
 
-1. **Purpose.** Personal and home development is the default; enterprise complexity is not.
-2. **Simplicity first.** Prefer the smallest solution that achieves the outcome. Every added component, abstraction, control or process must justify its existence.
-3. **Proportionate risk.** Accept reasonable residual risk. Protect credentials, privacy, persistent data, Builder isolation, trust and recovery; preserve public package integrity and Production safeguards.
-4. **Conventional technology.** Prefer established tools and adequate native provider capabilities over custom machinery.
-5. **Delivery first.** Nonessential platform work must not obstruct application development or deployment.
-6. **Cost awareness.** Minimize total human time, AI usage, CI execution, maintenance and operational cost.
-7. **Human authority.** Reserve human intervention for meaningful decisions, authorization, trust, consent and acceptance; agents handle authorized routine mechanics.
-8. **Burden of proof.** Justify added complexity, not the simpler option. When a control repeatedly obstructs delivery, reconsider its necessity and native alternatives before extending it.
+1. **Purpose:** Personal and home development is the default.
+2. **Simplicity:** Prefer conventional technology and the smallest solution that achieves the outcome. Deterministic code and tests outrank AI prose for repeatable behavior.
+3. **Proportionate risk:** Accept reasonable residual risk. Protect credentials, privacy, persistent data, ownership, trust and recovery; preserve public package integrity and Production safeguards.
+4. **Cost:** Bound always-loaded context and minimize human time, AI use, CI, maintenance and operations.
+5. **Human authority:** Reserve human action for material choices, consent, authorization, trust and acceptance. Separate planning decisions from execution; approval of a plan is not permission to exceed its scope.
+6. **Burden of proof:** Added complexity must address a concrete risk not adequately handled by an existing or native control. Reconsider controls that repeatedly obstruct delivery.
 
-These principles guide design and the reviewed evolution of subordinate Project Forge policies, skills and mechanisms. They do not override system/provider instructions, law, security, active authorization, immutable pinned contracts or still-binding protected requirements. Resolve conflicts through the owning policy and its existing review and authorization gates; never silently bypass a requirement.
+These principles guide design; they do not override active contracts, permissions, law, security, immutable inputs or protected requirements. Resolve conflicts through the owning policy and its existing gates; never silently bypass a requirement.
 
-Use existing planning and review to challenge material complexity: what concrete failure or threat does it prevent, what adequate native or existing control already covers it, and is its total cost justified? Prefer removal or consolidation where safe. This is not a new checklist, approval, runtime enforcement layer or instruction-loading requirement.
+Prefer safe removal or consolidation over new machinery. This Constitution adds no checklist, approval, runtime enforcement layer or mandatory instruction-loading step.

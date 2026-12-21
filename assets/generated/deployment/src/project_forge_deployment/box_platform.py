@@ -27,6 +27,7 @@ from .box_platform_assets import (
 from .box_platform_remote import REMOTE_SCRIPT
 from .errors import DeploymentKitError
 from .profiles import load_profile
+from .remote_auth_public import IP_PATTERN
 from .ssh import ssh_args, verify_access
 
 _BOOL_KEYS = {
@@ -55,6 +56,51 @@ _EXPECTED_KEYS = {
 }
 
 
+def _build_hybrid_reference_script() -> bytes:
+    core_source = Path(__file__).with_name("shared_gateway_core.py").read_text(encoding="utf-8")
+    hybrid_source = Path(__file__).with_name("hybrid_enrollment.py").read_text(encoding="utf-8")
+    bootstrap = f"""import sys
+import types
+
+package = types.ModuleType("project_forge_deployment")
+package.__path__ = []
+sys.modules["project_forge_deployment"] = package
+
+errors = types.ModuleType("project_forge_deployment.errors")
+class DeploymentKitError(Exception):
+    pass
+errors.DeploymentKitError = DeploymentKitError
+package.errors = errors
+sys.modules["project_forge_deployment.errors"] = errors
+
+assets = types.ModuleType("project_forge_deployment.box_platform_assets")
+assets.CADDY_CONTAINER = {CADDY_CONTAINER!r}
+assets.CADDY_IMAGE = {CADDY_IMAGE!r}
+assets.NETWORK_NAME = {NETWORK_NAME!r}
+package.box_platform_assets = assets
+sys.modules["project_forge_deployment.box_platform_assets"] = assets
+
+public = types.ModuleType("project_forge_deployment.remote_auth_public")
+public.IP_PATTERN = {IP_PATTERN!r}
+package.remote_auth_public = public
+sys.modules["project_forge_deployment.remote_auth_public"] = public
+
+core = types.ModuleType("project_forge_deployment.shared_gateway_core")
+core.__package__ = "project_forge_deployment"
+package.shared_gateway_core = core
+sys.modules["project_forge_deployment.shared_gateway_core"] = core
+exec(compile({core_source!r}, "<shared-gateway-core>", "exec"), core.__dict__)
+
+hybrid = types.ModuleType("project_forge_deployment.hybrid_enrollment")
+hybrid.__package__ = "project_forge_deployment"
+hybrid.__name__ = "__main__"
+package.hybrid_enrollment = hybrid
+sys.modules["project_forge_deployment.hybrid_enrollment"] = hybrid
+exec(compile({hybrid_source!r}, "<hybrid-enrollment>", "exec"), hybrid.__dict__)
+"""
+    return bootstrap.encode("utf-8")
+
+
 def build_remote_script() -> str:
     replacements = {
         "__PLATFORM_ROOT__": PLATFORM_ROOT,
@@ -64,12 +110,11 @@ def build_remote_script() -> str:
         "__SCHEMA_VERSION__": str(PLATFORM_SCHEMA_VERSION),
         "__PLATFORM_VERSION__": PLATFORM_VERSION,
         "__DISTRIBUTION__": PLATFORM_DISTRIBUTION,
-        "__COMPOSE_B64__": base64.b64encode(COMPOSE_YAML.encode()).decode("ascii"),
-        "__CADDYFILE_B64__": base64.b64encode(CADDYFILE.encode()).decode("ascii"),
-        "__PUBLISH_ALIAS_B64__": base64.b64encode(PUBLISH_ALIAS_SH.encode()).decode("ascii"),
-        "__AVAHI_SERVICE_B64__": base64.b64encode(AVAHI_SERVICE.encode()).decode("ascii"),
-        "__HYBRID_REFERENCE_B64__": base64.b64encode(
-            Path(__file__).with_name("hybrid_enrollment.py").read_bytes()).decode("ascii"),
+        "__COMPOSE_B64__": base64.b64encode(COMPOSE_YAML.encode("utf-8")).decode("ascii"),
+        "__CADDYFILE_B64__": base64.b64encode(CADDYFILE.encode("utf-8")).decode("ascii"),
+        "__PUBLISH_ALIAS_B64__": base64.b64encode(PUBLISH_ALIAS_SH.encode("utf-8")).decode("ascii"),
+        "__AVAHI_SERVICE_B64__": base64.b64encode(AVAHI_SERVICE.encode("utf-8")).decode("ascii"),
+        "__HYBRID_REFERENCE_B64__": base64.b64encode(_build_hybrid_reference_script()).decode("ascii"),
     }
     script = REMOTE_SCRIPT
     for placeholder, value in replacements.items():

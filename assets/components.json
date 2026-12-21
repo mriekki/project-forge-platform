@@ -1,7 +1,7 @@
 {
   "schemaVersion": 2,
   "package": "@mriekki/project-forge",
-  "version": "4.44.2",
+  "version": "4.45.0",
   "defaultProfile": "greenfield-project",
   "profiles": {
     "greenfield-project": {
@@ -67,8 +67,8 @@
   },
   "components": {
     "core": {
-      "revision": "5b32c47c306fecc5700b44b65617d6c17c8f4051",
-      "version": "4.5.1",
+      "revision": "c5ffe43592408c507f10bbf2c143fca42d5316b0",
+      "version": "4.6.0",
       "distribution": "greenfield-workspace",
       "descriptor": "assets/core/distribution.json",
       "sourceRoot": "assets/generated/core",
@@ -83,14 +83,14 @@
       }
     },
     "deployment": {
-      "revision": "fa8d4b2de173b62018f3b00de807615887aae651",
+      "revision": "c5ffe43592408c507f10bbf2c143fca42d5316b0",
       "distribution": "greenfield-project",
       "descriptor": "assets/deployment/distribution.json",
       "sourceRoot": "assets/generated/deployment",
       "canonicalDescriptor": "distributions/greenfield-project.json"
     },
     "authentication": {
-      "revision": "2b42ae35d855bf892a5db1a7341d00ee782695c6",
+      "revision": "c5ffe43592408c507f10bbf2c143fca42d5316b0",
       "distribution": "greenfield-project",
       "descriptor": "assets/authentication/distribution.json",
       "sourceRoot": "assets/generated/authentication",

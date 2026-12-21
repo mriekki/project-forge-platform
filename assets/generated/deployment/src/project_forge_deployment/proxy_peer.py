@@ -12,6 +12,7 @@ import json
 import re
 from typing import Any
 
+from . import shared_gateway_core as gateway_core
 from .box_platform_assets import CADDY_CONTAINER, CADDY_IMAGE, NETWORK_NAME
 from .errors import DeploymentKitError
 
@@ -25,15 +26,7 @@ _MAX_BYTES = 65536
 
 
 def _require_exact_ip(raw: Any) -> str:
-    if not isinstance(raw, str):
-        raise DeploymentKitError("Managed proxy address is not an IPv4 string.")
-    try:
-        address = ipaddress.IPv4Address(raw)
-    except ipaddress.AddressValueError as error:
-        raise DeploymentKitError("Managed proxy address is invalid.") from error
-    if not address.is_private or address.is_unspecified or address.is_loopback or address.is_multicast or address.is_link_local:
-        raise DeploymentKitError("Managed proxy address is not a suitable private-network peer.")
-    return str(address)
+    return gateway_core.validate_peer_ip(raw)
 
 
 def parse_peer_observation(stdout: str) -> dict[str, Any]:
@@ -98,14 +91,17 @@ def parse_peer_observation(stdout: str) -> dict[str, Any]:
             raise DeploymentKitError("Managed network member address is malformed.")
         if other_id != container_id and other_ip.split("/", 1)[0] == address:
             raise DeploymentKitError("Managed proxy address conflicts with another network member.")
+    identity = gateway_core.peer_identity(
+        container_name=CADDY_CONTAINER,
+        container_id=container_id,
+        image=CADDY_IMAGE,
+        network_name=NETWORK_NAME,
+        network_id=network_id,
+        peer_ip=address,
+    )
     return {
         "schemaVersion": _SCHEMA_VERSION,
-        "containerName": CADDY_CONTAINER,
-        "containerId": container_id,
-        "containerImage": CADDY_IMAGE,
-        "networkName": NETWORK_NAME,
-        "networkId": network_id,
-        "peerIp": address,
+        **identity,
         "verifiedBy": "read-only-docker-observation",
         "mutated": False,
     }

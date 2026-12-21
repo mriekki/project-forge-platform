@@ -42,6 +42,42 @@ Before configuring the reporter, optionally verify that a selected private file
 is compatible using probe with the same --project and --trace arguments as
 configure. Probe returns only sanitized coverage counts; it does not create a
 reporting store, retain observations, or prove the exporter is currently active.
+### One-shot private comparison
+
+On Linux with a verified native filesystem (ext4, XFS, Btrfs or tmpfs), use
+only dedicated, already-retained private VS Code
+Agent Host files that you are authorized to process in full:
+
+```sh
+python3 -B tools/project-forge-copilot-usage/usage.py compare-native \
+  --repository OWNER/REPOSITORY --trace /absolute/private/retained.jsonl \
+  --consent-nonselected
+```
+
+Repeat `--trace` for distinct files (up to 32, with combined limits of 1 GiB
+and 500,000 physical records, including replays and nonspan records). A single
+record may be at most 4 MiB; at most 250,000 unique normalized span and
+interaction identities are retained in memory. Over-limit input is refused,
+not truncated. Choose a smaller private retained file set if necessary;
+independent runs cannot be added safely when files or identities overlap.
+Insights/Watch use the same byte and physical record ceilings, with their
+existing diagnostic admission and output bounds.
+The flag explicitly consents to processing
+nonselected records in exactly those files for this invocation only. Use the
+command in your private local terminal; do not share the output. It prints only
+aggregate Selected Project, Other, and Unattributed chat counts, counters and
+coverage. It does not read/write the store or enable collection, and rejects
+files that change during the read. It recognizes the same supported native format as the ordinary reporter.
+
+Requests without proven repository attribution are still counted as
+Unattributed. An end overrun alone does not invalidate causal attribution.
+Identical observations are deduplicated; conflicting identities are refused.
+Each run recomputes over the selected files, so late evidence can change the
+result and rotation can reduce coverage. Chat counters exclude invocation
+aggregates; cache and reasoning are shown separately, never added to input
+and output. Missing is not zero. The comparison does not establish charges,
+credit savings, or complete capture.
+
 Configure the reporter separately, after verifying the native collection boundary.
 Use a developer-selected alias and exact GitHub repository identity for each
 approved Project (the same alias applies across its worktrees). Select only
@@ -275,8 +311,10 @@ changed earlier observations rebase the subtotal without inferring a crossing.
 Click the indicator or **Stop Usage Watch**; closing the editor or losing the
 trusted Project also stops monitoring. A bounded already-running read may
 finish but its result is discarded. No auto-start after restart, OS daemon,
-network or AI calls. Stop before manual Insights. Diagnostic cap: 64 MiB
-total and 250,000 records, 100 recent timeline rows and 50 session choices;
-ordinary reporting limits unchanged. Native metadata/capture and polling
+network or AI calls. Stop before manual Insights. Diagnostic cap: 1 GiB
+combined and 500,000 physical records (including replays and nonspan records),
+4 MiB per line, 250,000 normalized spans and retained interaction identities,
+100 recent timeline rows and 50 session choices. Over-limit input is refused, not truncated.
+Ordinary reporting limits unchanged. Native metadata/capture and polling
 behavior require installed-host acceptance. If a dimension is unavailable,
 use native diagnostics rather than enabling additional content capture.

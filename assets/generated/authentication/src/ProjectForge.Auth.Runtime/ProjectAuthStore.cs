@@ -10,6 +10,7 @@ using Microsoft.Data.Sqlite;
 // Contract tests exercise the offline transaction primitive without exposing
 // an operator command or recovery clearance entrypoint.
 [assembly: System.Runtime.CompilerServices.InternalsVisibleTo("ProjectForge.Auth.Runtime.ContractTests")]
+[assembly: System.Runtime.CompilerServices.InternalsVisibleTo("ProjectForge.Auth.HttpContractTests")]
 
 namespace ProjectForge.Auth.Runtime;
 
@@ -100,6 +101,7 @@ public sealed partial class ProjectAuthStore
     private readonly string? _localStoreId;
     private readonly string? _remoteScopeSha256;
     private readonly bool _allowProtectedLocal;
+    private readonly bool _allowEphemeralDevLoopback;
     internal const string ProtectedLocalPrefix = "auth-setup-v1:";
     internal const string ProtectedRemotePrefix = "auth-remote-setup-v1:";
     private readonly ProjectAuthApplicationPolicy? _applicationPolicy;
@@ -115,12 +117,13 @@ public sealed partial class ProjectAuthStore
 
     public ProjectAuthStore(string databasePath,
         ProjectAuthRecoveryAdmission? recovery = null)
-        : this(databasePath, recovery, null, false) { }
+        : this(RequireNonEphemeralDirectStore(databasePath), recovery, null, false) { }
 
     private ProjectAuthStore(string databasePath,
         ProjectAuthRecoveryAdmission? recovery, string? localStoreId, bool initializingLocal,
         ProjectAuthApplicationPolicy? applicationPolicy = null, bool allowProtectedLocal = false,
-        string? remoteScopeSha256 = null, ProjectAuthRecoveredAdmission? recovered = null)
+        string? remoteScopeSha256 = null, ProjectAuthRecoveredAdmission? recovered = null,
+        bool allowEphemeralDevLoopback = false)
     {
         if (string.IsNullOrWhiteSpace(databasePath))
             throw new ArgumentException("App-owned SQLite database path is required.");
@@ -137,6 +140,7 @@ public sealed partial class ProjectAuthStore
         _localStoreId = localStoreId;
         _remoteScopeSha256 = remoteScopeSha256;
         _allowProtectedLocal = allowProtectedLocal;
+        _allowEphemeralDevLoopback = allowEphemeralDevLoopback;
         _applicationPolicy = applicationPolicy;
         _connString = new SqliteConnectionStringBuilder
         {
@@ -209,6 +213,7 @@ public sealed partial class ProjectAuthStore
     {
         RequireLocalStoreId(storeId);
         RequireLocalPath(databasePath, mustExist: true);
+        RejectEphemeralDevLoopbackStore(databasePath);
         var store = new ProjectAuthStore(databasePath, null, storeId, false, allowProtectedLocal: allowProtectedLocal);
         using var db = store.OpenDatabase();
         return store;
@@ -220,6 +225,7 @@ public sealed partial class ProjectAuthStore
         ArgumentNullException.ThrowIfNull(scope);
         RequireLocalStoreId(scope.StoreId);
         RequireLocalPath(databasePath, mustExist: true);
+        RejectEphemeralDevLoopbackStore(databasePath);
         var store = new ProjectAuthStore(databasePath, null, scope.StoreId, false,
             allowProtectedLocal: true, remoteScopeSha256: scope.IdentitySha256);
         using var db = store.OpenDatabase();
@@ -230,6 +236,7 @@ public sealed partial class ProjectAuthStore
     public static ProjectAuthStore OpenWithApplicationPolicy(string databasePath,
         ProjectAuthApplicationPolicy policy, string? localStoreId = null)
     {
+        RejectEphemeralDevLoopbackStore(databasePath);
         ValidateApplicationPolicy(policy);
         if (localStoreId is not null)
         {
@@ -241,11 +248,285 @@ public sealed partial class ProjectAuthStore
         return store;
     }
 
+    private static void RejectEphemeralDevLoopbackStore(string databasePath)
+    {
+        if (string.IsNullOrWhiteSpace(databasePath) || !File.Exists(databasePath))
+            return;
+        databasePath = Path.GetFullPath(databasePath);
+
+        try
+        {
+            var options = new SqliteConnectionStringBuilder
+            {
+                DataSource = databasePath,
+                Mode = SqliteOpenMode.ReadOnly,
+                Pooling = false
+            };
+            using var db = new SqliteConnection(options.ToString());
+            db.Open();
+            using (var markerTable = Sql(db, null, """
+                SELECT COUNT(*) FROM main.sqlite_schema
+                WHERE type='table' AND name='pf_local_store_identity';
+                """))
+                if (Convert.ToInt32(markerTable.ExecuteScalar(), CultureInfo.InvariantCulture) == 0)
+                    return;
+
+            using var marker = Sql(db, null, """
+                SELECT EXISTS(
+                    SELECT 1 FROM main.pf_local_store_identity WHERE store_id=$marker);
+                """, ("$marker", ProjectAuthLocalDevLoopback.EphemeralStoreMarker));
+            if (marker.ExecuteScalar() is 1L)
+                throw new InvalidOperationException(
+                    "Ephemeral dev-loopback Auth databases cannot be opened by protected Auth stores.");
+        }
+        catch (Exception error) when (
+            error is SqliteException or IOException or UnauthorizedAccessException)
+        {
+            // The constructor's existing enrollment probe marks unreadable stores held.
+        }
+    }
+
+    private static string RequireNonEphemeralDirectStore(string databasePath)
+    {
+        RejectEphemeralDevLoopbackStore(databasePath);
+        return databasePath;
+    }
+
+    internal static ProjectAuthStore OpenOrCreateEphemeralDevLoopbackStore(
+        string databasePath, ProjectAuthApplicationPolicy? policy = null,
+        ProjectAuthApplicationSchemaProvisioner? provisionApplicationSchema = null,
+        Action<SqliteConnection, SqliteTransaction>? seedDevData = null)
+    {
+        if (policy is null)
+        {
+            if (provisionApplicationSchema is not null || seedDevData is not null)
+                throw new ArgumentException("Dev-loopback application seeding requires an application policy.");
+        }
+        else
+        {
+            ValidateApplicationPolicy(policy);
+            ArgumentNullException.ThrowIfNull(provisionApplicationSchema);
+        }
+
+        var exists = File.Exists(databasePath);
+        RequireLocalPath(databasePath, mustExist: exists);
+        ProjectAuthStore store;
+        if (exists)
+        {
+            store = new ProjectAuthStore(databasePath, null,
+                ProjectAuthLocalDevLoopback.EphemeralStoreMarker, false, policy,
+                allowProtectedLocal: true, allowEphemeralDevLoopback: true);
+        }
+        else
+        {
+            using (new FileStream(databasePath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            {
+                if (!OperatingSystem.IsWindows())
+                    File.SetUnixFileMode(databasePath, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+            }
+            var initializer = new ProjectAuthStore(databasePath, null, null, initializingLocal: true);
+            initializer.InitializeCore(ProjectAuthLocalDevLoopback.EphemeralStoreMarker);
+
+            var bootstrap = new ProjectAuthStore(databasePath, null,
+                ProjectAuthLocalDevLoopback.EphemeralStoreMarker, false, policy,
+                allowProtectedLocal: true, allowEphemeralDevLoopback: true);
+            if (policy is null)
+            {
+                SeedEphemeralDevLoopbackAccounts(bootstrap, includeBootstrapOnly: false);
+                store = bootstrap;
+            }
+            else
+            {
+                SeedEphemeralDevLoopbackAccounts(bootstrap, includeBootstrapOnly: true);
+                store = EnrollApplicationPolicyCore(
+                    databasePath, ProjectAuthLocalDevLoopback.EphemeralStoreMarker, policy,
+                    GoogleIssuer, "dev-loopback-admin", provisionApplicationSchema!,
+                    allowEphemeralDevLoopback: true,
+                    afterPolicyEnrollment: (db, tx) =>
+                    {
+                        SeedRemainingEphemeralDevLoopbackAccounts(db, tx);
+                        seedDevData?.Invoke(db, tx);
+                    });
+            }
+        }
+
+        store.ValidateServingPolicy();
+        ValidateEphemeralDevLoopbackStore(store, policy is not null);
+        return store;
+    }
+
+    private static void SeedEphemeralDevLoopbackAccounts(
+        ProjectAuthStore store, bool includeBootstrapOnly)
+    {
+        using var db = store.OpenDatabase();
+        using var tx = db.BeginTransaction(deferred: false);
+        if (includeBootstrapOnly)
+        {
+            InsertEphemeralDevLoopbackAccount(db, tx, "00000000000000000000000000000001",
+                "admin", isAdministrator: true, disabled: false, emailVerified: false);
+        }
+        else
+        {
+            InsertEphemeralDevLoopbackAccount(db, tx, "00000000000000000000000000000001",
+                "admin", isAdministrator: true, disabled: false, emailVerified: true);
+            InsertEphemeralDevLoopbackAccount(db, tx, "00000000000000000000000000000002",
+                "member", isAdministrator: false, disabled: false, emailVerified: true);
+            InsertEphemeralDevLoopbackAccount(db, tx, "00000000000000000000000000000003",
+                "revoked", isAdministrator: false, disabled: true, emailVerified: true);
+        }
+        tx.Commit();
+    }
+
+    private static void SeedRemainingEphemeralDevLoopbackAccounts(
+        SqliteConnection db, SqliteTransaction tx)
+    {
+        using (var verifyAdmin = Sql(db, tx, """
+            UPDATE main.accounts SET email_verified=1
+            WHERE id='00000000000000000000000000000001' AND is_admin=1 AND disabled=0;
+            """))
+            if (verifyAdmin.ExecuteNonQuery() != 1)
+                throw new InvalidOperationException("The dev-loopback bootstrap account is invalid.");
+        InsertEphemeralDevLoopbackAccount(db, tx, "00000000000000000000000000000002",
+            "member", isAdministrator: false, disabled: false, emailVerified: true);
+        InsertEphemeralDevLoopbackAccount(db, tx, "00000000000000000000000000000003",
+            "revoked", isAdministrator: false, disabled: true, emailVerified: true);
+    }
+
+    private static void InsertEphemeralDevLoopbackAccount(
+        SqliteConnection db, SqliteTransaction tx, string id, string name,
+        bool isAdministrator, bool disabled, bool emailVerified)
+    {
+        var email = name + "@dev-loopback.invalid";
+        using (var account = Sql(db, tx, """
+            INSERT INTO main.accounts
+                (id,email,normalized_email,email_verified,is_admin,disabled,created_utc)
+            VALUES($id,$email,$normalized,$verified,$admin,$disabled,$created);
+            """, ("$id", id), ("$email", email), ("$normalized", email.ToUpperInvariant()),
+            ("$verified", emailVerified ? 1 : 0), ("$admin", isAdministrator ? 1 : 0),
+            ("$disabled", disabled ? 1 : 0), ("$created", Utc(DateTimeOffset.UtcNow))))
+            account.ExecuteNonQuery();
+        using (var identity = Sql(db, tx, """
+            INSERT INTO main.external_identities(account_id,issuer,subject)
+            VALUES($id,$issuer,$subject);
+            """, ("$id", id), ("$issuer", GoogleIssuer), ("$subject", "dev-loopback-" + name)))
+            identity.ExecuteNonQuery();
+    }
+
+    private static void ValidateEphemeralDevLoopbackStore(ProjectAuthStore store, bool hasPolicy)
+    {
+        using var db = store.OpenDatabase(readOnly: true);
+        ValidateEphemeralDevLoopbackAuthRecords(db, null, hasPolicy);
+    }
+
+    private static void ValidateEphemeralDevLoopbackAuthRecords(
+        SqliteConnection db, SqliteTransaction? tx, bool hasPolicy)
+    {
+        using (var personaTable = Sql(db, tx, """
+            SELECT COUNT(*) FROM main.sqlite_schema WHERE name='dev_personas';
+            """))
+            if (Convert.ToInt32(personaTable.ExecuteScalar(), CultureInfo.InvariantCulture) != 0)
+                throw new InvalidOperationException("The legacy dev_personas schema is not supported.");
+        var expected = new List<string>
+        {
+            "index:ix_invites_created_by", "index:ix_invites_recipient", "index:ix_sessions_account",
+            "table:accounts", "table:external_identities", "table:invitations", "table:sessions",
+            "table:pf_local_store_identity"
+        };
+        if (hasPolicy) expected.Add("table:app_project_auth_policy");
+        expected.Sort(StringComparer.Ordinal);
+        using (var schema = Sql(db, tx, """
+            SELECT type || ':' || name FROM main.sqlite_schema
+            WHERE (name IN ('accounts','external_identities','invitations','sessions',
+                'pf_local_store_identity','app_project_auth_policy',
+                'ix_invites_created_by','ix_invites_recipient','ix_sessions_account')
+               OR tbl_name IN ('accounts','external_identities','invitations','sessions',
+                'pf_local_store_identity','app_project_auth_policy'))
+            AND name NOT GLOB 'sqlite_*'
+            ORDER BY type, name;
+            """))
+        using (var rows = schema.ExecuteReader())
+        {
+            var actual = new List<string>();
+            while (rows.Read()) actual.Add(rows.GetString(0));
+            if (!actual.SequenceEqual(expected, StringComparer.Ordinal))
+                throw new InvalidOperationException("The dev-loopback Auth schema inventory is unexpected.");
+        }
+        using (var version = Sql(db, tx, "PRAGMA main.user_version;"))
+            if (Convert.ToInt32(version.ExecuteScalar(), CultureInfo.InvariantCulture) != 1)
+                throw new InvalidOperationException("The dev-loopback Auth schema version is unexpected.");
+        using (var marker = Sql(db, tx, """
+            SELECT store_id FROM main.pf_local_store_identity WHERE singleton=1;
+            """))
+            if (marker.ExecuteScalar() as string != ProjectAuthLocalDevLoopback.EphemeralStoreMarker)
+                throw new InvalidOperationException("The dev-loopback Auth store marker is unexpected.");
+        using var accounts = Sql(db, tx, """
+            SELECT id,email,normalized_email,is_admin,disabled,email_verified
+            FROM main.accounts ORDER BY id;
+            """);
+        using var accountRows = accounts.ExecuteReader();
+        var expectedAccounts = new[]
+        {
+            ("00000000000000000000000000000001", "admin@dev-loopback.invalid", 1, 0, 1),
+            ("00000000000000000000000000000002", "member@dev-loopback.invalid", 0, 0, 1),
+            ("00000000000000000000000000000003", "revoked@dev-loopback.invalid", 0, 1, 1)
+        };
+        foreach (var expectedAccount in expectedAccounts)
+        {
+            if (!accountRows.Read() ||
+                accountRows.GetString(0) != expectedAccount.Item1 ||
+                accountRows.GetString(1) != expectedAccount.Item2 ||
+                accountRows.GetString(2) != expectedAccount.Item2.ToUpperInvariant() ||
+                accountRows.GetInt32(3) != expectedAccount.Item3 ||
+                accountRows.GetInt32(4) != expectedAccount.Item4 ||
+                accountRows.GetInt32(5) != expectedAccount.Item5)
+                throw new InvalidOperationException("The dev-loopback synthetic account inventory is unexpected.");
+        }
+        if (accountRows.Read())
+            throw new InvalidOperationException("The dev-loopback synthetic account inventory is unexpected.");
+        using (var identityCount = Sql(db, tx, "SELECT COUNT(*) FROM main.external_identities;"))
+            if (Convert.ToInt32(identityCount.ExecuteScalar(), CultureInfo.InvariantCulture) != 3)
+                throw new InvalidOperationException("The dev-loopback synthetic identity inventory is unexpected.");
+        using var identities = Sql(db, tx, """
+            SELECT COUNT(*) FROM main.external_identities
+            WHERE (account_id,issuer,subject) IN (
+                ('00000000000000000000000000000001',$issuer,'dev-loopback-admin'),
+                ('00000000000000000000000000000002',$issuer,'dev-loopback-member'),
+                ('00000000000000000000000000000003',$issuer,'dev-loopback-revoked'));
+            """, ("$issuer", GoogleIssuer));
+        if (Convert.ToInt32(identities.ExecuteScalar(), CultureInfo.InvariantCulture) != 3)
+            throw new InvalidOperationException("The dev-loopback synthetic identity inventory is unexpected.");
+    }
+
+    internal ProjectAuthSession CreateEphemeralDevLoopbackSession(
+        string accountId, DateTimeOffset now, bool revoked)
+    {
+        if (!_allowEphemeralDevLoopback ||
+            _localStoreId != ProjectAuthLocalDevLoopback.EphemeralStoreMarker)
+            throw new InvalidOperationException("Only the internal dev-loopback store can issue synthetic sessions.");
+        using var db = OpenDatabase();
+        using var tx = db.BeginTransaction(deferred: false);
+        RequireApplicationPolicy(db, tx);
+        if (AccountById(db, tx, accountId) is null)
+            throw new InvalidOperationException("Synthetic dev-loopback account is not registered.");
+        var session = IssueWithin(db, tx, accountId, now);
+        if (revoked)
+        {
+            using var revoke = Sql(db, tx, """
+                UPDATE main.sessions SET revoked_utc=$time WHERE token_hash=$token_hash;
+                """, ("$time", Utc(now)), ("$token_hash", Hash(session.Token)));
+            if (revoke.ExecuteNonQuery() != 1)
+                throw new InvalidOperationException("Synthetic dev-loopback session could not be revoked.");
+        }
+        tx.Commit();
+        return session;
+    }
+
     internal static ProjectAuthStore OpenRemoteWithApplicationPolicy(
         string databasePath, ProjectAuthRemoteScope scope, ProjectAuthApplicationPolicy policy,
         ProjectAuthRecoveredAdmission? recovered = null)
     {
         ArgumentNullException.ThrowIfNull(scope);
+        RejectEphemeralDevLoopbackStore(databasePath);
         ValidateApplicationPolicy(policy);
         RequireLocalStoreId(scope.StoreId);
         RequireLocalPath(databasePath, mustExist: true);
@@ -305,7 +586,8 @@ public sealed partial class ProjectAuthStore
         string databasePath, string? localStoreId, ProjectAuthApplicationPolicy policy,
         string administratorIssuer, string administratorSubject,
         ProjectAuthApplicationSchemaProvisioner provisionApplicationSchema,
-        string? remoteScopeSha256 = null)
+        string? remoteScopeSha256 = null, bool allowEphemeralDevLoopback = false,
+        Action<SqliteConnection, SqliteTransaction>? afterPolicyEnrollment = null)
     {
         ValidateApplicationPolicy(policy);
         ArgumentNullException.ThrowIfNull(provisionApplicationSchema);
@@ -314,7 +596,8 @@ public sealed partial class ProjectAuthStore
             throw new ArgumentException("The exact bootstrapped Google administrator identity is required.");
 
         var store = new ProjectAuthStore(databasePath, null, localStoreId, false, policy,
-            allowProtectedLocal: true, remoteScopeSha256: remoteScopeSha256);
+            allowProtectedLocal: true, remoteScopeSha256: remoteScopeSha256,
+            allowEphemeralDevLoopback: allowEphemeralDevLoopback);
         using var db = store.OpenDatabase();
         using var tx = db.BeginTransaction(deferred: false);
         store.RefuseRecoveryMirror(db, tx);
@@ -362,6 +645,13 @@ public sealed partial class ProjectAuthStore
             ("$version", policy.Version)))
             marker.ExecuteNonQuery();
         store.RequireApplicationPolicy(db, tx);
+        afterPolicyEnrollment?.Invoke(db, tx);
+        if (allowEphemeralDevLoopback)
+        {
+            store.RequireExistingLocalSchema(db, tx);
+            store.RequireApplicationPolicy(db, tx);
+            ValidateEphemeralDevLoopbackAuthRecords(db, tx, hasPolicy: true);
+        }
         tx.Commit();
         return store;
     }

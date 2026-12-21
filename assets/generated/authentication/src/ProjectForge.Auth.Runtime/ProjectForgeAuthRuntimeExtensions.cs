@@ -469,14 +469,16 @@ public static class ProjectForgeAuthRuntimeExtensions
                                 }
                             }
                             context.HandleResponse();
-                            context.Response.Redirect(captured ? "/local-admin" : "/?auth=unavailable");
+                            context.Response.Redirect(captured
+                                ? "/local-admin"
+                                : captureOnly ? "/local-admin" : "/?auth=unavailable");
                             return Task.CompletedTask;
                         }
                         if (context.HttpContext.RequestServices.GetService<LocalCaptureAdmission>() is not null ||
                             context.HttpContext.RequestServices.GetService<RemoteCaptureAdmission>() is not null)
                         {
                             context.HandleResponse();
-                            context.Response.Redirect("/?auth=unavailable");
+                            context.Response.Redirect(captureOnly ? "/local-admin" : "/?auth=unavailable");
                             return Task.CompletedTask;
                         }
                         string? invitation = null;
@@ -527,7 +529,7 @@ public static class ProjectForgeAuthRuntimeExtensions
                     OnRemoteFailure = context =>
                     {
                         context.HandleResponse();
-                        context.Response.Redirect("/?auth=unavailable");
+                        context.Response.Redirect(captureOnly ? "/local-admin" : "/?auth=unavailable");
                         return Task.CompletedTask;
                     },
                     OnRedirectToIdentityProvider = context =>
@@ -675,7 +677,15 @@ public static class ProjectForgeAuthRuntimeExtensions
     }
 
     public static IEndpointRouteBuilder MapProjectForgeAuth(
-        this IEndpointRouteBuilder endpoints)
+        this IEndpointRouteBuilder endpoints) =>
+        MapProjectForgeAuthCore(endpoints, devLoopback: false);
+
+    internal static IEndpointRouteBuilder MapProjectForgeAuthForDevLoopback(
+        this IEndpointRouteBuilder endpoints) =>
+        MapProjectForgeAuthCore(endpoints, devLoopback: true);
+
+    private static IEndpointRouteBuilder MapProjectForgeAuthCore(
+        IEndpointRouteBuilder endpoints, bool devLoopback)
     {
         var capture = endpoints.ServiceProvider.GetService<LocalCaptureAdmission>() is not null ||
             endpoints.ServiceProvider.GetService<RemoteCaptureAdmission>() is not null;
@@ -687,7 +697,7 @@ public static class ProjectForgeAuthRuntimeExtensions
                 ? Results.Ok(new { status = "healthy" })
                 : Results.StatusCode(StatusCodes.Status503ServiceUnavailable));
 
-        if (!capture) endpoints.MapGet("/api/auth/google", (HttpContext http) =>
+        if (!capture && !devLoopback) endpoints.MapGet("/api/auth/google", (HttpContext http) =>
         {
             if (!http.Request.IsHttps) return Results.BadRequest();
             return Results.Challenge(new AuthenticationProperties
@@ -751,7 +761,7 @@ public static class ProjectForgeAuthRuntimeExtensions
 
         // Form POST is an actual browser navigation; invitation token lives
         // inside DataProtection-protected OIDC state rather than a query URL.
-        endpoints.MapPost("/api/auth/google/invite", async Task<IResult> (
+        if (!devLoopback) endpoints.MapPost("/api/auth/google/invite", async Task<IResult> (
             HttpContext http, IAntiforgery antiforgery) =>
         {
             if (!await CsrfOk(http, antiforgery) ||

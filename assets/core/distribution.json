@@ -24,24 +24,8 @@
       "destination": ".github/instructions/project-forge-workflow.instructions.md"
     },
     {
-      "source": "core/instructions/project-forge-local-development.instructions.md",
-      "destination": ".github/instructions/project-forge-local-development.instructions.md"
-    },
-    {
       "source": "core/instructions/project-forge-docs.instructions.md",
       "destination": ".github/instructions/project-forge-docs.instructions.md"
-    },
-    {
-      "source": "core/skills/define-feature/SKILL.md",
-      "destination": ".github/skills/define-feature/SKILL.md"
-    },
-    {
-      "source": "core/skills/grill-me/SKILL.md",
-      "destination": ".github/skills/grill-me/SKILL.md"
-    },
-    {
-      "source": "core/skills/refine-requirements/SKILL.md",
-      "destination": ".github/skills/refine-requirements/SKILL.md"
     },
     {
       "source": "core/skills/start-work/SKILL.md",
@@ -52,56 +36,16 @@
       "destination": ".github/skills/setup/SKILL.md"
     },
     {
-      "source": "core/skills/build/SKILL.md",
-      "destination": ".github/skills/build/SKILL.md"
-    },
-    {
-      "source": "core/skills/run/SKILL.md",
-      "destination": ".github/skills/run/SKILL.md"
-    },
-    {
-      "source": "core/skills/export-requirements/SKILL.md",
-      "destination": ".github/skills/export-requirements/SKILL.md"
-    },
-    {
-      "source": "core/skills/replatform/SKILL.md",
-      "destination": ".github/skills/replatform/SKILL.md"
-    },
-    {
       "source": "core/skills/progress/SKILL.md",
       "destination": ".github/skills/progress/SKILL.md"
-    },
-    {
-      "source": "core/skills/next-step/SKILL.md",
-      "destination": ".github/skills/next-step/SKILL.md"
     },
     {
       "source": "core/skills/deliver/SKILL.md",
       "destination": ".github/skills/deliver/SKILL.md"
     },
     {
-      "source": "core/skills/work-item-status/SKILL.md",
-      "destination": ".github/skills/work-item-status/SKILL.md"
-    },
-    {
-      "source": "core/skills/cleanup-branches/SKILL.md",
-      "destination": ".github/skills/cleanup-branches/SKILL.md"
-    },
-    {
-      "source": "core/skills/pull-latest/SKILL.md",
-      "destination": ".github/skills/pull-latest/SKILL.md"
-    },
-    {
       "source": "core/skills/project-forge-update/SKILL.md",
       "destination": ".github/skills/project-forge-update/SKILL.md"
-    },
-    {
-      "source": "core/skills/upstream-fix/SKILL.md",
-      "destination": ".github/skills/upstream-fix/SKILL.md"
-    },
-    {
-      "source": "core/skills/wait-what/SKILL.md",
-      "destination": ".github/skills/wait-what/SKILL.md"
     },
     {
       "source": "core/skills/deployment-readiness/SKILL.md",
@@ -120,18 +64,6 @@
       "destination": ".github/skills/coach/SKILL.md"
     },
     {
-      "source": "core/skills/db-lab/SKILL.md",
-      "destination": ".github/skills/db-lab/SKILL.md"
-    },
-    {
-      "source": "core/skills/system-lab/SKILL.md",
-      "destination": ".github/skills/system-lab/SKILL.md"
-    },
-    {
-      "source": "core/skills/docs/SKILL.md",
-      "destination": ".github/skills/docs/SKILL.md"
-    },
-    {
       "source": "core/skills/code-walkthrough/SKILL.md",
       "destination": ".github/skills/code-walkthrough/SKILL.md"
     },
@@ -140,68 +72,12 @@
       "destination": ".github/skills/learning-review/SKILL.md"
     },
     {
-      "source": "core/process/WORK_ITEM_MODEL.md",
-      "destination": "docs/process/WORK_ITEM_MODEL.md"
-    },
-    {
-      "source": "core/process/PR_WORKFLOW.md",
-      "destination": "docs/process/PR_WORKFLOW.md"
-    },
-    {
-      "source": "core/process/DEPLOYMENT_ENABLEMENT.md",
-      "destination": "docs/process/DEPLOYMENT_ENABLEMENT.md"
-    },
-    {
       "source": "core/process/CONSTITUTION.md",
       "destination": "docs/project-forge/CONSTITUTION.md"
     },
     {
-      "source": "core/process/HUMAN_GATES.md",
-      "destination": "docs/process/HUMAN_IN_LOOP_GATES.md"
-    },
-    {
-      "source": "core/process/GUIDED_NEXT_STEPS.md",
-      "destination": "docs/process/GUIDED_NEXT_STEPS.md"
-    },
-    {
-      "source": "core/process/INTERACTIVE_SESSION_GUIDE.md",
-      "destination": "docs/process/INTERACTIVE_SESSION_GUIDE.md"
-    },
-    {
-      "source": "core/process/COACHING_GUIDE.md",
-      "destination": "docs/process/COACHING_GUIDE.md"
-    },
-    {
-      "source": "core/process/DATABASE_LEARNING_WORKBENCH.md",
-      "destination": "docs/process/DATABASE_LEARNING_WORKBENCH.md"
-    },
-    {
-      "source": "core/process/SYSTEM_DESIGN_LEARNING_WORKBENCH.md",
-      "destination": "docs/process/SYSTEM_DESIGN_LEARNING_WORKBENCH.md"
-    },
-    {
-      "source": "core/process/PROJECT_DOCUMENTATION_FRAMEWORK.md",
-      "destination": "docs/process/PROJECT_DOCUMENTATION_FRAMEWORK.md"
-    },
-    {
       "source": "core/process/PROJECT_FORGE_ENGINEERING_GUIDE.md",
       "destination": "docs/project-forge/PROJECT_FORGE_ENGINEERING_GUIDE.md"
-    },
-    {
-      "source": "core/process/SETUP_ACCEPTANCE_CHECKLIST.md",
-      "destination": "docs/process/SETUP_ACCEPTANCE_CHECKLIST.md"
-    },
-    {
-      "source": "core/process/OPERATION_JOURNAL.md",
-      "destination": "docs/process/OPERATION_JOURNAL.md"
-    },
-    {
-      "source": "core/process/PROJECT_REQUIREMENTS_EXPORT.md",
-      "destination": "docs/process/PROJECT_REQUIREMENTS_EXPORT.md"
-    },
-    {
-      "source": "core/process/APPLICATION_VERSIONING.md",
-      "destination": "docs/process/APPLICATION_VERSIONING.md"
     },
     {
       "source": "core/process/LOCAL_DEVELOPMENT_COMMANDS.md",
@@ -308,26 +184,6 @@
       "destination": "tools/project-forge-core/requirements-issue-snapshot.py"
     },
     {
-      "source": "core/skills/web-guidance/SKILL.md",
-      "destination": ".github/skills/web-guidance/SKILL.md"
-    },
-    {
-      "source": "core/skills/ux-review/SKILL.md",
-      "destination": ".github/skills/ux-review/SKILL.md"
-    },
-    {
-      "source": "core/skills/review-user-feedback/SKILL.md",
-      "destination": ".github/skills/review-user-feedback/SKILL.md"
-    },
-    {
-      "source": "core/process/ENGINEERING_BACKLOG.md",
-      "destination": "docs/process/ENGINEERING_BACKLOG.md"
-    },
-    {
-      "source": "core/skills/manage-backlog/SKILL.md",
-      "destination": ".github/skills/manage-backlog/SKILL.md"
-    },
-    {
       "source": "core/skills/brainstorm/SKILL.md",
       "destination": ".github/skills/brainstorm/SKILL.md"
     },
@@ -340,28 +196,12 @@
       "destination": "tools/project-forge-setup/maintenance.py"
     },
     {
-      "source": "core/process/WORKSTATION_MAINTENANCE.md",
-      "destination": "docs/process/WORKSTATION_MAINTENANCE.md"
-    },
-    {
-      "source": "core/skills/define-feature/SKILL.md",
-      "destination": ".agents/skills/define-feature/SKILL.md"
-    },
-    {
       "source": "core/codex/explicit-only.openai.yaml",
       "destination": ".agents/skills/define-feature/agents/openai.yaml"
     },
     {
-      "source": "core/skills/grill-me/SKILL.md",
-      "destination": ".agents/skills/grill-me/SKILL.md"
-    },
-    {
       "source": "core/codex/explicit-only.openai.yaml",
       "destination": ".agents/skills/grill-me/agents/openai.yaml"
-    },
-    {
-      "source": "core/skills/refine-requirements/SKILL.md",
-      "destination": ".agents/skills/refine-requirements/SKILL.md"
     },
     {
       "source": "core/codex/explicit-only.openai.yaml",
@@ -384,32 +224,16 @@
       "destination": ".agents/skills/setup/agents/openai.yaml"
     },
     {
-      "source": "core/skills/build/SKILL.md",
-      "destination": ".agents/skills/build/SKILL.md"
-    },
-    {
       "source": "core/codex/explicit-only.openai.yaml",
       "destination": ".agents/skills/build/agents/openai.yaml"
-    },
-    {
-      "source": "core/skills/run/SKILL.md",
-      "destination": ".agents/skills/run/SKILL.md"
     },
     {
       "source": "core/codex/explicit-only.openai.yaml",
       "destination": ".agents/skills/run/agents/openai.yaml"
     },
     {
-      "source": "core/skills/export-requirements/SKILL.md",
-      "destination": ".agents/skills/export-requirements/SKILL.md"
-    },
-    {
       "source": "core/codex/explicit-only.openai.yaml",
       "destination": ".agents/skills/export-requirements/agents/openai.yaml"
-    },
-    {
-      "source": "core/skills/replatform/SKILL.md",
-      "destination": ".agents/skills/replatform/SKILL.md"
     },
     {
       "source": "core/codex/explicit-only.openai.yaml",
@@ -424,10 +248,6 @@
       "destination": ".agents/skills/progress/agents/openai.yaml"
     },
     {
-      "source": "core/skills/next-step/SKILL.md",
-      "destination": ".agents/skills/next-step/SKILL.md"
-    },
-    {
       "source": "core/codex/explicit-only.openai.yaml",
       "destination": ".agents/skills/next-step/agents/openai.yaml"
     },
@@ -440,24 +260,12 @@
       "destination": ".agents/skills/deliver/agents/openai.yaml"
     },
     {
-      "source": "core/skills/work-item-status/SKILL.md",
-      "destination": ".agents/skills/work-item-status/SKILL.md"
-    },
-    {
       "source": "core/codex/explicit-only.openai.yaml",
       "destination": ".agents/skills/work-item-status/agents/openai.yaml"
     },
     {
-      "source": "core/skills/cleanup-branches/SKILL.md",
-      "destination": ".agents/skills/cleanup-branches/SKILL.md"
-    },
-    {
       "source": "core/codex/explicit-only.openai.yaml",
       "destination": ".agents/skills/cleanup-branches/agents/openai.yaml"
-    },
-    {
-      "source": "core/skills/pull-latest/SKILL.md",
-      "destination": ".agents/skills/pull-latest/SKILL.md"
     },
     {
       "source": "core/codex/explicit-only.openai.yaml",
@@ -472,16 +280,8 @@
       "destination": ".agents/skills/project-forge-update/agents/openai.yaml"
     },
     {
-      "source": "core/skills/upstream-fix/SKILL.md",
-      "destination": ".agents/skills/upstream-fix/SKILL.md"
-    },
-    {
       "source": "core/codex/explicit-only.openai.yaml",
       "destination": ".agents/skills/upstream-fix/agents/openai.yaml"
-    },
-    {
-      "source": "core/skills/wait-what/SKILL.md",
-      "destination": ".agents/skills/wait-what/SKILL.md"
     },
     {
       "source": "core/codex/explicit-only.openai.yaml",
@@ -520,24 +320,12 @@
       "destination": ".agents/skills/coach/agents/openai.yaml"
     },
     {
-      "source": "core/skills/db-lab/SKILL.md",
-      "destination": ".agents/skills/db-lab/SKILL.md"
-    },
-    {
       "source": "core/codex/explicit-only.openai.yaml",
       "destination": ".agents/skills/db-lab/agents/openai.yaml"
     },
     {
-      "source": "core/skills/system-lab/SKILL.md",
-      "destination": ".agents/skills/system-lab/SKILL.md"
-    },
-    {
       "source": "core/codex/explicit-only.openai.yaml",
       "destination": ".agents/skills/system-lab/agents/openai.yaml"
-    },
-    {
-      "source": "core/skills/docs/SKILL.md",
-      "destination": ".agents/skills/docs/SKILL.md"
     },
     {
       "source": "core/codex/explicit-only.openai.yaml",
@@ -560,28 +348,12 @@
       "destination": ".agents/skills/learning-review/agents/openai.yaml"
     },
     {
-      "source": "core/skills/web-guidance/SKILL.md",
-      "destination": ".agents/skills/web-guidance/SKILL.md"
-    },
-    {
-      "source": "core/skills/ux-review/SKILL.md",
-      "destination": ".agents/skills/ux-review/SKILL.md"
-    },
-    {
       "source": "core/codex/explicit-only.openai.yaml",
       "destination": ".agents/skills/ux-review/agents/openai.yaml"
     },
     {
-      "source": "core/skills/review-user-feedback/SKILL.md",
-      "destination": ".agents/skills/review-user-feedback/SKILL.md"
-    },
-    {
       "source": "core/codex/explicit-only.openai.yaml",
       "destination": ".agents/skills/review-user-feedback/agents/openai.yaml"
-    },
-    {
-      "source": "core/skills/manage-backlog/SKILL.md",
-      "destination": ".agents/skills/manage-backlog/SKILL.md"
     },
     {
       "source": "core/codex/explicit-only.openai.yaml",
@@ -602,14 +374,6 @@
     {
       "source": "core/codex/explicit-only.openai.yaml",
       "destination": ".agents/skills/reviewer/agents/openai.yaml"
-    },
-    {
-      "source": "core/process/CODEX_EXECUTION_SURFACE.md",
-      "destination": "docs/project-forge/CODEX_EXECUTION_SURFACE.md"
-    },
-    {
-      "source": "core/process/CHANGE_AWARE_CI_GUIDANCE.md",
-      "destination": "docs/process/CHANGE_AWARE_CI_GUIDANCE.md"
     },
     {
       "source": "tools/copilot_usage/reporting.py",
@@ -666,6 +430,139 @@
     {
       "source": "tools/branding/README.md",
       "destination": "tools/project-forge-branding/README.md"
+    },
+    {
+      "source": "core/WORKFLOW.md",
+      "destination": "WORKFLOW.md"
+    },
+    {
+      "source": "core/config/ai-model-tiers.json",
+      "destination": ".github/ai-model-tiers.json"
+    },
+    {
+      "source": "tools/package/forge_cli.py",
+      "destination": "tools/project-forge-core/forge_cli.py"
+    },
+    {
+      "source": "core/skills/design/SKILL.md",
+      "destination": ".github/skills/design/SKILL.md"
+    },
+    {
+      "source": "core/skills/design/SKILL.md",
+      "destination": ".agents/skills/design/SKILL.md"
+    },
+    {
+      "source": "core/codex/explicit-only.openai.yaml",
+      "destination": ".agents/skills/design/agents/openai.yaml"
+    },
+    {
+      "source": "core/skills/plan/SKILL.md",
+      "destination": ".github/skills/plan/SKILL.md"
+    },
+    {
+      "source": "core/skills/plan/SKILL.md",
+      "destination": ".agents/skills/plan/SKILL.md"
+    },
+    {
+      "source": "core/codex/explicit-only.openai.yaml",
+      "destination": ".agents/skills/plan/agents/openai.yaml"
+    },
+    {
+      "source": "core/skills/exec/SKILL.md",
+      "destination": ".github/skills/exec/SKILL.md"
+    },
+    {
+      "source": "core/skills/exec/SKILL.md",
+      "destination": ".agents/skills/exec/SKILL.md"
+    },
+    {
+      "source": "core/codex/explicit-only.openai.yaml",
+      "destination": ".agents/skills/exec/agents/openai.yaml"
+    },
+    {
+      "source": "core/skills/review/SKILL.md",
+      "destination": ".github/skills/review/SKILL.md"
+    },
+    {
+      "source": "core/skills/review/SKILL.md",
+      "destination": ".agents/skills/review/SKILL.md"
+    },
+    {
+      "source": "core/codex/explicit-only.openai.yaml",
+      "destination": ".agents/skills/review/agents/openai.yaml"
+    },
+    {
+      "source": "core/skills/learn/SKILL.md",
+      "destination": ".github/skills/learn/SKILL.md"
+    },
+    {
+      "source": "core/skills/learn/SKILL.md",
+      "destination": ".agents/skills/learn/SKILL.md"
+    },
+    {
+      "source": "core/codex/explicit-only.openai.yaml",
+      "destination": ".agents/skills/learn/agents/openai.yaml"
     }
+  ],
+  "retiredPaths": [
+    ".agents/skills/build/SKILL.md",
+    ".agents/skills/cleanup-branches/SKILL.md",
+    ".agents/skills/db-lab/SKILL.md",
+    ".agents/skills/define-feature/SKILL.md",
+    ".agents/skills/docs/SKILL.md",
+    ".agents/skills/export-requirements/SKILL.md",
+    ".agents/skills/grill-me/SKILL.md",
+    ".agents/skills/manage-backlog/SKILL.md",
+    ".agents/skills/next-step/SKILL.md",
+    ".agents/skills/pull-latest/SKILL.md",
+    ".agents/skills/refine-requirements/SKILL.md",
+    ".agents/skills/replatform/SKILL.md",
+    ".agents/skills/review-user-feedback/SKILL.md",
+    ".agents/skills/run/SKILL.md",
+    ".agents/skills/system-lab/SKILL.md",
+    ".agents/skills/upstream-fix/SKILL.md",
+    ".agents/skills/ux-review/SKILL.md",
+    ".agents/skills/wait-what/SKILL.md",
+    ".agents/skills/web-guidance/SKILL.md",
+    ".agents/skills/work-item-status/SKILL.md",
+    ".github/instructions/project-forge-local-development.instructions.md",
+    ".github/skills/build/SKILL.md",
+    ".github/skills/cleanup-branches/SKILL.md",
+    ".github/skills/db-lab/SKILL.md",
+    ".github/skills/define-feature/SKILL.md",
+    ".github/skills/docs/SKILL.md",
+    ".github/skills/export-requirements/SKILL.md",
+    ".github/skills/grill-me/SKILL.md",
+    ".github/skills/manage-backlog/SKILL.md",
+    ".github/skills/next-step/SKILL.md",
+    ".github/skills/pull-latest/SKILL.md",
+    ".github/skills/refine-requirements/SKILL.md",
+    ".github/skills/replatform/SKILL.md",
+    ".github/skills/review-user-feedback/SKILL.md",
+    ".github/skills/run/SKILL.md",
+    ".github/skills/system-lab/SKILL.md",
+    ".github/skills/upstream-fix/SKILL.md",
+    ".github/skills/ux-review/SKILL.md",
+    ".github/skills/wait-what/SKILL.md",
+    ".github/skills/web-guidance/SKILL.md",
+    ".github/skills/work-item-status/SKILL.md",
+    "docs/process/APPLICATION_VERSIONING.md",
+    "docs/process/CHANGE_AWARE_CI_GUIDANCE.md",
+    "docs/process/COACHING_GUIDE.md",
+    "docs/process/DATABASE_LEARNING_WORKBENCH.md",
+    "docs/process/DEPLOYMENT_ENABLEMENT.md",
+    "docs/process/ENGINEERING_BACKLOG.md",
+    "docs/process/GUIDED_NEXT_STEPS.md",
+    "docs/process/HUMAN_IN_LOOP_GATES.md",
+    "docs/process/INTERACTIVE_SESSION_GUIDE.md",
+    "docs/process/OPERATION_JOURNAL.md",
+    "docs/process/PROJECT_DOCUMENTATION_FRAMEWORK.md",
+    "docs/process/PROJECT_REQUIREMENTS_EXPORT.md",
+    "docs/process/PR_WORKFLOW.md",
+    "docs/process/SETUP_ACCEPTANCE_CHECKLIST.md",
+    "docs/process/SYSTEM_DESIGN_LEARNING_WORKBENCH.md",
+    "docs/process/WORKSTATION_MAINTENANCE.md",
+    "docs/process/WORK_ITEM_MODEL.md",
+    "docs/project-forge/CODEX_EXECUTION_SURFACE.md"
   ]
 }

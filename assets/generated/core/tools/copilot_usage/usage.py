@@ -11,12 +11,13 @@ import sqlite3
 import stat
 import sys
 import tempfile
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from billing import parse_personal_ai_usage_csv
-from native import read_native_files, repository_identity
+from native import (MAX_COMPARISON_BYTES, MAX_DIAGNOSTIC_BYTES, compare_chat_usage,
+                    read_native_files, repository_identity)
 from reporting import MAX_BYTES, SOURCE, UsageError, _day, _label, decode_snapshot, encode_snapshot, household_report, diagnostic_insights
 from store import UsageStore, _private
 
@@ -29,13 +30,8 @@ def default_directory() -> Path:
     return Path.home() / ".project-forge" / "copilot-usage"
 
 
-def setup_source(args: argparse.Namespace) -> dict:
-    """Inspect exactly one consented POSIX path, or prepare a private host path.
-
-    No exporter/settings/store writes; only explicit --prepare may create the
-    dedicated raw-file directory and an empty file, never replace existing data.
-    Return path/identity to the calling local setup UI, not a diagnostic log.
-    """
+@contextmanager
+def source_directory(args: argparse.Namespace):
     if os.name != "posix" or not hasattr(os, "O_NOFOLLOW"):
         raise UsageError("Automatic private export preparation requires a supported POSIX host")
     if args.prepare:
@@ -94,18 +90,84 @@ def setup_source(args: argparse.Namespace) -> dict:
                 pass
             else:
                 os.close(raw)
+        yield fd, target
+    finally:
+        os.close(fd)
+
+
+def private_source_stat(info):
+    if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077
+            or info.st_nlink != 1 or not info.st_mode & stat.S_IRUSR):
+        raise UsageError("Native export must be an owner-private regular file without links")
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def setup_source(args: argparse.Namespace) -> dict:
+    """Inspect one consented POSIX path; only explicit --prepare can write."""
+    with source_directory(args) as (fd, target):
         try:
             info = os.stat(target.name, dir_fd=fd, follow_symlinks=False)
         except FileNotFoundError:
             return {"state": "waiting-for-file", "path": str(target), "identity": None}
-        if (not stat.S_ISREG(info.st_mode) or info.st_uid != uid or info.st_mode & 0o077
-                or info.st_nlink != 1 or not info.st_mode & stat.S_IRUSR):
-            raise UsageError("Native export must be an owner-private regular file without links")
+        private_source_stat(info)
         identity = hashlib.sha256(f"{info.st_dev}:{info.st_ino}".encode()).hexdigest()
         return {"state": "present" if info.st_size else "empty", "path": str(target),
                 "identity": identity}
-    finally:
-        os.close(fd)
+
+
+def compare_native(args: argparse.Namespace) -> dict:
+    if not args.consent_nonselected:
+        raise UsageError("Explicit consent is required for nonselected records in the selected files")
+    selected = repository_identity(args.repository)
+    if selected is None:
+        raise UsageError("Select a valid Project repository identity")
+    if not 1 <= len(args.trace) <= 32:
+        raise UsageError("Select between 1 and 32 dedicated retained files")
+    required_flags = ("O_NOFOLLOW", "O_DIRECTORY", "O_NONBLOCK", "O_NOATIME")
+    if (sys.platform != "linux" or not all(hasattr(os, flag) for flag in required_flags)
+            or os.open not in os.supports_dir_fd or os.stat not in os.supports_dir_fd
+            or os.stat not in os.supports_follow_symlinks):
+        raise UsageError("Private native comparison requires a supported Linux filesystem")
+    mounts = {}
+    with open("/proc/self/mountinfo", encoding="utf-8", errors="surrogateescape") as stream:
+        for line in stream:
+            left, sep, right = line.partition(" - ")
+            if sep:
+                mounts[left.split()[0]] = right.split()[0]
+
+    def verify_mount(fd):
+        with open(f"/proc/self/fdinfo/{fd}", encoding="ascii") as stream:
+            for line in stream:
+                if line.startswith("mnt_id:") and mounts.get(line.split()[1]) in {"ext4", "xfs", "btrfs", "tmpfs"}:
+                    return
+        raise UsageError("Cannot verify private native filesystem semantics")
+
+    sources = [argparse.Namespace(trace=path, prepare=False, host_key=None) for path in args.trace]
+    with ExitStack() as stack:
+        opened = []
+        identities = set()
+        for source in sources:
+            directory, target = stack.enter_context(source_directory(source))
+            verify_mount(directory)
+            before = private_source_stat(os.stat(target.name, dir_fd=directory, follow_symlinks=False))
+            fd = os.open(target.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOATIME, dir_fd=directory)
+            stack.callback(os.close, fd)
+            verify_mount(fd)
+            if private_source_stat(os.fstat(fd)) != before or before[:2] in identities:
+                raise UsageError("Selected native files changed or are not distinct")
+            identities.add(before[:2])
+            stream = stack.enter_context(os.fdopen(fd, "rb", closefd=False))
+            opened.append((source, fd, before, stream))
+        if sum(entry[2][2] for entry in opened) > MAX_COMPARISON_BYTES:
+            raise UsageError("Comparison export exceeds 1 GiB")
+        result = compare_chat_usage((entry[3] for entry in opened), selected)
+        for source, fd, before, _ in opened:
+            with source_directory(source) as (directory, target):
+                verify_mount(directory)
+                current = os.stat(target.name, dir_fd=directory, follow_symlinks=False)
+                if private_source_stat(current) != before or private_source_stat(os.fstat(fd)) != before:
+                    raise UsageError("Selected native files changed during comparison")
+        return result
 
 
 def period(args: argparse.Namespace) -> tuple[str, str]:
@@ -437,8 +499,8 @@ def usage_insights(store: UsageStore, cfg: dict, args: argparse.Namespace) -> di
     def source_state():
         # Only stat the already checked saved paths. Do not persist identities.
         states = [(p.stat().st_size, p.stat().st_mtime_ns) for p in paths]
-        if sum(x[0] for x in states) > 64 * 1024 * 1024:
-            raise UsageError("Diagnostic export exceeds 64 MiB; use ordinary report")
+        if sum(x[0] for x in states) > MAX_DIAGNOSTIC_BYTES:
+            raise UsageError("Diagnostic export exceeds 1 GiB; use ordinary report")
         return states
     before = source_state()
     fingerprint = hashlib.sha256(json.dumps([selection["setup_identity"], before]).encode()).hexdigest()
@@ -509,6 +571,8 @@ def export_file(path: str, payload: bytes) -> None:
 
 
 def run(args: argparse.Namespace) -> dict:
+    if args.command == "compare-native":
+        return compare_native(args)
     directory = Path(args.directory).expanduser().resolve()
     if args.command == "setup-source":
         return setup_source(args)
@@ -618,7 +682,13 @@ def _run(args: argparse.Namespace) -> dict:
 
 
 def arguments(argv: list[str] | None = None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description=__doc__)
+    class PrivateParser(argparse.ArgumentParser):
+        def error(self, message):
+            self.exit(2, "Usage reporting: invalid comparison arguments; see compare-native --help\n")
+
+    argv = sys.argv[1:] if argv is None else argv
+    parser_type = PrivateParser if "compare-native" in argv else argparse.ArgumentParser
+    parser = parser_type(description=__doc__)
     parser.add_argument("--directory", default=str(default_directory()))
     commands = parser.add_subparsers(dest="command", required=True)
     setup = commands.add_parser("configure", help="Explicit opt-in for the selected local export files")
@@ -658,6 +728,11 @@ def arguments(argv: list[str] | None = None) -> argparse.Namespace:
     probe = commands.add_parser("probe", help="Check selected native files without storing any observations")
     probe.add_argument("--project", action="append", required=True, help="alias=owner/repository")
     probe.add_argument("--trace", action="append", required=True)
+    comparison = commands.add_parser("compare-native", help="Local-only aggregate comparison from private retained files")
+    comparison.add_argument("--repository", required=True, help="Selected Project owner/repository")
+    comparison.add_argument("--trace", action="append", required=True, help="Absolute path to a dedicated private retained file")
+    comparison.add_argument("--consent-nonselected", action="store_true",
+                            help="Consent to process nonselected records in exactly the named files")
     for name in ("status", "disable", "refresh", "billing"):
         commands.add_parser(name)
     for name in ("report", "preview", "export"):

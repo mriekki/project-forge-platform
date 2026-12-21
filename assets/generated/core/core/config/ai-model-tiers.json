@@ -1,0 +1,32 @@
+{
+  "schemaVersion": 1,
+  "tiers": {
+    "fast_exec": "gpt-6-luna",
+    "review": "gpt-6.1-terra",
+    "architect": {
+      "model": "gpt-6.2-sol",
+      "candidates": [
+        "gpt-6.2-sol",
+        "gemini-4-carbon"
+      ]
+    }
+  },
+  "subagentRouting": {
+    "explore": "fast_exec",
+    "general-purpose": "fast_exec",
+    "code-review": "review",
+    "rubber-duck": "review",
+    "platform-reviewer": "review",
+    "Reviewer": "review",
+    "reviewer": "review",
+    "modelPolicy": "preferred"
+  },
+  "vscodeModelKeys": {
+    "github.copilot.chat.exploreAgent.model": "fast_exec",
+    "github.copilot.chat.searchSubagent.model": "fast_exec"
+  },
+  "sessionTripwire": {
+    "maxInputTokensPerCall": 90000,
+    "maxHeavyModelTurns": 25
+  }
+}

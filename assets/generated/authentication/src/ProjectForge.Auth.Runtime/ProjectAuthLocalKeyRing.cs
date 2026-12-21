@@ -1,5 +1,7 @@
 using System.Security.Cryptography;
 using System.Text;
+using System.Globalization;
+using System.Net;
 using Microsoft.AspNetCore.DataProtection;
 using Microsoft.AspNetCore.DataProtection.KeyManagement;
 using Microsoft.Extensions.DependencyInjection;
@@ -28,8 +30,66 @@ public static class ProjectAuthLocalKeyRing
     {
         if (!Guid.TryParseExact(storeId, "N", out var id) || id == Guid.Empty ||
             !string.Equals(storeId, id.ToString("N"), StringComparison.Ordinal) ||
-            !string.Equals(origin.AbsoluteUri, "https://localhost/", StringComparison.Ordinal))
-            throw new InvalidOperationException("Exact local checkout identity and HTTPS localhost origin required.");
+            !IsCanonicalLocalOrigin(origin))
+            throw new InvalidOperationException("Exact local checkout identity and canonical HTTPS root origin required.");
+    }
+
+    private static bool IsCanonicalLocalOrigin(Uri origin)
+    {
+        if (origin is null || !origin.IsAbsoluteUri ||
+            origin.Scheme != Uri.UriSchemeHttps ||
+            origin.AbsolutePath != "/" ||
+            origin.Query.Length != 0 || origin.Fragment.Length != 0 ||
+            origin.UserInfo.Length != 0 ||
+            origin.HostNameType != UriHostNameType.Dns ||
+            !string.Equals(origin.IdnHost, origin.Host, StringComparison.Ordinal) ||
+            IPAddress.TryParse(origin.Host, out _) ||
+            !IsLowercaseAsciiDnsHost(origin.Host))
+            return false;
+
+        var original = origin.OriginalString;
+        var schemeSeparator = original.IndexOf("://", StringComparison.Ordinal);
+        if (schemeSeparator != Uri.UriSchemeHttps.Length ||
+            !string.Equals(original[..schemeSeparator], Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase))
+            return false;
+
+        var authorityAndPath = original[(schemeSeparator + 3)..];
+        var authorityEnd = authorityAndPath.IndexOfAny(['/', '?', '#']);
+        var authority = authorityEnd < 0 ? authorityAndPath : authorityAndPath[..authorityEnd];
+        if (authority.Length == 0 || authority.Contains('@'))
+            return false;
+        var suffix = authorityEnd < 0 ? string.Empty : authorityAndPath[authorityEnd..];
+        if (suffix.Length != 0 && suffix != "/")
+            return false;
+
+        var colon = authority.LastIndexOf(':');
+        var rawHost = colon < 0 ? authority : authority[..colon];
+        if (!string.Equals(rawHost, origin.Host, StringComparison.Ordinal))
+            return false;
+
+        if (colon < 0)
+            return origin.IsDefaultPort;
+
+        var rawPort = authority[(colon + 1)..];
+        return int.TryParse(rawPort, NumberStyles.None, CultureInfo.InvariantCulture, out var port) &&
+            port is >= 1024 and <= 65535 &&
+            string.Equals(rawPort, port.ToString(CultureInfo.InvariantCulture), StringComparison.Ordinal) &&
+            origin.Port == port;
+    }
+
+    private static bool IsLowercaseAsciiDnsHost(string host)
+    {
+        if (host.Length is < 1 or > 253 || host.EndsWith(".", StringComparison.Ordinal))
+            return false;
+        foreach (var label in host.Split('.'))
+        {
+            if (label.Length is < 1 or > 63 || label[0] == '-' || label[^1] == '-')
+                return false;
+            foreach (var character in label)
+                if (!(character is >= 'a' and <= 'z' or >= '0' and <= '9' or '-'))
+                    return false;
+        }
+        return true;
     }
 
     private static DirectoryInfo RequirePrivateDirectory(string path)
