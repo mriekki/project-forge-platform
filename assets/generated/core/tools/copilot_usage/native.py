@@ -12,6 +12,7 @@ import json
 import math
 import re
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -20,6 +21,12 @@ from store import KINDS, _private
 
 MAX_LINE = 4 * 1024 * 1024
 MAX_SPANS = 250_000
+MAX_COMPARISON_BYTES = 1024 * 1024 * 1024
+MAX_COMPARISON_RECORDS = 500_000
+# Diagnostics scan only already-approved sources, using the same physical
+# ceilings as the explicit comparison. Keep the normalized span cap separate.
+MAX_DIAGNOSTIC_BYTES = MAX_COMPARISON_BYTES
+MAX_DIAGNOSTIC_RECORDS = MAX_COMPARISON_RECORDS
 ID = re.compile(r"[0-9a-fA-F]{16,32}")
 REPO = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 TOKEN_KEYS = {
@@ -169,12 +176,20 @@ def _is_nonusage_interaction(record: dict) -> bool:
         return False
     service_keys = keys & INTERACTION_SERVICE_KEYS
     if service_keys and (
-        "gen_ai.conversation.id" not in gen_ai_keys
-        or any(INTERACTION_SERVICE_KEYS.intersection(mapping) for mapping in (resource, *events))
+        any(INTERACTION_SERVICE_KEYS.intersection(mapping) for mapping in (resource, *events))
         or any(not isinstance(attrs.get(key), str) or not attrs[key].strip()
                or len(attrs[key]) > 512 for key in service_keys)
     ):
         return False
+    if service_keys and "gen_ai.conversation.id" not in gen_ai_keys:
+        # Observed service-decorated timing spans without a conversation ID.
+        # Only the two service fields and recognized interaction attributes
+        # may occur in this envelope; the interaction must be in the span.
+        if not any(key.startswith(INTERACTION_PREFIXES) for key in attrs):
+            return False
+        if any(key not in INTERACTION_SERVICE_KEYS and not key.startswith(INTERACTION_PREFIXES)
+               for key in keys):
+            return False
     if "gen_ai.conversation.id" in gen_ai_keys:
         # The compatibility exception is confined to the observed Agent Host
         # attribute envelope. Do not let a timing prefix bless unrelated
@@ -305,25 +320,46 @@ def _diagnostic_tool(record: dict, span: dict) -> dict | None:
     return {"tool": label, "failure": True if isinstance(error, str) and bool(error.strip()) else None}
 
 
-def read_native_files(paths: list[Path], allowlist: dict[str, str], *,
-                      diagnostics: dict | None = None) -> tuple[list[dict], dict, set[str]]:
-    """Parse selected files once per refresh, deduplicating identical spans.
+def _unique_fields(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise UsageError("Duplicate native JSON field")
+        result[key] = value
+    return result
 
-    Admit only observed linked requests with a single allowlisted repository.
-    Whole-invocation totals require the actual parentless agent root.
-    A recognized interaction can link sibling invocations to their observed
-    chat leaves, not establish whole-root totals. Raw spans are never stored.
-    """
-    projects = {}
-    for repo, alias in allowlist.items():
-        canonical = repository_identity(repo)
-        if canonical is None or canonical in projects:
-            raise UsageError("Invalid or duplicate selected repository identity")
-        projects[canonical] = _label(alias)
-    if not projects or len(set(projects.values())) != len(projects):
-        raise UsageError("Select distinct Project aliases")
+
+def _comparison_time(raw, parsed):
+    epoch = datetime(1970, 1, 1, tzinfo=timezone.utc)
+    ns = ((parsed - epoch) // timedelta(microseconds=1)) * 1000
+    if isinstance(raw, list):
+        return ns + raw[1] % 1000
+    fractions = re.findall(r"[.,](\d+)", raw)
+    if len(fractions) > 1 or (fractions and len(fractions[0]) > 9):
+        raise UsageError("Unsupported native comparison timestamp precision")
+    if fractions and len(fractions[0]) > 6:
+        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}[.,]\d{7,9}(?:Z|[+-]\d{2}:\d{2})", raw):
+            raise UsageError("Unsupported native comparison timestamp precision")
+        return ns + int(fractions[0].ljust(9, "0")[6:])
+    return ns
+
+
+def _comparison_interaction_interval(line):
+    # Use the original number text: a float cannot preserve nanoseconds at epoch scale.
+    try:
+        exact = json.loads(line, parse_float=Decimal)
+        values = [Decimal(exact[key]) for key in ("startTime", "endTime")]
+    except (ValueError, OverflowError, RecursionError, ArithmeticError):
+        raise UsageError("Unsupported native interaction timestamp precision") from None
+    if any(not 10**11 <= value < 10**14 or value.as_tuple().exponent < -6 for value in values) or values[0] > values[1]:
+        raise UsageError("Unsupported native interaction timestamp precision")
+    return tuple(int(value * 1_000_000) for value in values)
+
+
+def _read_spans(streams, *, diagnostics=None, comparison=False):
     traces: dict[str, dict] = {}
     interactions: dict[tuple[str, str], tuple[datetime, datetime]] = {}
+    comparison_interactions = {}
     coverage = {"spans": 0, "replayed_spans": 0, "nonspan_records": 0, "partial_lines": 0,
                 "unsupported_records": 0, "incomplete_traces": 0, "excluded_traces": 0,
                 "accepted_traces": 0, "interaction_records": 0,
@@ -336,25 +372,24 @@ def read_native_files(paths: list[Path], allowlist: dict[str, str], *,
     consumed = records = 0
     if diagnostics is not None:
         diagnostics.update(chats=[], tools=[], agents=[], ambiguous_tool_metadata=0)
-    for path in paths:
-        path = Path(path).expanduser().resolve()
-        if any((parent / ".git").exists() for parent in path.parents):
-            raise UsageError("Native export must be outside Git repositories")
-        _private(path, directory=False)
-        with path.open("rb") as stream:
+    for stream in streams:
+        with stream:
             while line := stream.readline(MAX_LINE + 1):
-                if diagnostics is not None:
+                if diagnostics is not None or comparison:
                     consumed += len(line)
                     records += 1
-                    if consumed > 64 * 1024 * 1024 or records > MAX_SPANS:
-                        raise UsageError("Diagnostic export exceeds 64 MiB or 250000 records; use ordinary report")
+                    if comparison:
+                        if consumed > MAX_COMPARISON_BYTES or records > MAX_COMPARISON_RECORDS:
+                            raise UsageError("Comparison export exceeds 1 GiB or 500000 records")
+                    elif consumed > MAX_DIAGNOSTIC_BYTES or records > MAX_DIAGNOSTIC_RECORDS:
+                        raise UsageError("Diagnostic export exceeds 1 GiB or 500000 records; use ordinary report")
                 if len(line) > MAX_LINE:
                     raise UsageError("Oversized native record")
                 if not line.endswith(b"\n"):
                     coverage["partial_lines"] += 1
                     break
                 try:
-                    record = json.loads(line)
+                    record = json.loads(line, object_pairs_hook=_unique_fields if comparison else None)
                 except (ValueError, UnicodeError, RecursionError):
                     raise UsageError("Malformed native JSONL record") from None
                 if not isinstance(record, dict):
@@ -362,6 +397,19 @@ def read_native_files(paths: list[Path], allowlist: dict[str, str], *,
                 if "type" not in record and _is_nonusage_interaction(record):
                     coverage["interaction_records"] += 1
                     parent = _interaction_parent(record)
+                    if comparison:
+                        try:
+                            key = (_id(record["traceId"], 32), _id(record["spanId"], 16))
+                        except UsageError:
+                            key = None
+                        if key is not None:
+                            interval_ns = _comparison_interaction_interval(line)
+                            identity = (parent is not None, interval_ns)
+                            if key[1] in traces.get(key[0], {}) or comparison_interactions.get(key, identity) != identity:
+                                raise UsageError("Conflicting native interaction identity")
+                            comparison_interactions[key] = identity
+                            if len(comparison_interactions) + coverage["spans"] > MAX_SPANS:
+                                raise UsageError("Too many spans for one comparison")
                     if parent is not None:
                         trace, span_id, start, end = parent
                         key = (trace, span_id)
@@ -383,7 +431,26 @@ def read_native_files(paths: list[Path], allowlist: dict[str, str], *,
                     coverage["unsupported_records"] += 1
                     continue
                 span = _span(record)
+                if comparison:
+                    if span["operation"] is not None and len(span["operation"]) > 512:
+                        raise UsageError("Unsupported native comparison operation length")
+                    attrs, resource, events = _span_attributes(record)
+                    outer = record.get("resource", {})
+                    if "attributes" in outer and any(
+                        key == "github.copilot.git.repository" or key in DIAGNOSTIC_FORBIDDEN for key in outer
+                    ):
+                        raise UsageError("Mixed native resource attributes")
+                    if any(DIAGNOSTIC_FORBIDDEN.intersection(mapping) for mapping in (attrs, resource, *events)):
+                        raise UsageError("Sensitive tool content found; inspect native privacy settings")
+                    if any("github.copilot.git.repository" in event for event in events):
+                        span["repos"].append(None)
+                    span["start_ns"] = _comparison_time(record["startTime"], span["start"])
+                    span["end_ns"] = _comparison_time(record["endTime"], span["end"])
+                    if span["start_ns"] > span["end_ns"]:
+                        raise UsageError("Native span ends before it starts")
                 if diagnostics is not None:
+                    if span["operation"] is not None and len(span["operation"]) > 512:
+                        raise UsageError("Unsupported native diagnostic operation length")
                     key = (span["trace"], span["span"])
                     meta = _diagnostic_tool(record, span)
                     if key in diagnostic_meta and diagnostic_meta[key] != meta:
@@ -391,7 +458,7 @@ def read_native_files(paths: list[Path], allowlist: dict[str, str], *,
                         diagnostic_meta[key] = None
                     elif key not in diagnostic_meta:
                         diagnostic_meta[key] = meta
-                if (span["trace"], span["span"]) in interactions:
+                if (span["trace"], span["span"]) in (comparison_interactions if comparison else interactions):
                     raise UsageError("Conflicting native interaction identity")
                 group = traces.setdefault(span["trace"], {})
                 previous = group.get(span["span"])
@@ -403,12 +470,46 @@ def read_native_files(paths: list[Path], allowlist: dict[str, str], *,
                 group[span["span"]] = span
                 coverage["spans"] += 1
                 coverage["unavailable_metric_values"] += len(span["unavailable_metrics"])
-                if coverage["spans"] + len(interactions) > MAX_SPANS:
+                if comparison:
+                    if coverage["spans"] + len(comparison_interactions) > MAX_SPANS:
+                        raise UsageError("Too many spans for one comparison")
+                elif coverage["spans"] + len(interactions) > MAX_SPANS:
                     raise UsageError("Too many spans for one refresh; select a smaller retained export set")
     if coverage["unsupported_records"]:
         raise UsageError("Unsupported native file envelope; no observations imported")
     if coverage["spans"] == 0 and (coverage["nonspan_records"] or coverage["interaction_records"]):
         raise UsageError("No supported usage span records in selected export")
+    if comparison:
+        interactions = {key: interval for key, (causal, interval) in comparison_interactions.items() if causal}
+    return traces, interactions, coverage, diagnostic_meta
+
+
+def _native_streams(paths):
+    for path in paths:
+        path = Path(path).expanduser().resolve()
+        if any((parent / ".git").exists() for parent in path.parents):
+            raise UsageError("Native export must be outside Git repositories")
+        _private(path, directory=False)
+        with path.open("rb") as stream:
+            yield stream
+
+
+def read_native_files(paths: list[Path], allowlist: dict[str, str], *,
+                      diagnostics: dict | None = None) -> tuple[list[dict], dict, set[str]]:
+    """Normalize usage linked to one allowlisted repository for existing reports."""
+    projects = {}
+    for repo, alias in allowlist.items():
+        canonical = repository_identity(repo)
+        if canonical is None or canonical in projects:
+            raise UsageError("Invalid or duplicate selected repository identity")
+        projects[canonical] = _label(alias)
+    if not projects or len(set(projects.values())) != len(projects):
+        raise UsageError("Select distinct Project aliases")
+    streams = _native_streams(paths)
+    try:
+        traces, interactions, coverage, diagnostic_meta = _read_spans(streams, diagnostics=diagnostics)
+    finally:
+        streams.close()
     output = []
     excluded = set()
     for trace, spans in traces.items():
@@ -620,3 +721,61 @@ def read_native_files(paths: list[Path], allowlist: dict[str, str], *,
     coverage["admitted_chat_spans"] = sum(event["kind"] == "chat" for event in output)
     coverage["excluded_chat_spans"] = coverage["observed_chat_spans"] - coverage["admitted_chat_spans"]
     return output, coverage, excluded
+
+
+def compare_chat_usage(streams, selected: str) -> dict:
+    traces, interactions, coverage, _ = _read_spans(streams, comparison=True)
+    metrics = ("model_requests", "model_duration_ms", *TOKEN_KEYS)
+    buckets = {key: {"requests": 0, "metrics": {
+        metric: {"total": None, "known": 0, "missing": 0} for metric in metrics}}
+        for key in ("selected_project", "other", "unattributed")}
+    for trace, spans in traces.items():
+        repos = {repo for span in spans.values() for repo in span["repos"]}
+        scope = next(iter(repos)) if len(repos) == 1 else None
+        proved = {}
+
+        def scoped(span):
+            trail = {}
+            invocation = False
+            current = span
+            while current["span"] not in proved and current["span"] not in trail:
+                explicit_scope = current["operation"] == "invoke_agent" and scope in current["repos"]
+                trail[current["span"]] = explicit_scope
+                parent_id = current["parent"]
+                if parent_id is None:
+                    valid = True
+                    break
+                parent = spans.get(parent_id)
+                if parent is None:
+                    interaction = interactions.get((trace, parent_id))
+                    valid = interaction is not None and explicit_scope and interaction[0] <= current["start_ns"]
+                    break
+                if current["start_ns"] < parent["start_ns"]:
+                    valid = False
+                    break
+                current = parent
+            else:
+                valid, invocation = proved.get(current["span"], (False, False))
+            for key in reversed(trail):
+                invocation |= trail[key]
+                proved[key] = valid, invocation
+            return proved[span["span"]] == (True, True)
+
+        for span in spans.values():
+            if span["operation"] != "chat":
+                continue
+            key = "unattributed"
+            if scope is not None and scoped(span):
+                key = "selected_project" if scope == selected else "other"
+            bucket = buckets[key]
+            bucket["requests"] += 1
+            for name, row in bucket["metrics"].items():
+                value = span["metrics"][name]
+                if value is None:
+                    row["missing"] += 1
+                else:
+                    row["known"] += 1
+                    row["total"] = value if row["total"] is None else row["total"] + value
+    return {"buckets": buckets, "stored": False, "coverage": {key: coverage[key] for key in (
+        "spans", "replayed_spans", "nonspan_records", "interaction_records", "partial_lines",
+        "unavailable_metric_values")}}

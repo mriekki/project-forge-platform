@@ -67,6 +67,10 @@
       "destination": "tools/project-forge-auth-kit/src/ProjectForge.Auth.Runtime/ProjectAuthLocalKeyRing.cs"
     },
     {
+      "source": "src/ProjectForge.Auth.Runtime/ProjectAuthLocalDevLoopback.cs",
+      "destination": "tools/project-forge-auth-kit/src/ProjectForge.Auth.Runtime/ProjectAuthLocalDevLoopback.cs"
+    },
+    {
       "source": "src/ProjectForge.Auth.Runtime/ProjectAuthIsolatedRecoveryCommand.cs",
       "destination": "tools/project-forge-auth-kit/src/ProjectForge.Auth.Runtime/ProjectAuthIsolatedRecoveryCommand.cs"
     },
@@ -121,6 +125,10 @@
     {
       "source": "samples/ProjectForgeAuth.Api/ProjectForgeAuth.Api.csproj",
       "destination": "tools/project-forge-auth-kit/samples/ProjectForgeAuth.Api/ProjectForgeAuth.Api.csproj"
+    },
+    {
+      "source": "samples/ProjectForgeAuth.Api/Properties/launchSettings.json",
+      "destination": "tools/project-forge-auth-kit/samples/ProjectForgeAuth.Api/Properties/launchSettings.json"
     },
     {
       "source": "samples/ProjectForgeAuth.Api/wwwroot/index.html",

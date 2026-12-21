@@ -210,13 +210,129 @@ def usage_status(root: Path, package: dict | None, identity: dict | None) -> dic
         return action("OPTIONAL", "unverified", "Optional reporting status unavailable; no changes attempted", offer=False)
 
 
+def parse_jsonc(text: str) -> dict:
+    output = []
+    index = 0
+    in_string = False
+    escaped = False
+    while index < len(text):
+        char = text[index]
+        if in_string:
+            output.append(char)
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                in_string = False
+            index += 1
+            continue
+        if char == '"':
+            in_string = True
+            output.append(char)
+            index += 1
+            continue
+        if text.startswith("//", index):
+            newline = text.find("\n", index + 2)
+            index = len(text) if newline < 0 else newline
+            continue
+        if text.startswith("/*", index):
+            close = text.find("*/", index + 2)
+            if close < 0:
+                raise ValueError("Invalid JSONC")
+            index = close + 2
+            continue
+        if char == ",":
+            following = index + 1
+            while following < len(text) and text[following].isspace():
+                following += 1
+            if following < len(text) and text[following] in "}]":
+                index += 1
+                continue
+        output.append(char)
+        index += 1
+    value = json.loads("".join(output))
+    if not isinstance(value, dict):
+        raise ValueError("JSON object required")
+    return value
+
+
+def routing_model(registry: dict, tier: str) -> str:
+    value = registry["tiers"][tier]
+    return value["model"] if isinstance(value, dict) else value
+
+
+def routing_targets() -> list[tuple[str, Path, str]]:
+    home = Path.home()
+    return [("posix-copilot", home / ".copilot/settings.json", "agents")]
+
+
+def routing_file_status(path: Path, kind: str, registry: dict) -> str:
+    try:
+        if path.is_symlink() or not path.is_file():
+            return "missing"
+        data = parse_jsonc(path.read_text(encoding="utf-8"))
+        if kind == "agents":
+            agents = data.get("subagents", {}).get("agents", {})
+            desired = {
+                name: (routing_model(registry, tier), registry["subagentRouting"]["modelPolicy"])
+                for name, tier in registry["subagentRouting"].items()
+                if name != "modelPolicy"
+            }
+            if isinstance(agents, list):
+                actual = {
+                    item.get("name", item.get("agent")): item
+                    for item in agents if isinstance(item, dict)
+                }
+            elif isinstance(agents, dict):
+                actual = agents
+            else:
+                return "needs-update"
+            for name, (model, policy) in desired.items():
+                entry = actual.get(name)
+                if isinstance(entry, str):
+                    entry = {"model": entry}
+                if not isinstance(entry, dict) or entry.get("model") != model or entry.get("modelPolicy") != policy:
+                    return "needs-update"
+            return "configured"
+        for setting, tier in registry.get("vscodeModelKeys", {}).items():
+            if data.get(setting) != routing_model(registry, tier):
+                return "needs-update"
+        return "configured"
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return "unavailable"
+
+
+def subagent_routing_status(root: Path) -> dict:
+    registry_path = root / ".github/ai-model-tiers.json"
+    if not registry_path.is_file() or registry_path.is_symlink():
+        return {"status": "unavailable", "targets": []}
+    try:
+        registry = json.loads(registry_path.read_text(encoding="utf-8"))
+        if not isinstance(registry, dict) or registry.get("schemaVersion") != 1:
+            raise ValueError("Unsupported model registry")
+        targets = [
+            {"name": name, "status": routing_file_status(path, kind, registry)}
+            for name, path, kind in routing_targets()
+        ]
+    except (OSError, ValueError, KeyError, TypeError):
+        return {"status": "unavailable", "targets": []}
+    states = {item["status"] for item in targets}
+    status = "configured" if states == {"configured"} else (
+        "unavailable" if not states or "unavailable" in states else "needs-update"
+    )
+    return {"status": status, "targets": targets}
+
+
 def report(root: Path, extensions_dir: str | None = None) -> dict:
+    subagent_routing = subagent_routing_status(root)
     try:
         package = baseline(root)
     except Refused as error:
         return {"packageAdoption": "unverified", "actions": {
             "console": action("AUTOMATIC", "unverified", str(error)),
-            "usage": action("OPTIONAL", "unverified", "No optional discovery attempted")}}
+            "usage": action("OPTIONAL", "unverified", "No optional discovery attempted")},
+            "subagentRouting": subagent_routing}
     try:
         identity = checkout(root)
     except Refused:
@@ -232,7 +348,7 @@ def report(root: Path, extensions_dir: str | None = None) -> dict:
     return {"packageAdoption": "not-assessed", "packageVersion": package["version"] if package else None,
             "profile": package["profile"] if package else None,
             "checkout": ({k: identity[k] for k in ("head", "branch", "primary", "dirty")} if identity else None),
-            "actions": actions}
+            "actions": actions, "subagentRouting": subagent_routing}
 
 
 def preview(root: Path, extensions_dir: str | None, target_version: str,

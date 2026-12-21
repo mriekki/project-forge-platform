@@ -2,7 +2,7 @@
   "name": "project-forge-work-item-status",
   "displayName": "Project Forge",
   "description": "Native Project Forge Developer Console, work-item status and review-artifact helpers.",
-  "version": "0.7.2",
+  "version": "0.8.0",
   "publisher": "project-forge",
   "license": "UNLICENSED",
   "engines": {
@@ -19,6 +19,7 @@
   ],
   "activationEvents": [
     "workspaceContains:docs/work-items/*",
+    "workspaceContains:.project-forge/spec.md",
     "onCommand:projectForge.openReviewArtifact",
     "onLanguageModelTool:projectForge_openReviewArtifact",
     "workspaceContains:.github/project-forge-workspace.json",
@@ -58,7 +59,12 @@
     "onCommand:projectForge.console.testAccessibility",
     "onCommand:projectForge.console.usageInsights",
     "onCommand:projectForge.console.usageWatchStart",
-    "onCommand:projectForge.console.usageWatchStop"
+    "onCommand:projectForge.console.usageWatchStop",
+    "onCommand:projectForge.console.workflowCheatSheet",
+    "onCommand:projectForge.console.shipPr",
+    "onCommand:projectForge.console.openSpec",
+    "onCommand:projectForge.console.copyExec",
+    "onCommand:projectForge.copyPlanCommand"
   ],
   "main": "./extension.js",
   "extensionKind": [
@@ -237,6 +243,31 @@
         "command": "projectForge.console.usageWatchStop",
         "title": "Project Forge: Stop Usage Watch",
         "icon": "$(graph)"
+      },
+      {
+        "command": "projectForge.console.workflowCheatSheet",
+        "title": "Project Forge: Workflow Cheat Sheet",
+        "icon": "$(book)"
+      },
+      {
+        "command": "projectForge.console.shipPr",
+        "title": "Project Forge: Ship PR",
+        "icon": "$(git-pull-request-create)"
+      },
+      {
+        "command": "projectForge.console.openSpec",
+        "title": "Project Forge: Open Spec",
+        "icon": "$(file)"
+      },
+      {
+        "command": "projectForge.console.copyExec",
+        "title": "Project Forge: Copy /exec Command",
+        "icon": "$(clippy)"
+      },
+      {
+        "command": "projectForge.copyPlanCommand",
+        "title": "Project Forge: Copy /plan Command",
+        "icon": "$(clippy)"
       }
     ],
     "languageModelTools": [
@@ -245,14 +276,14 @@
         "displayName": "Open Project Forge Review Artifact",
         "canBeReferencedInPrompt": true,
         "toolReferenceName": "projectForgeReviewArtifact",
-        "userDescription": "Open an exact workspace review artifact using the safest read-only review surface available.",
-        "modelDescription": "Use immediately before a Project Forge artifact-based human approval gate when the exact review artifact path is already known. Opens only that exact workspace-contained file and returns structured presentation evidence. It never approves, edits, commits, or guesses an ambiguous target.",
+        "userDescription": "Open the primary review artifact at .project-forge/spec.md, or another exact workspace-contained review artifact, using a safe read-only preview.",
+        "modelDescription": "Use immediately before a Project Forge artifact-based human approval gate when the exact review artifact path is known. The primary review artifact is .project-forge/spec.md. Opens only that exact workspace-contained file safely read-only and returns structured presentation evidence. It never approves, edits, commits, or guesses an ambiguous target.",
         "inputSchema": {
           "type": "object",
           "properties": {
             "path": {
               "type": "string",
-              "description": "Exact workspace-relative or absolute workspace-contained path of the PRIMARY review artifact. Do not infer it from editor focus."
+              "description": "Exact workspace-relative or absolute workspace-contained path of the primary review artifact (.project-forge/spec.md). Other exact contained review artifacts are supported; do not infer the path from editor focus."
             }
           },
           "required": [

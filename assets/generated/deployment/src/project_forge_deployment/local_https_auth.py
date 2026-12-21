@@ -761,6 +761,18 @@ def _resolve_preparation_image(docker: str) -> str:
     return image_id
 
 
+def _validate_enrollment_image_environment(image: dict[str, Any], spec: dict[str, Any]) -> None:
+    config = image.get("Config")
+    image_env = config.get("Env") if isinstance(config, dict) else None
+    if (
+        image.get("Id") != spec["image"]
+        or not isinstance(image_env, list)
+        or any(not isinstance(item, str) for item in image_env)
+        or sorted(image_env) != sorted(spec["maintenanceContract"].get("imageEnvironment", []))
+    ):
+        raise DeploymentKitError("Enrollment image environment differs from the reviewed non-secret contract.")
+
+
 def plan_local_https_auth_initialization(spec: dict[str, Any]) -> dict[str, Any]:
     _require_supported_host()
     _require_default_docker_connection()
@@ -772,49 +784,88 @@ def plan_local_https_auth_initialization(spec: dict[str, Any]) -> dict[str, Any]
     image = _inspect(docker, "image", spec["image"], maintenance=True)
     if not isinstance(image, dict) or image.get("Id") != spec["image"]:
         raise DeploymentKitError("The exact reviewed application image ID is unavailable.")
+    if spec.get("enrollmentProfile"):
+        _validate_enrollment_image_environment(image, spec)
     names = _resource_names(spec)
     snapshot = _resource_snapshot(docker, spec, maintenance=True)
     volume = snapshot["volumes"]["appDataVolume"]
+    control_volume = None
+    if spec.get("enrollmentProfile"):
+        control_volume = _inspect(docker, "volume", names["controlVolume"], maintenance=True)
+        snapshot["volumes"]["controlVolume"] = control_volume
     if snapshot["containers"]["appContainer"] is not None or snapshot["containers"]["caddyContainer"] is not None:
         raise DeploymentKitError("An existing local HTTPS Auth container is attached; stop or reconcile it before initialization.")
     state = _load_state(spec)
     if spec.get("enrollmentProfile"):
-        if state or _maintenance_inspect(docker, "volume", names["controlVolume"]) is not None or volume is not None:
-            raise DeploymentKitError("Protected enrollment is fresh-only; preserve existing state and both volumes.")
+        if state is None and volume is None and control_volume is None:
+            mode = "fresh"
+        else:
+            persistence = state.get("persistence") if isinstance(state, dict) else None
+            if (
+                not isinstance(state, dict)
+                or not isinstance(persistence, dict)
+                or state.get("schemaVersion") != _ENROLLMENT_STATE_VERSION
+                or state.get("lifecycle") != "persistence-only"
+                or persistence.get("lifecycle") != "fresh-owned"
+                or state.get("workspaceIdentity") != spec["workspaceIdentity"]
+                or state.get("dockerEngineId") != engine_id
+                or persistence.get("imageId") != spec["image"]
+                or persistence.get("contractSha256") != spec["maintenanceContractSha256"]
+                or persistence.get("maintenanceContract") != spec["maintenanceContract"]
+                or not isinstance(volume, dict)
+                or not isinstance(control_volume, dict)
+            ):
+                raise DeploymentKitError("Protected enrollment requires fresh or exactly recovered empty volumes.")
+            generation = persistence.get("volumeGeneration")
+            if (
+                state.get("operationId") != generation
+                or state.get("operationIntent") != "initialize-local-https-auth"
+                or persistence.get("operationId") != state.get("operationId")
+                or state.get("resourceIds", {}).get("appDataVolume") != _volume_id(volume)
+                or persistence.get("volumeId") != _volume_id(volume)
+                or _persistence_volume_identity(spec, volume, generation) != persistence.get("volumeIdentity")
+                or _persistence_volume_identity(spec, control_volume, generation, control=True)
+                != persistence.get("volumes", {}).get("/auth-control")
+            ):
+                raise DeploymentKitError("Recovered protected enrollment volume identity changed.")
+            _assert_volume_unattached(docker, names["appDataVolume"])
+            _assert_volume_unattached(docker, names["controlVolume"])
+            mode = "fresh-owned"
     elif state and state.get("schemaVersion") == _ENROLLMENT_STATE_VERSION:
         raise DeploymentKitError("Use the protected enrollment profile for this local Auth state.")
-    recorded_volume_id = state.get("resourceIds", {}).get("appDataVolume") if state else None
-    persistence = state.get("persistence") if state else None
-    if volume is None:
-        if state:
-            raise DeploymentKitError(
-                "Existing local HTTPS Auth state requires explicit reconciliation before initialization."
-            )
-        mode = "fresh"
     else:
-        observed_volume_id = _volume_id(volume)
-        if not isinstance(persistence, dict) or persistence.get("lifecycle") not in {"verified-current", "fresh-owned"}:
-            raise DeploymentKitError(
-                "The app-data volume exists without verified initialization; existing data is blocked."
-            )
-        if recorded_volume_id != observed_volume_id:
-            raise DeploymentKitError("The app-data volume identity changed; create a fresh plan.")
-        generation = persistence.get("volumeGeneration")
-        if (
-            state.get("workspaceIdentity") != spec["workspaceIdentity"]
-            or state.get("dockerEngineId") != engine_id
-            or _persistence_volume_identity(spec, volume, generation) != persistence.get("volumeIdentity")
-        ):
-            raise DeploymentKitError("The initialized volume ownership or engine identity changed.")
-        if persistence.get("imageId") != spec["image"]:
-            raise DeploymentKitError("The initialized volume was approved for a different image; create a fresh plan.")
-        if (
-            persistence.get("contractSha256") != spec["maintenanceContractSha256"]
-            or persistence.get("maintenanceContract") != spec["maintenanceContract"]
-        ):
-            raise DeploymentKitError("The initialized volume was approved for a different maintenance contract.")
-        _assert_volume_unattached(docker, names["appDataVolume"])
-        mode = "fresh-owned" if persistence["lifecycle"] == "fresh-owned" else "already-verified"
+        recorded_volume_id = state.get("resourceIds", {}).get("appDataVolume") if state else None
+        persistence = state.get("persistence") if state else None
+        if volume is None:
+            if state:
+                raise DeploymentKitError(
+                    "Existing local HTTPS Auth state requires explicit reconciliation before initialization."
+                )
+            mode = "fresh"
+        else:
+            observed_volume_id = _volume_id(volume)
+            if not isinstance(persistence, dict) or persistence.get("lifecycle") not in {"verified-current", "fresh-owned"}:
+                raise DeploymentKitError(
+                    "The app-data volume exists without verified initialization; existing data is blocked."
+                )
+            if recorded_volume_id != observed_volume_id:
+                raise DeploymentKitError("The app-data volume identity changed; create a fresh plan.")
+            generation = persistence.get("volumeGeneration")
+            if (
+                state.get("workspaceIdentity") != spec["workspaceIdentity"]
+                or state.get("dockerEngineId") != engine_id
+                or _persistence_volume_identity(spec, volume, generation) != persistence.get("volumeIdentity")
+            ):
+                raise DeploymentKitError("The initialized volume ownership or engine identity changed.")
+            if persistence.get("imageId") != spec["image"]:
+                raise DeploymentKitError("The initialized volume was approved for a different image; create a fresh plan.")
+            if (
+                persistence.get("contractSha256") != spec["maintenanceContractSha256"]
+                or persistence.get("maintenanceContract") != spec["maintenanceContract"]
+            ):
+                raise DeploymentKitError("The initialized volume was approved for a different maintenance contract.")
+            _assert_volume_unattached(docker, names["appDataVolume"])
+            mode = "fresh-owned" if persistence["lifecycle"] == "fresh-owned" else "already-verified"
     plan = {
         "schemaVersion": 1,
         "action": "initialize-local-https-auth",
@@ -835,8 +886,210 @@ def plan_local_https_auth_initialization(spec: dict[str, Any]) -> dict[str, Any]
         ).hexdigest(),
         "spec": spec,
     }
+    if spec.get("enrollmentProfile"):
+        plan["controlVolume"] = names["controlVolume"]
     plan["planSha256"] = _maintenance_plan_digest(plan)
     return plan
+
+
+def _protected_initialization_recovery_evidence(
+    docker: str, spec: dict[str, Any], engine_id: str
+) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], str]:
+    state = _load_state(spec)
+    persistence = state.get("persistence") if isinstance(state, dict) else None
+    names = _resource_names(spec)
+    if (
+        not spec.get("enrollmentProfile")
+        or not isinstance(state, dict)
+        or not isinstance(persistence, dict)
+        or state.get("schemaVersion") != _ENROLLMENT_STATE_VERSION
+        or state.get("lifecycle") != "persistence-blocked"
+        or persistence.get("lifecycle") != "blocked"
+        or state.get("operationIntent") != "initialize-local-https-auth"
+        or state.get("operationId") != persistence.get("volumeGeneration")
+        or persistence.get("operationId") != state.get("operationId")
+        or state.get("workspaceIdentity") != spec["workspaceIdentity"]
+        or state.get("dockerContext") != "default"
+        or state.get("dockerEngineId") != engine_id
+        or state.get("appDataVolumeName") != names["appDataVolume"]
+        or persistence.get("imageId") != spec["image"]
+        or persistence.get("job") is not None
+        or persistence.get("operation") is not None
+    ):
+        raise DeploymentKitError("No exact interrupted protected initialization is eligible for recovery.")
+    previous_contract = persistence.get("maintenanceContract")
+    if (
+        not isinstance(previous_contract, dict)
+        or persistence.get("contractSha256") != _state_snapshot_hash(previous_contract)
+        or persistence.get("preparationImageId") != _resolve_preparation_image(docker)
+    ):
+        raise DeploymentKitError("The recorded initialization contract or preparation image is uncertain.")
+    journal = state.get("journal")
+    if not isinstance(journal, list) or not any(
+        isinstance(entry, dict)
+        and entry.get("operationId") == state["operationId"]
+        and entry.get("stage") == "app-data-volume-created"
+        for entry in journal
+    ) or any(
+        isinstance(entry, dict)
+        and entry.get("operationId") == state["operationId"]
+        and entry.get("stage") in {"capture-prepared", "initialization-completed", "initialization-verified"}
+        for entry in journal
+    ):
+        raise DeploymentKitError("The initialization journal does not prove an eligible pre-install state.")
+    volumes = _enrollment_volumes(docker, spec, state)
+    app_volume = _maintenance_inspect(docker, "volume", names["appDataVolume"])
+    control_volume = _maintenance_inspect(docker, "volume", names["controlVolume"])
+    if not isinstance(app_volume, dict) or not isinstance(control_volume, dict):
+        raise DeploymentKitError("A protected initialization volume is missing; preserve the remaining state.")
+    app_id, control_id = _volume_id(app_volume), _volume_id(control_volume)
+    if (
+        app_id != state.get("resourceIds", {}).get("appDataVolume")
+        or app_id != persistence.get("volumeId")
+        or volumes["/data"] != persistence.get("volumeIdentity")
+        or volumes["/auth-control"] != persistence.get("volumes", {}).get("/auth-control")
+        or (
+            state.get("resourceIds", {}).get("controlVolume") is not None
+            and state["resourceIds"]["controlVolume"] != control_id
+        )
+    ):
+        raise DeploymentKitError("The protected initialization volume identities changed; preserve the data.")
+    _assert_volume_unattached(docker, names["appDataVolume"])
+    _assert_volume_unattached(docker, names["controlVolume"])
+    return state, app_volume, control_volume, persistence["contractSha256"]
+
+
+def plan_local_https_auth_initialization_recovery(spec: dict[str, Any]) -> dict[str, Any]:
+    if not spec.get("enrollmentProfile"):
+        raise DeploymentKitError("Initialization recovery is limited to protected enrollment.")
+    _require_supported_host()
+    _require_default_docker_connection()
+    docker = _docker(maintenance=True)
+    engine_id = _docker_engine_identity(docker, maintenance=True)
+    if spec["dockerEngineId"] is not None and engine_id != spec["dockerEngineId"]:
+        raise DeploymentKitError("The Docker engine changed after recovery planning; create a fresh plan.")
+    spec["dockerEngineId"] = engine_id
+    image = _maintenance_inspect(docker, "image", spec["image"])
+    if not isinstance(image, dict) or image.get("Id") != spec["image"]:
+        raise DeploymentKitError("The exact reviewed application image ID is unavailable.")
+    _validate_enrollment_image_environment(image, spec)
+    state, app_volume, control_volume, previous_contract_sha256 = (
+        _protected_initialization_recovery_evidence(docker, spec, engine_id)
+    )
+    inventory = _snapshot_hash({
+        "volumes": {
+            "appDataVolume": app_volume,
+            "controlVolume": control_volume,
+        }
+    })
+    plan = {
+        "schemaVersion": 1,
+        "action": "recover-protected-local-https-auth-initialization",
+        "ownerRepo": spec["ownerRepo"],
+        "appSlug": spec["appSlug"],
+        "environment": spec["environment"],
+        "workspaceIdentity": spec["workspaceIdentity"],
+        "dockerEngineId": engine_id,
+        "appImage": spec["image"],
+        "appDataVolume": _resource_names(spec)["appDataVolume"],
+        "controlVolume": _resource_names(spec)["controlVolume"],
+        "previousContractSha256": previous_contract_sha256,
+        "maintenanceContractSha256": spec["maintenanceContractSha256"],
+        "preparationImageId": state["persistence"]["preparationImageId"],
+        "mode": "inspect-empty-before-retry",
+        "inventorySnapshot": inventory,
+        "stateSnapshot": _state_snapshot_hash(state),
+        "spec": spec,
+    }
+    plan["planSha256"] = _maintenance_plan_digest(plan)
+    return plan
+
+
+def _revalidate_initialization_recovery_plan(plan: dict[str, Any]) -> None:
+    if not isinstance(plan, dict) or plan.get("action") != "recover-protected-local-https-auth-initialization":
+        raise DeploymentKitError("A valid protected local HTTPS Auth initialization recovery plan is required.")
+    supplied_digest = plan.get("planSha256")
+    if supplied_digest != _maintenance_plan_digest(plan):
+        raise DeploymentKitError("The recovery plan digest changed; create a fresh plan.")
+
+
+def apply_local_https_auth_initialization_recovery(plan: dict[str, Any]) -> dict[str, Any]:
+    _revalidate_initialization_recovery_plan(plan)
+    spec = plan["spec"]
+    with _lifecycle_lock(spec, timeout_seconds=30.0):
+        current_plan = plan_local_https_auth_initialization_recovery(spec)
+        if current_plan["planSha256"] != plan["planSha256"]:
+            raise DeploymentKitError("The approved recovery plan changed; create a fresh plan.")
+        docker = _docker(maintenance=True)
+        if _docker_engine_identity(docker, maintenance=True) != plan["dockerEngineId"]:
+            raise DeploymentKitError("The Docker engine changed after recovery planning; create a fresh plan.")
+        state = _load_state(spec)
+        if not isinstance(state, dict) or not isinstance(state.get("persistence"), dict):
+            raise DeploymentKitError("The protected initialization state is unavailable; preserve both volumes.")
+        operation_id = state.get("operationId")
+        try:
+            preparation_image = _resolve_preparation_image(docker)
+            if preparation_image != plan["preparationImageId"]:
+                raise DeploymentKitError("The pinned volume-inspection image changed; create a fresh plan.")
+            inspection = _run_enrollment_job(docker, spec, state, "inspect-empty")
+            if inspection == "inspection-error":
+                raise DeploymentKitError("Protected initialization inspection failed; preserve both volumes.")
+            if inspection != "empty\n":
+                raise DeploymentKitError("Protected initialization volumes are not empty; preserve both volumes.")
+            current, app_volume, control_volume, _ = _protected_initialization_recovery_evidence(
+                docker, spec, plan["dockerEngineId"]
+            )
+            if current.get("operationId") != operation_id:
+                raise DeploymentKitError("The protected initialization changed during recovery; preserve both volumes.")
+            app_identity = _persistence_volume_identity(
+                spec, app_volume, state["persistence"]["volumeGeneration"]
+            )
+            control_identity = _persistence_volume_identity(
+                spec, control_volume, state["persistence"]["volumeGeneration"], control=True
+            )
+            state["lifecycle"] = "persistence-only"
+            persistence = state["persistence"]
+            persistence["lifecycle"] = "fresh-owned"
+            persistence["contractSha256"] = spec["maintenanceContractSha256"]
+            persistence["maintenanceContract"] = spec["maintenanceContract"]
+            persistence["imageId"] = spec["image"]
+            persistence["preparationImageId"] = preparation_image
+            persistence["volumeId"] = _volume_id(app_volume)
+            persistence["volumeIdentity"] = app_identity
+            persistence["volumes"] = {"/data": app_identity, "/auth-control": control_identity}
+            state["resourceIds"]["appDataVolume"] = _volume_id(app_volume)
+            state["resourceIds"]["controlVolume"] = _volume_id(control_volume)
+            persistence["recovery"] = {
+                "planSha256": plan["planSha256"],
+                "previousContractSha256": plan["previousContractSha256"],
+                "maintenanceContractSha256": spec["maintenanceContractSha256"],
+                "inspectedAt": datetime.now(timezone.utc).isoformat(),
+            }
+            _journal(state, "initialization-recovery-fresh-owned")
+            _safe_state_write(spec, state)
+        except (DeploymentKitError, OSError, subprocess.SubprocessError) as error:
+            current = _load_state(spec)
+            if (
+                not isinstance(current, dict)
+                or current.get("operationId") != operation_id
+                or not isinstance(current.get("persistence"), dict)
+            ):
+                raise DeploymentKitError(
+                    "Initialization recovery state is unavailable or changed; preserve both volumes."
+                ) from None
+            current["lifecycle"] = "persistence-blocked"
+            current["persistence"]["lifecycle"] = "blocked"
+            current["persistence"]["blockError"] = "Sanitized initialization recovery failure."
+            _safe_state_write(spec, current)
+            raise error
+    return {
+        "state": "fresh-owned",
+        "mutated": True,
+        "dataMutated": False,
+        "planSha256": plan["planSha256"],
+        "appDataVolume": plan["appDataVolume"],
+        "controlVolume": plan["controlVolume"],
+    }
 
 
 def _maintenance_run(
@@ -1022,10 +1275,11 @@ def _run_enrollment_job(
     contract = state["persistence"]["maintenanceContract"]
     interactive = command in {"confirmArgs", "household-bootstrap"}
     preparing = command == "prepare"
+    empty_inspection = command == "inspect-empty"
     inspecting = command in schema_migration.INSPECTIONS
     migrating = command in {*schema_migration.COMMANDS, schema_migration.COMPATIBILITY}
     schema_job = inspecting or migrating
-    read_only = command == "compatibilityArgs"
+    read_only = command in {"compatibilityArgs", "inspect-empty"}
     access = dict.fromkeys(volumes, not read_only)
     if schema_job:
         if (
@@ -1036,12 +1290,12 @@ def _run_enrollment_job(
         access = (dict.fromkeys(volumes, False) if inspecting else schema_migration.command_access(command))
     nonce = uuid.uuid4().hex
     name = f"pf-local-auth-enroll-{nonce}"
-    image = (state["persistence"]["preparationImageId"] if preparing or inspecting
+    image = (state["persistence"]["preparationImageId"] if preparing or empty_inspection or inspecting
              else capability["successorImage"] if migrating else state["persistence"]["imageId"])
-    if inspecting and _resolve_preparation_image(docker) != image:
-        raise DeploymentKitError("The reviewed schema inventory inspection image changed.")
-    entrypoint = "/bin/sh" if preparing or inspecting else contract["entrypoint"]
-    environment = {} if preparing or inspecting else _enrollment_environment(state)
+    if (inspecting or empty_inspection) and _resolve_preparation_image(docker) != image:
+        raise DeploymentKitError("The pinned maintenance inspection image changed.")
+    entrypoint = "/bin/sh" if preparing or empty_inspection or inspecting else contract["entrypoint"]
+    environment = {} if preparing or empty_inspection or inspecting else _enrollment_environment(state)
     if backup is not None and not inspecting:
         environment["ProjectForge__Authentication__LocalBackupRoot"] = "/auth-backup"
     image_info = _maintenance_inspect(docker, "image", image)
@@ -1049,16 +1303,25 @@ def _run_enrollment_job(
     if (not isinstance(image_env, list) or any(not isinstance(item, str) for item in image_env)
             or image_info.get("Id") != image):
         raise DeploymentKitError("Exact enrollment job image environment is unavailable.")
-    if not preparing and not inspecting and (
+    if not preparing and not empty_inspection and not inspecting and (
         sorted(image_env) != sorted(contract.get("imageEnvironment", []))
         or any(key in environment for key, _, _ in (item.partition("=") for item in image_env))
     ):
         raise DeploymentKitError("Enrollment image environment differs from the reviewed non-secret contract.")
     args = [
         "-ec",
-        'for path in /data /auth-control; do test -z "$(ls -A "$path")"; '
-        'chown 1654:1654 "$path"; chmod 0700 "$path"; done',
-    ] if preparing else (
+        'for path in /data /auth-control; do '
+        'contents=$(ls -A "$path") || exit 2; test -z "$contents" || exit 1; done; '
+        'for path in /data /auth-control; do chown 1654:1654 "$path"; chmod 0700 "$path"; done',
+    ] if preparing else [
+        "-ec",
+        'test -d /data && test -r /data && test -x /data || exit 2; '
+        'test -d /auth-control && test -r /auth-control && test -x /auth-control || exit 2; '
+        'data_contents=$(ls -A /data) || exit 2; '
+        'control_contents=$(ls -A /auth-control) || exit 2; '
+        'if test -z "$data_contents" && test -z "$control_contents"; '
+        'then printf "empty\\n"; else printf "nonempty\\n"; fi',
+    ] if empty_inspection else (
         schema_migration.inspection_args(command, state["persistence"]["volumeGeneration"]) if inspecting
         else schema_migration.command_args(contract, capability, command) if migrating
         else list(capability["args"] if capability is not None else contract[command])
@@ -1125,11 +1388,18 @@ def _run_enrollment_job(
     else:
         result = _maintenance_run(docker, ["start", "--attach", cid], timeout_seconds=60, check=False)
     observed = _verify_enrollment_job(docker, cid, operation).get("State", {})
-    if (
-        result.returncode != 0 or observed.get("Status") != "exited"
-        or observed.get("Running") is not False or observed.get("ExitCode") != 0
-        or observed.get("OOMKilled") is not False or observed.get("Error") != ""
-    ):
+    inspection_failed = (
+        empty_inspection and result.returncode == 2
+        and observed.get("Status") == "exited" and observed.get("Running") is False
+        and observed.get("ExitCode") == 2 and observed.get("OOMKilled") is False
+        and observed.get("Error") == ""
+    )
+    normal_exit = (
+        result.returncode == 0 and observed.get("Status") == "exited"
+        and observed.get("Running") is False and observed.get("ExitCode") == 0
+        and observed.get("OOMKilled") is False and observed.get("Error") == ""
+    )
+    if not normal_exit and not inspection_failed:
         raise DeploymentKitError("Enrollment job did not complete cleanly; preserve its state.")
     verify_attachments(attached)
     operation["phase"] = "exit-verified"
@@ -1140,7 +1410,9 @@ def _run_enrollment_job(
     verify_attachments(permitted)
     del state["persistence"]["job"]
     _safe_state_write(spec, state)
-    return result.stdout if inspecting else None
+    if inspection_failed:
+        return "inspection-error"
+    return result.stdout if inspecting or empty_inspection else None
 
 
 def _verify_enrollment_job(docker: str, cid: str, operation: dict[str, Any]) -> dict[str, Any]:
@@ -1861,10 +2133,18 @@ def apply_local_https_auth_initialization(plan: dict[str, Any]) -> dict[str, Any
         if _docker_engine_identity(docker, maintenance=True) != plan["dockerEngineId"]:
             raise DeploymentKitError("The Docker engine changed after initialization planning; create a fresh plan.")
         current_snapshot = _resource_snapshot(docker, spec, maintenance=True)
+        if spec.get("enrollmentProfile"):
+            current_snapshot["volumes"]["controlVolume"] = _inspect(
+                docker, "volume", _resource_names(spec)["controlVolume"], maintenance=True
+            )
         if _snapshot_hash(current_snapshot) != plan["inventorySnapshot"]:
             raise DeploymentKitError("Local HTTPS Auth initialization inventory changed after planning; create a fresh plan.")
         names = _resource_names(spec)
         existing = _inspect(docker, "volume", names["appDataVolume"], maintenance=True)
+        existing_control = (
+            _inspect(docker, "volume", names["controlVolume"], maintenance=True)
+            if spec.get("enrollmentProfile") else None
+        )
         if plan["mode"] == "fresh" and existing is not None:
             raise DeploymentKitError("The app-data volume appeared after planning; reconcile rather than replacing it.")
         state = _load_state(spec) if plan["mode"] == "fresh-owned" else {
@@ -1921,9 +2201,21 @@ def apply_local_https_auth_initialization(plan: dict[str, Any]) -> dict[str, Any
             _journal(state, "app-data-volume-created")
             _safe_state_write(spec, state)
             if spec.get("enrollmentProfile"):
-                control = _create_persistence_volume(
-                    docker, spec, names["controlVolume"], state["operationId"], control=True
-                )
+                if plan["mode"] == "fresh":
+                    control = _create_persistence_volume(
+                        docker, spec, names["controlVolume"], state["operationId"], control=True
+                    )
+                else:
+                    control = existing_control
+                    if (
+                        not isinstance(control, dict)
+                        or state["persistence"].get("lifecycle") != "initializing"
+                        or _persistence_volume_identity(
+                            spec, control, state["operationId"], control=True
+                        ) != state["persistence"].get("volumes", {}).get("/auth-control")
+                    ):
+                        raise DeploymentKitError("The recovered control volume changed; preserve both volumes.")
+                state["resourceIds"]["controlVolume"] = _volume_id(control)
                 state["persistence"]["volumes"] = {
                     "/data": state["persistence"]["volumeIdentity"],
                     "/auth-control": _persistence_volume_identity(

@@ -165,7 +165,46 @@ operation began, reconciliation may report `fresh-owned`. Review a new
 `init-plan` and confirm its digest before initialization; the fresh-volume
 preparation still refuses a nonempty volume. If initialization completion or
 container cleanup cannot be proved, preserve the volume for
-Project-owned repair; do not retry initialization. The Project-owned contract
+Project-owned repair; do not retry initialization. Protected enrollment
+initialization also verifies the exact image `Config.Env` against
+`imageEnvironment` during `init-plan`, before creating either persistence
+volume.
+
+`init-reconcile` remains unavailable for protected enrollment. For a blocked
+protected initialization that has not started first install, the separate
+`init-recover-plan` / `init-recover-apply` path may re-arm only the same exact
+image and owned app/control volumes. The plan binds the current image,
+contract, Docker engine, state, and volume identities. Apply requires
+`[LOCAL HTTPS AUTH RECOVER]`; it uses a tracked, network-disabled, read-only
+inspection job to prove both volumes are empty and unattached, and changes
+only lifecycle metadata to `fresh-owned`. It never removes, replaces, resets,
+or writes either volume. A recorded job/operation, first-install journal
+stage, identity mismatch, nonempty volume, failed inspection, or uncertainty
+leaves persistence blocked. After successful recovery, review a new
+`init-plan` and use the ordinary confirmed `init-apply`; recovery never
+reuses the old initialization plan or bypasses image/contract validation:
+
+```sh
+python tools/project-forge-deployment/project-forge-deploy.py local https init-recover-plan \
+  --owner-repo <owner/repository> --environment <environment> --app-slug <slug> \
+  --image sha256:<64-hex-image-id> \
+  --maintenance-contract <reviewed-project-owned-contract.json>
+
+python tools/project-forge-deployment/project-forge-deploy.py local https init-recover-apply \
+  --owner-repo <owner/repository> --environment <environment> --app-slug <slug> \
+  --image sha256:<64-hex-image-id> \
+  --maintenance-contract <reviewed-project-owned-contract.json> \
+  --plan-sha256 <reviewed-init-recover-plan-sha256>
+```
+
+If the inspection job is interrupted or its identity/exit cannot be verified,
+the recorded job keeps recovery blocked. Use `local https recover` only to
+stop the exact recorded job; that stop-only action does not clear the job or
+authorize another initialization attempt. There is no in-tool path to clear a
+stopped inspection job or retry initialization; preserve both volumes for
+Project-owned repair if the operation remains uncertain.
+
+The Project-owned contract
 contains `contractVersion: 1`, a fixed `entrypoint`, `firstInstallArgs` and
 `compatibilityArgs` arrays, a `databaseFile` basename, `keysPath: "/data/keys"`,
 and `imageEnvironment`: the reviewed, exact non-secret `NAME=value` entries
@@ -359,6 +398,104 @@ command before planning again. Recovery removes only verified partial
 resources, preserves an exact recorded app-data volume if one exists, and
 requires the recorded CA root to be absent from Windows trust before removing
 its Caddy volume. Ambiguous identities or a changed Docker engine block recovery.
+
+## Shared workstation gateway building blocks
+
+Deployment also provides deterministic building blocks for an opt-in shared
+multi-application gateway. The current single-app `local https` path above
+remains separate and unchanged; this does not migrate or replace its
+`127.0.0.1:443` runtime.
+
+Gateway state is stored under
+`~/.project-forge/workstation-gateway/`, independently of the checkout. The
+route identity is `(ownerRepo, appSlug, environment, instance="primary")`.
+Its `slotKey` is
+`<appSlug>--<environment>--<sha256(lower(ownerRepo)|appSlug|environment|instance)[:8]>`.
+The checkout path is never part of identity. Both slot keys and canonical
+`host:port` authorities are globally unique in the gateway inventory.
+
+Planning can observe Linux IPv4 route/address tables, Docker IPAM subnets,
+existing route JSON, and (under WSL2) Windows IPv4 routes from
+`Get-NetRoute`. It selects only non-overlapping private `/29` bridges. Each
+application bridge reserves `.1` for the Docker gateway, `.2` for the Caddy
+peer, `.3` for the application, and `.4/31` as Docker's dynamic IPAM range;
+IPv6 is disabled. The application has no published host ports and is attached
+only to its own backend bridge. The gateway is attached to one separate,
+gateway-owned ingress bridge and each application bridge. Caddy binds its
+HTTPS listener only to the ingress-bridge address so backend peers cannot use
+the gateway as a cross-application proxy.
+
+The generated gateway Compose contract pins the existing Caddy image, restarts
+unless stopped, publishes only `127.0.0.1:18443:8443`, and persists `/data`
+and `/config` in stable named volumes. Its admin API is confined to container
+loopback. Caddy disables automatic HTTP redirects, has explicit per-host
+`tls internal`, exact `Host:18443` matchers, and a final `https://:8443`
+internal-TLS `respond 404` catch-all.
+There is no wildcard or on-demand certificate policy. Requests are forwarded
+with the canonical `Host` and `X-Forwarded-Host` including `:18443`; spoofable
+forwarding headers are removed before proxying. `X-Forwarded-For` and
+`X-Real-IP` are set from the observed connection peer. Unknown host authorities
+stop at the 404 handler without an upstream.
+
+`project_forge_deployment.workstation_gateway` exposes read-only route
+planning, exact application-isolation and gateway-peer checks, and explicit
+route reconciliation. Mutations acquire `gateway.lock` before the per-slot
+lock. Config, Compose, state, and route records are promoted from staged
+snapshots; a durable journal chooses the previous or intended complete
+configuration after interruption and preserves sibling routes. Reconcile
+validates Caddy, converges the gateway Compose service, reloads Caddy, and
+checks adapted/live JSON parity. Repeated reconciliation is idempotent.
+The journal persists a unique operation label before Docker creation. Failed
+first-install recovery removes only exact matching labeled gateway/container
+resources under `gateway.lock`; mismatched or ambiguous resources are
+preserved and reported. Named Caddy CA/config volumes are persistent custody
+and are never removed during rollback.
+`reconcile-plan` also exposes any pending journal's phase, selected previous
+or intended snapshot, and recovered route inventory; its digest binds the
+journal and selected state. `reconcile` rechecks that exact plan while holding
+`gateway.lock` before recovery, refusing stale plans instead of silently
+choosing a different recovery outcome.
+
+Use the existing Deployment CLI from the Project root:
+
+```text
+python tools/project-forge-deployment/project-forge-deploy.py local gateway status --json
+python tools/project-forge-deployment/project-forge-deploy.py local gateway plan --owner-repo OWNER/REPO --app-slug SLUG --environment ENV --authority HOST:18443 --app-port PORT --json
+python tools/project-forge-deployment/project-forge-deploy.py local gateway apply --owner-repo OWNER/REPO --app-slug SLUG --environment ENV --authority HOST:18443 --app-port PORT --plan-sha256 REVIEWED_PLAN_SHA256
+python tools/project-forge-deployment/project-forge-deploy.py local gateway reconcile-plan --json
+python tools/project-forge-deployment/project-forge-deploy.py local gateway reconcile --plan-sha256 REVIEWED_PLAN_SHA256
+python tools/project-forge-deployment/project-forge-deploy.py local gateway remove-plan --owner-repo OWNER/REPO --app-slug SLUG --environment ENV --json
+python tools/project-forge-deployment/project-forge-deploy.py local gateway remove --owner-repo OWNER/REPO --app-slug SLUG --environment ENV --plan-sha256 REVIEWED_PLAN_SHA256
+```
+
+`status`, `plan`, `reconcile-plan` and `remove-plan` are read-only.
+`apply`, `reconcile` and `remove` require the exact digest from the matching
+plan plus `[WORKSTATION GATEWAY WRITE]` confirmation unless `--yes` is
+explicitly supplied. A route plan reports the external backend network and
+static application address; the Project-owned application Compose/runtime
+must attach only that application to the exact network, with no published
+ports. Gateway route operations do not start, stop, or migrate application
+containers or data. Every route `apply`, including an already-registered
+route, remains confirmation-gated because pending journal recovery may mutate
+gateway state before the operation determines that no route change is needed.
+Concurrent first-time applies safely create the private gateway state tree
+before serializing route mutations under the global lock.
+`status` verifies the gateway, application network
+endpoints, and adapted/live Caddy configuration. Removal refuses and restores
+the previous route if an application endpoint still uses the backend bridge;
+stop or detach that exact application before reviewing a fresh removal plan.
+These commands never install or remove Windows trust. Trust mutation remains
+a separate explicitly authorized acceptance operation.
+
+The stable data volume retains Caddy's internal CA across gateway restarts.
+The static `.2` peer on each backend bridge is also stable for Auth Kit's
+exact-peer validation. `windows_trust_observation` reuses the existing
+read-only Windows trust observation path; these building blocks never install
+or remove a trust root. Auth identity, SQLite/key custody, and lifecycle
+fencing remain owned by the Authentication Kit and are not implemented here.
+These module primitives are not proof of Docker routing, TLS handshakes,
+Windows trust continuity, or an Auth boundary response; those require the
+separately approved disposable host/container acceptance.
 
 ## Verification
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import sys
 from typing import Any
@@ -23,6 +24,7 @@ from .local_volume_sqlite import operation as volume_operation
 
 
 LOCAL_SQLITE_ENSURE_WRITE_PHRASE = "[LOCAL SQLITE ENSURE]"
+WORKSTATION_GATEWAY_WRITE_PHRASE = "[WORKSTATION GATEWAY WRITE]"
 
 
 def _print(value: Any, *, as_json: bool) -> None:
@@ -92,6 +94,12 @@ def _add_sqlite_identity(parser: argparse.ArgumentParser) -> None:
 
 
 def _add_https_identity(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--owner-repo", required=True)
+    parser.add_argument("--environment", required=True)
+    parser.add_argument("--app-slug", required=True)
+
+
+def _add_gateway_identity(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--owner-repo", required=True)
     parser.add_argument("--environment", required=True)
     parser.add_argument("--app-slug", required=True)
@@ -250,6 +258,23 @@ def build_parser() -> argparse.ArgumentParser:
     https_init_reconcile.add_argument("--image", required=True)
     https_init_reconcile.add_argument("--maintenance-contract", required=True)
     https_init_reconcile.add_argument("--json", action="store_true")
+    https_init_recover_plan = https_actions.add_parser(
+        "init-recover-plan",
+        help="Create a read-only plan to recover exact empty protected enrollment volumes",
+    )
+    _add_https_identity(https_init_recover_plan)
+    https_init_recover_plan.add_argument("--image", required=True)
+    https_init_recover_plan.add_argument("--maintenance-contract", required=True)
+    https_init_recover_plan.add_argument("--json", action="store_true")
+    https_init_recover_apply = https_actions.add_parser(
+        "init-recover-apply",
+        help="Verify and re-arm exact empty protected enrollment volumes",
+    )
+    _add_https_identity(https_init_recover_apply)
+    https_init_recover_apply.add_argument("--image", required=True)
+    https_init_recover_apply.add_argument("--maintenance-contract", required=True)
+    https_init_recover_apply.add_argument("--plan-sha256", required=True)
+    https_init_recover_apply.add_argument("--json", action="store_true")
     trust_status = https_actions.add_parser("trust-status", help="Inspect the exact Windows CurrentUser CA root")
     _add_https_identity(trust_status)
     trust_status.add_argument("--json", action="store_true")
@@ -278,7 +303,175 @@ def build_parser() -> argparse.ArgumentParser:
     _add_https_identity(https_recover)
     https_recover.add_argument("--plan-sha256", help="Reviewed exact stop-only enrollment recovery digest")
     https_recover.add_argument("--json", action="store_true")
+
+    gateway = sub.add_parser(
+        "gateway",
+        help="Manage the shared loopback-only multi-application workstation gateway",
+    )
+    gateway_actions = gateway.add_subparsers(dest="gateway_command", required=True)
+    gateway_status = gateway_actions.add_parser("status", help="Verify gateway, route and live Caddy state")
+    gateway_status.add_argument("--json", action="store_true")
+    gateway_plan = gateway_actions.add_parser("plan", help="Create a read-only application route plan")
+    _add_gateway_identity(gateway_plan)
+    gateway_plan.add_argument("--authority", required=True)
+    gateway_plan.add_argument("--app-port", type=int, default=8080)
+    gateway_plan.add_argument("--json", action="store_true")
+    gateway_apply = gateway_actions.add_parser("apply", help="Apply an exact reviewed application route plan")
+    _add_gateway_identity(gateway_apply)
+    gateway_apply.add_argument("--authority", required=True)
+    gateway_apply.add_argument("--app-port", type=int, default=8080)
+    gateway_apply.add_argument("--plan-sha256", required=True)
+    gateway_apply.add_argument("--yes", action="store_true")
+    gateway_apply.add_argument("--json", action="store_true")
+    gateway_reconcile_plan = gateway_actions.add_parser(
+        "reconcile-plan", help="Create a read-only plan for exact gateway reconciliation"
+    )
+    gateway_reconcile_plan.add_argument("--json", action="store_true")
+    gateway_reconcile = gateway_actions.add_parser(
+        "reconcile", help="Reconcile the exact reviewed gateway state"
+    )
+    gateway_reconcile.add_argument("--plan-sha256", required=True)
+    gateway_reconcile.add_argument("--yes", action="store_true")
+    gateway_reconcile.add_argument("--json", action="store_true")
+    gateway_remove_plan = gateway_actions.add_parser(
+        "remove-plan", help="Create a read-only plan to remove one application route"
+    )
+    _add_gateway_identity(gateway_remove_plan)
+    gateway_remove_plan.add_argument("--json", action="store_true")
+    gateway_remove = gateway_actions.add_parser("remove", help="Remove one exact reviewed application route")
+    _add_gateway_identity(gateway_remove)
+    gateway_remove.add_argument("--plan-sha256", required=True)
+    gateway_remove.add_argument("--yes", action="store_true")
+    gateway_remove.add_argument("--json", action="store_true")
     return parser
+
+
+def _gateway_plan_view(plan: dict[str, Any]) -> dict[str, Any]:
+    from . import shared_gateway_core
+
+    return {
+        **plan,
+        "planSha256": hashlib.sha256(shared_gateway_core.canonical_json(plan)).hexdigest(),
+    }
+
+
+def _local_gateway_main(args: argparse.Namespace) -> int:
+    from . import workstation_gateway
+
+    root = workstation_gateway.gateway_root()
+    if args.gateway_command == "status":
+        _print(workstation_gateway.observe_gateway_status(root), as_json=args.json)
+        return 0
+
+    if args.gateway_command in {"plan", "apply"}:
+        route_plan = workstation_gateway.plan_route(
+            owner_repo=args.owner_repo,
+            app_slug=args.app_slug,
+            environment=args.environment,
+            authority=args.authority,
+            app_port=args.app_port,
+            root=root,
+        )
+        plan = _gateway_plan_view({
+            "route": route_plan["route"],
+            "gateway": route_plan["gateway"],
+            "alreadyRegistered": route_plan["alreadyRegistered"],
+            "applicationNetwork": workstation_gateway.application_network_attachment(route_plan["route"]),
+        })
+        _print(plan, as_json=args.json)
+        if args.gateway_command == "plan":
+            return 0
+        if args.plan_sha256 != plan["planSha256"]:
+            raise DeploymentKitError("The reviewed workstation gateway route plan changed.")
+        _confirm(
+            args,
+            WORKSTATION_GATEWAY_WRITE_PHRASE,
+            f"apply {args.app_slug} ({args.environment}) on the workstation gateway",
+            json_output=args.json,
+        )
+        callbacks = workstation_gateway.docker_callbacks(root, route_plan["gateway"])
+        result = workstation_gateway.apply_route(
+            root,
+            route_plan["route"],
+            route_plan["gateway"]["ingress"],
+            validate=callbacks[0],
+            reconcile_compose=callbacks[1],
+            reload_config=callbacks[2],
+        )
+        _print(
+            {**result, "applicationNetwork": plan["applicationNetwork"]},
+            as_json=args.json,
+        )
+        return 0
+
+    if args.gateway_command in {"reconcile-plan", "reconcile"}:
+        reconcile_plan, callback_state = workstation_gateway.gateway_reconcile_plan(root)
+        if reconcile_plan["gateway"] is None and reconcile_plan["pendingRecovery"] is None:
+            _print({"state": "uninitialized", "mutated": False}, as_json=args.json)
+            return 0
+        plan = _gateway_plan_view(reconcile_plan)
+        _print(plan, as_json=args.json)
+        if args.gateway_command == "reconcile-plan":
+            return 0
+        if args.plan_sha256 != plan["planSha256"]:
+            raise DeploymentKitError("The reviewed workstation gateway reconcile plan changed.")
+        _confirm(
+            args,
+            WORKSTATION_GATEWAY_WRITE_PHRASE,
+            "reconcile workstation gateway resources and Caddy configuration",
+            json_output=args.json,
+        )
+        if callback_state is None:
+            raise DeploymentKitError("Pending gateway recovery has no canonical callback state.")
+        callbacks = workstation_gateway.docker_callbacks(root, callback_state)
+        _print(
+            workstation_gateway.reconcile_gateway(
+                root,
+                validate=callbacks[0],
+                reconcile_compose=callbacks[1],
+                reload_config=callbacks[2],
+                expected_plan=reconcile_plan,
+            ),
+            as_json=args.json,
+        )
+        return 0
+
+    identity = workstation_gateway.gateway_core.application_identity(
+        args.owner_repo, args.app_slug, args.environment
+    )
+    state = workstation_gateway.load_gateway_state(root)
+    route = state["routes"].get(identity["slotKey"]) if state is not None else None
+    plan = _gateway_plan_view({
+        "slotKey": identity["slotKey"],
+        "route": route,
+        "gateway": state,
+    })
+    _print(plan, as_json=args.json)
+    if args.gateway_command == "remove-plan":
+        return 0
+    if route is None or state is None:
+        _print({"state": "absent", "slotKey": identity["slotKey"]}, as_json=args.json)
+        return 0
+    if args.plan_sha256 != plan["planSha256"]:
+        raise DeploymentKitError("The reviewed workstation gateway removal plan changed.")
+    _confirm(
+        args,
+        WORKSTATION_GATEWAY_WRITE_PHRASE,
+        f"remove {args.app_slug} ({args.environment}) from the workstation gateway",
+        json_output=args.json,
+    )
+    callbacks = workstation_gateway.docker_callbacks(root, state)
+    _print(
+        workstation_gateway.remove_route(
+            root,
+            identity["slotKey"],
+            validate=callbacks[0],
+            reconcile_compose=callbacks[1],
+            reload_config=callbacks[2],
+        ),
+        as_json=args.json,
+    )
+    return 0
 
 
 def _local_https_main(args: argparse.Namespace) -> int:
@@ -319,7 +512,10 @@ def _local_https_main(args: argparse.Namespace) -> int:
                  f"stop capture and confirm the exact selected Auth administrator for {args.app_slug}")
         _print(local_https_auth.apply_local_https_auth_enrollment(plan), as_json=args.json)
         return 0
-    if args.https_command in {"init-plan", "init-apply", "init-check", "init-reconcile"}:
+    if args.https_command in {
+        "init-plan", "init-apply", "init-check", "init-reconcile",
+        "init-recover-plan", "init-recover-apply",
+    }:
         maintenance = local_https_auth.normalize_local_https_auth_maintenance_spec(
             owner_repo=args.owner_repo,
             environment=args.environment,
@@ -334,6 +530,22 @@ def _local_https_main(args: argparse.Namespace) -> int:
                 f"reconcile local HTTPS Auth persistence for {args.app_slug} ({args.environment})",
             )
             _print(local_https_auth.reconcile_local_https_auth_initialization(maintenance), as_json=args.json)
+            return 0
+        if args.https_command in {"init-recover-plan", "init-recover-apply"}:
+            plan = local_https_auth.plan_local_https_auth_initialization_recovery(maintenance)
+            _print(plan, as_json=args.json)
+            if args.https_command == "init-recover-plan":
+                return 0
+            if args.plan_sha256 != plan["planSha256"]:
+                raise DeploymentKitError(
+                    "The approved recovery plan changed; review a fresh init-recover-plan before applying."
+                )
+            _confirm(
+                args,
+                local_https_auth.LOCAL_HTTPS_AUTH_RECOVER_PHRASE,
+                f"recover only empty protected local HTTPS Auth persistence for {args.app_slug} ({args.environment})",
+            )
+            _print(local_https_auth.apply_local_https_auth_initialization_recovery(plan), as_json=args.json)
             return 0
         plan = local_https_auth.plan_local_https_auth_initialization(maintenance)
         _print(plan, as_json=args.json)
@@ -553,6 +765,9 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.command == "https":
             return _local_https_main(args)
+
+        if args.command == "gateway":
+            return _local_gateway_main(args)
 
         if args.command == "sqlite-volume":
             return _volume_main(args)

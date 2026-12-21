@@ -16,6 +16,9 @@ import stat
 import subprocess
 import sys
 
+from . import shared_gateway_core as gateway_core
+from .errors import DeploymentKitError
+
 ROOT = Path("/var/lib/project-forge-protected/remote-auth/hybrid")
 PROXY_NAME = "project-forge-caddy"
 BASE_NETWORK = "caddy-net"
@@ -38,8 +41,7 @@ def require(condition, message):
 
 
 def canonical(value):
-    return (json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True,
-                       allow_nan=False) + "\n").encode("ascii")
+    return gateway_core.canonical_json(value)
 
 
 def unique(pairs):
@@ -51,7 +53,7 @@ def unique(pairs):
 
 
 def slot(binding):
-    return binding["appSlug"] + "--" + binding["environment"]
+    return gateway_core.legacy_slot(binding)
 
 
 def normalize_binding(value):
@@ -226,19 +228,11 @@ def load_bindings(root, platform_root, *, uid=0, gid=0):
 
 
 def render_proxy_compose(base, bindings):
-    if not bindings:
-        return base
-    bindings = sorted((normalize_binding(b) for b in bindings), key=lambda b: b["networkName"])
-    original = "    networks:\n      - " + BASE_NETWORK + "\n"
-    require(base.count(original) == 1 and base.endswith("\n  " + BASE_NETWORK + ":\n    external: true\n"),
-            "Unexpected shared proxy Compose template.")
-    service_networks = "    networks:\n      " + BASE_NETWORK + ": {}\n"
-    definitions = ""
-    for b in bindings:
-        network = b["networkName"]
-        service_networks += "      " + network + ":\n        ipv4_address: " + b["proxyIp"] + "\n"
-        definitions += "  " + network + ":\n    external: true\n    name: " + network + "\n"
-    return base.replace(original, service_networks) + definitions
+    try:
+        normalized = [normalize_binding(binding) for binding in bindings]
+        return gateway_core.render_proxy_compose(base, normalized)
+    except DeploymentKitError as error:
+        raise RuntimeError(str(error)) from error
 
 
 def render_public_route(binding, phase):
@@ -248,59 +242,12 @@ def render_public_route(binding, phase):
     connector custody and live visitor-header contract are prerequisites.
     """
     b = normalize_binding(binding)
-    require(phase in ("CLOSED", "CAPTURE", "SERVE"), "Explicit hybrid public phase required.")
-    host = b["publicHostname"]
-    matcher = "@pf_hybrid_" + hashlib.sha256(slot(b).encode("ascii")).hexdigest()[:20]
-    tick = chr(96)
-    text = (matcher + " expression " + tick + "{http.request.hostport} == " +
-            json.dumps(host) + tick + "\nhandle " + matcher + " {\n    route {\n"
-            '        header Cache-Control "no-store"\n')
-    if phase == "CLOSED":
-        return text + "        respond 404\n    }\n}\n"
-
-    # Reuse the pinned protected-origin positive IP grammar. Caddy 2.8.4
-    # joins duplicate request header values with a comma; exact equality
-    # and this anchored grammar therefore reject duplicates and lists.
-    from .remote_auth_public import IP_PATTERN
-    client = "{http.request.header.CF-Connecting-IP}"
-    # Unicode escape literals avoid Caddy's brace-placeholder expansion.
-    visitor = json.dumps('{"scheme":"https"}').replace("{", r"\u007b").replace("}", r"\u007d")
-    secure = ('{http.request.header.X-Forwarded-Proto} == "https" && '
-              '{http.request.header.CF-Visitor} == ' + visitor + " && " +
-              client + ".matches(" + json.dumps(IP_PATTERN) + ") && " +
-              client + ' != "0.0.0.0" && !' + client + '.matches("^[:0]+$")')
-    if phase == "CAPTURE":
-        # Auth Kit leaves ASP.NET Core 10.0.14 ResponseMode at FormPost.
-        # Check raw request URI (not merely decoded path) for capture;
-        # these form, health and callback requests need no query string.
-        secure += (' && (({http.request.method} == "GET" && '
-                   '{http.request.uri} in ["/health", "/local-admin"]) || '
-                   '({http.request.method} == "POST" && '
-                   '{http.request.uri} in ["/api/auth/local-admin", "/signin-pf-google"]))')
-    else:
-        text += ('        @enrollment path /local-admin /local-admin/* '
-                 '/api/auth/local-admin /api/auth/local-admin/* /oidc /oidc/*\n'
-                 '        respond @enrollment 404\n')
-    text += "        @admitted expression " + tick + secure + tick + "\n"
-    text += ("        handle @admitted {\n"
-             "            request_header -X-Forwarded-*\n"
-             "            request_header -X-Real-IP\n"
-             "            reverse_proxy " + b["appIp"] + ":8080 {\n"
-             "                header_up Host " + host + "\n"
-             "                header_up X-Forwarded-Host " + host + "\n"
-             "                header_up X-Forwarded-Proto https\n"
-             "                header_up X-Forwarded-For " + client + "\n"
-             "                header_up X-Real-IP " + client + "\n"
-             "                header_up -Forwarded\n"
-             "                header_up -True-Client-IP\n"
-             "                header_up -CF-Visitor\n"
-             "                header_up -CF-Connecting-IP\n"
-             "            }\n"
-             "        }\n"
-             "        respond 404\n"
-             "    }\n"
-             "}\n")
-    return text
+    try:
+        return gateway_core.render_hybrid_public_route(
+            b, phase, normalize=normalize_binding
+        )
+    except DeploymentKitError as error:
+        raise RuntimeError(str(error)) from error
 
 
 def closed_route(binding):

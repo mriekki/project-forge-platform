@@ -132,6 +132,10 @@
       "destination": "tools/project-forge-deployment/project_forge_deployment/hybrid_enrollment.py"
     },
     {
+      "source": "src/project_forge_deployment/shared_gateway_core.py",
+      "destination": "tools/project-forge-deployment/project_forge_deployment/shared_gateway_core.py"
+    },
+    {
       "source": "src/project_forge_deployment/release_reconciliation.py",
       "destination": "tools/project-forge-deployment/project_forge_deployment/release_reconciliation.py"
     },
@@ -166,6 +170,10 @@
     {
       "source": "src/project_forge_deployment/local_cli.py",
       "destination": "tools/project-forge-deployment/project_forge_deployment/local_cli.py"
+    },
+    {
+      "source": "src/project_forge_deployment/workstation_gateway.py",
+      "destination": "tools/project-forge-deployment/project_forge_deployment/workstation_gateway.py"
     },
     {
       "source": "src/project_forge_deployment/local_extensions.py",

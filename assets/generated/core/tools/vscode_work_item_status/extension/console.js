@@ -15,11 +15,12 @@ const ACTIONS = [
   ['testBrowser', 'Run Browser Tests', 'globe'],
   ['testCoverage', 'Generate Coverage Report', 'graph'],
   ['testAccessibility', 'Run Accessibility Tests', 'accessibility'],
-  ['build', 'Build', 'tools'], ['run', 'Run', 'play'], ['stop', 'Stop', 'debug-stop'],
-  ['restart', 'Restart', 'debug-restart'], ['debug', 'Debug', 'debug-alt'],
+  ['build', 'Build', 'tools'], ['run', 'Run (:18443 HTTPS)', 'play'], ['stop', 'Stop (:18443 HTTPS)', 'debug-stop'],
+  ['restart', 'Restart', 'debug-restart'], ['debug', 'Debug (F5 Fast Loopback)', 'debug-alt'],
   ['test', 'Test', 'beaker'], ['status', 'Status', 'pulse'], ['setup', 'Setup', 'gear'],
   ['pullLatest', 'Pull Latest', 'cloud-download'], ['gitStatus', 'Git Status', 'git-branch'],
   ['ciStatus', 'PR / CI Status', 'checklist'], ['backlog', 'Open Backlog', 'list-tree'],
+  ['shipPr', 'Ship PR', 'git-pull-request-create'],
   ['doctor','Environment Check','check-circle'], ['docs','Open Documentation','book-open'],
   ['learning','Learning & Coaching','mortar-board'],
   ['update','Update Project Forge','cloud-download'], ['usageReport','Usage Report','graph'],
@@ -33,13 +34,13 @@ const taskActions = new Set(['build', 'run', 'stop', 'restart', 'test', 'status'
 const GROUPS = [
   {name:'Development', actions:['build','run','stop','restart','debug','test']},
   {name:'Testing', actions:[...TEST_ACTIONS.keys()]},
-  {name:'Workspace', actions:['status','gitStatus','pullLatest','ciStatus','backlog']},
+  {name:'Workspace', actions:['status','gitStatus','pullLatest','ciStatus','backlog','shipPr']},
   {name:'Project Forge', actions:['doctor','setup','update','docs']},
   {name:'Usage', actions:['usageReport','usageSetup','usageInsights','usageWatchStart','usageWatchStop']},
   {name:'Learning & Coaching', actions:['learning']},
 ];
 const GROUP_STATE = 'projectForge.console.hiddenGroups';
-const DEFAULT_HIDDEN = ['Usage','Learning & Coaching'];
+const DEFAULT_HIDDEN = ['Usage'];
 function observedConsoleActivation(vscode,row) {
   if(!row || !['already-complete','completed'].includes(row.state) || !row.installedPath) return false;
   const extension=vscode.extensions?.getExtension('project-forge.project-forge-work-item-status');
@@ -70,24 +71,23 @@ function installedVersion(root) {
   return baseline.version+' · '+baseline.profile;
 }
 const DOCS = [
-  ['Project README','README.md'], ['Product requirements','docs/product/PRODUCT_BRIEF.md'],
+  ['Workflow cheat sheet','WORKFLOW.md'], ['Project README','README.md'],
+  ['Product requirements','docs/product/PRODUCT_BRIEF.md'],
   ['Implementation roadmap','docs/product/IMPLEMENTATION_ROADMAP.md'],
   ['Architecture','docs/architecture/OVERVIEW.md'], ['Architecture','docs/architecture/overview.md'],
+  ['Project Forge engineering guide','docs/project-forge/PROJECT_FORGE_ENGINEERING_GUIDE.md'],
+  ['Developer environments','docs/project-forge/DEVELOPER_ENVIRONMENTS.md'],
   ['Local development commands','docs/process/LOCAL_DEVELOPMENT_COMMANDS.md'],
-  ['Setup acceptance','docs/process/SETUP_ACCEPTANCE_CHECKLIST.md'],
-  ['Workstation maintenance','docs/process/WORKSTATION_MAINTENANCE.md'],
-  ['PR workflow','docs/process/PR_WORKFLOW.md'], ['Source development','docs/development/AI_DEVELOPMENT.md'],
-  ['Source validation','docs/development/TESTING.md'],
-  ['Forge update workflow','.agents/skills/project-forge-update/SKILL.md'],
+  ['Local development commands','docs/project-forge/LOCAL_DEVELOPMENT_COMMANDS.md'],
+  ['AI development','docs/development/AI_DEVELOPMENT.md'],
+  ['Testing','docs/development/TESTING.md'],
+  ['Project Forge update skill','.agents/skills/project-forge-update/SKILL.md'],
 ];
 const LEARNING_DOCS = [
   ['Engineering learning workbook','learning/ENGINEERING_LEARNING_WORKBOOK.md'],
   ['Learning map','learning/LEARNING_MAP.md'], ['Learning progress','learning/LEARNING_PROGRESS.md'],
-  ['Coaching guide','docs/process/COACHING_GUIDE.md'],
-  ['Database workbench','docs/process/DATABASE_LEARNING_WORKBENCH.md'],
-  ['System design workbench','docs/process/SYSTEM_DESIGN_LEARNING_WORKBENCH.md'],
 ];
-const LEARNING_SKILLS=['coach','code-walkthrough','learning-review','db-lab','system-lab'];
+const LEARNING_SKILLS=['learn'];
 function documentationChoices(root,learning=false) {
   const candidates=learning ? LEARNING_DOCS : DOCS;
   const choices=[];
@@ -96,6 +96,8 @@ function documentationChoices(root,learning=false) {
     if (isSource(root) && !relative.startsWith('.agents/')) {
       if(relative.startsWith('learning/')) alternatives.push('packages/core/core/'+relative);
       if(relative.startsWith('docs/process/')) alternatives.push('packages/core/core/process/'+path.basename(relative));
+      if(relative.startsWith('docs/product/')) alternatives.push('packages/core/core/docs/product/'+path.basename(relative));
+      if(relative.startsWith('docs/project-forge/')) alternatives.push('packages/core/core/docs/project-forge/'+path.basename(relative));
     }
     for(const rel of alternatives) {
       const target=safeFile(root,rel);
@@ -377,6 +379,39 @@ function activateConsole(context, vscode, deps) {
   const refuse = msg => vscode.window.showWarningMessage('Project Forge: '+msg);
   const refresh = () => emitter.fire();
   const getTasks = () => vscode.tasks.fetchTasks();
+  const specWatchers = new Map();
+  function updateSpecWatchers() {
+    const activeRoots=new Set(folders().map(folder=>folder.uri.fsPath));
+    for(const [root,handles] of specWatchers) if(!activeRoots.has(root)) {
+      for(const handle of handles) handle.dispose();
+      specWatchers.delete(root);
+    }
+    if(typeof vscode.workspace.createFileSystemWatcher!=='function'||
+       typeof vscode.RelativePattern!=='function') return;
+    for(const root of activeRoots) {
+      if(specWatchers.has(root)) continue;
+      const handles=[];
+      try {
+        for(const pattern of ['.project-forge','.project-forge/spec.md']) {
+          const watcher=vscode.workspace.createFileSystemWatcher(new vscode.RelativePattern(
+            (vscode.workspace.workspaceFolders||[]).find(folder=>folder.uri.fsPath===root),pattern));
+          const listeners=[];
+          for(const method of ['onDidChange','onDidCreate','onDidDelete']) {
+            if(typeof watcher[method]==='function') listeners.push(watcher[method](refresh));
+          }
+          handles.push({dispose(){for(const listener of listeners) listener?.dispose?.();watcher.dispose();}});
+        }
+        specWatchers.set(root,handles);
+      } catch {
+        for(const handle of handles) handle.dispose();
+      }
+    }
+  }
+  context.subscriptions.push({dispose(){
+    for(const handles of specWatchers.values()) for(const handle of handles) handle.dispose();
+    specWatchers.clear();
+  }});
+  updateSpecWatchers();
   const launchConfigs = f => {
     const declared = vscode.workspace.getConfiguration('launch',f.uri).inspect('configurations');
     // Never dispatch user-global launch settings or another root's configuration.
@@ -388,6 +423,13 @@ function activateConsole(context, vscode, deps) {
     if (vscode.workspace.isTrusted !== true) throw Error('A trusted Project workspace is required');
     let roots = folders();
     if (!roots.length) throw Error('Open a supported Project Forge workspace');
+    if (action === 'shipPr') roots = roots.filter(f => Boolean(safeFile(f.uri.fsPath,
+      isSource(f.uri.fsPath) ? 'tools/dev/forge.py' : 'tools/project-forge-core/forge_cli.py')));
+    if (action === 'openSpec') roots = roots.filter(f => Boolean(safeFile(f.uri.fsPath, '.project-forge/spec.md')));
+    if (action === 'workflowCheatSheet') roots = roots.filter(f => Boolean(safeFile(f.uri.fsPath, 'WORKFLOW.md')));
+    if (!roots.length) throw Error(action === 'shipPr' ? 'Read-only preflight helper unavailable' :
+      action === 'openSpec' ? 'No workspace spec is available' : action === 'workflowCheatSheet' ?
+        'WORKFLOW.md is unavailable in this workspace' : 'Open a supported Project Forge workspace');
     if (TEST_ACTIONS.has(action)) {
       const tasks = await getTasks();
       roots = roots.filter(f => matchingTasks(tasks,f,action).length > 0);
@@ -459,6 +501,59 @@ function activateConsole(context, vscode, deps) {
     const executable=process.platform==='win32'?'python':'python3';
     return command(executable,['-B',target,...args],root,timeout);
   }
+  function routingDetails(report) {
+    const targets=[];
+    function visit(value, relevant=false) {
+      if(Array.isArray(value)) {
+        for(const entry of value) visit(entry,relevant);
+        return;
+      }
+      if(!value||typeof value!=='object') return;
+      if(relevant&&typeof value.status==='string') {
+        targets.push({name:typeof value.name==='string'?value.name:'routing',status:value.status});
+      }
+      for(const [key,child] of Object.entries(value)) {
+        visit(child,relevant||/routing|subagent|target|model/i.test(key));
+      }
+    }
+    visit(report);
+    const needsUpdate=targets.some(row=>row.status==='needs-update');
+    const known=targets.length>0&&targets.every(row=>['configured','updated','needs-update','missing'].includes(row.status));
+    return {state:needsUpdate?'needs-update':known?'configured':'unknown',targets};
+  }
+  async function globalRouting(folder,apply=false) {
+    const root=folder.uri.fsPath;
+    const relative=isSource(root)?'tools/dev/forge.py':'tools/project-forge-core/forge_cli.py';
+    if(!safeFile(root,relative)) return {state:'unavailable',targets:[]};
+    ensureSelected(folder);
+    const result=await python(root,relative,apply?['setup','--apply','--json']:['setup','--check','--json'],60000);
+    if(!result.ok) return {state:'unavailable',targets:[]};
+    try {
+      const details=routingDetails(JSON.parse(result.value));
+      ensureSelected(folder);
+      return details;
+    } catch {return {state:'unavailable',targets:[]};}
+  }
+  function routingLine(report) {
+    const detail=report.targets.filter(row=>/^[A-Za-z0-9._-]{1,60}$/.test(row.name))
+      .map(row=>row.name+'='+row.status).join(', ');
+    return 'Global subagent routing (Luna / Terra): '+report.state+(detail?' · '+detail:'');
+  }
+  async function configureGlobalRouting(folder) {
+    const report=await globalRouting(folder);
+    channel.appendLine(routingLine(report));
+    if(report.state!=='needs-update') return;
+    const answer=await vscode.window.showWarningMessage(
+      'Global subagent model routing needs an update. Apply it to user-global Copilot and VS Code settings? This is separate from Project setup.',
+      {modal:true},'Apply Routing');
+    if(answer!=='Apply Routing') {
+      channel.appendLine('Global subagent routing was not changed.');
+      return;
+    }
+    const applied=await globalRouting(folder,true);
+    channel.appendLine('Global routing apply: '+applied.state+(applied.targets.length?
+      ' · '+applied.targets.map(row=>row.name+'='+row.status).join(', '):''));
+  }
   const readinessRelative='tools/project-forge-setup/readiness.py';
   function readinessAvailable(root) {return !isSource(root)&&Boolean(safeFile(root,readinessRelative));}
   async function localReadiness(folder,apply=false) {
@@ -523,6 +618,7 @@ function activateConsole(context, vscode, deps) {
       lines.push('Local Core baseline: '+(baseline.ok&&/Core baseline integrity: PASS/.test(baseline.value)?'PASS (recorded hashes only)':'action needed or unavailable; use /project-forge-update'));
       await localReadiness(folder);
     }
+    lines.push(routingLine(await globalRouting(folder)));
     const identity=await checkoutEvidence(root,command);
     lines.push('Git/GitHub access: '+(identity?.repo&&!identity.error?'verified repository access':'unavailable'));
     if(!isSource(root)) {
@@ -540,6 +636,58 @@ function activateConsole(context, vscode, deps) {
     ensureSelected(folder);
     for(const line of lines) channel.appendLine(line);
     channel.show(true);
+  }
+  async function selectedShortcutFolder(rootPath,action) {
+    if(rootPath===undefined) return chooseFolder(action);
+    const folder=folders().find(candidate=>candidate.uri.fsPath===rootPath);
+    if(!folder) throw Error('Workspace changed; select the Project again');
+    ensureSelected(folder);
+    return folder;
+  }
+  async function openSpec(rootPath) {
+    const folder=await selectedShortcutFolder(rootPath,'openSpec');
+    if(!folder) return;
+    const target=safeFile(folder.uri.fsPath,'.project-forge/spec.md');
+    if(!target) throw Error('Workspace spec is unavailable or not contained in this Project');
+    ensureSelected(folder);
+    await vscode.commands.executeCommand('projectForge.openReviewArtifact',{path:target});
+  }
+  async function openWorkflow(rootPath) {
+    const folder=await selectedShortcutFolder(rootPath,'workflowCheatSheet');
+    if(!folder) return;
+    const target=safeFile(folder.uri.fsPath,'WORKFLOW.md');
+    if(!target) throw Error('WORKFLOW.md is unavailable or not contained in this Project');
+    ensureSelected(folder);
+    try {await vscode.commands.executeCommand('markdown.showPreview',vscode.Uri.file(target));}
+    catch {
+      ensureSelected(folder);
+      await vscode.commands.executeCommand('projectForge.openReviewArtifact',{path:target});
+    }
+  }
+  async function copyExec() {
+    await vscode.env.clipboard.writeText('/exec');
+    await vscode.window.showInformationMessage('Copied "/exec". Open + New Chat on Luna (gpt-6-luna) before pasting to keep 97% prompt-cache efficiency.');
+  }
+  async function shipPreflight(folder) {
+    const root=folder.uri.fsPath;
+    const sourceRepo=isSource(root);
+    const relative=sourceRepo?'tools/dev/forge.py':'tools/project-forge-core/forge_cli.py';
+    const args=sourceRepo?['preflight']:['preflight','--json'];
+    const result=await python(root,relative,args,60000);
+    if(!result.ok) throw Error('Read-only preflight unavailable');
+    try {JSON.parse(result.value);}catch {throw Error('Read-only preflight returned invalid JSON');}
+    ensureSelected(folder);
+    channel.appendLine('Read-only preflight:');
+    channel.appendLine(result.value);
+    channel.show(true);
+    const choice=await vscode.window.showInformationMessage(
+      'Project Forge: Read-only preflight complete; no files were pushed and no PR was created.',
+      'Copy forge ship command'
+    );
+    if(choice==='Copy forge ship command') {
+      const cliCmd='python3 -B '+relative+' ship ';
+      await vscode.env.clipboard.writeText(cliCmd);
+    }
   }
   const stableByRoot=new Map();
   const usageHelper=root=>isSource(root)?'packages/core/tools/copilot_usage/usage.py':'tools/project-forge-copilot-usage/usage.py';
@@ -1052,6 +1200,7 @@ function activateConsole(context, vscode, deps) {
           await notify(task.name+' completed');
           if(action==='setup') {
             const report=await localReadiness(folder,true);
+            await configureGlobalRouting(folder);
             await offerUsage(folder,report);
           }
         }
@@ -1093,14 +1242,24 @@ function activateConsole(context, vscode, deps) {
         channel.show(true);
       } else if (action==='ciStatus') {
         await ciStatus(root);
+      } else if (action==='shipPr') {
+        await shipPreflight(folder);
       } else if (action==='backlog') {
         const source = await workspaceSource(root);
         if (source.error) throw Error('Workspace work-item authority unavailable');
-        if (isSource(root) || source.source==='github-issues') {
+        if (isSource(root) || source.source==='github-issues' || source.source==='hybrid') {
           const identity = await checkoutEvidence(root,command);
           ensureSelected(folder);
           if (identity.error) throw Error('Verified GitHub origin required');
-          await vscode.env.openExternal(vscode.Uri.parse('https://github.com/'+identity.repo+'/issues'));
+          const issuesUrl='https://github.com/'+identity.repo+'/issues';
+          if(source.source==='hybrid') {
+            const selected=await vscode.window.showQuickPick([
+              {label:'Project Forge Work Items',target:'workItems'},
+              {label:'GitHub Issues',description:issuesUrl,target:'github'},
+            ],{placeHolder:'Open local and linked work-item evidence'});
+            if(selected?.target==='workItems') await vscode.commands.executeCommand('projectForge.workItems.focus');
+            else if(selected?.target==='github') await vscode.env.openExternal(vscode.Uri.parse(issuesUrl));
+          } else await vscode.env.openExternal(vscode.Uri.parse(issuesUrl));
         } else if (source.source==='local-docs') {
           await vscode.commands.executeCommand('projectForge.workItems.focus');
         } else throw Error('Use the configured work-item tracker directly; this console does not change authority');
@@ -1122,9 +1281,18 @@ function activateConsole(context, vscode, deps) {
       const hasTesting=id=>roots.some(f=>matchingTasks(testingTasks,f,id).length>0);
       if (!node) {
         const hidden=hiddenGroups(context.globalState?.get(GROUP_STATE));
-        return GROUPS.filter(g=>!hidden.includes(g.name) && (g.name!=='Testing' || g.actions.some(hasTesting))).map(g=>({group:g.name,
-          description:g.name==='Project Forge'&&single?installedVersion(single.uri.fsPath)+(stableByRoot.has(single.uri.toString())?' · stable observed '+stableByRoot.get(single.uri.toString()):''):undefined}));
+        const shortcuts=[];
+        if(roots.some(folder=>safeFile(folder.uri.fsPath,'WORKFLOW.md')))
+          shortcuts.push({action:['workflowCheatSheet','Workflow Cheat Sheet','book'],available:true});
+        for(const folder of roots) if(safeFile(folder.uri.fsPath,'.project-forge/spec.md'))
+          shortcuts.push({group:'Spec Ready (.project-forge/spec.md)',description:roots.length>1?folder.name:undefined,specRoot:folder.uri.fsPath});
+        return [...shortcuts,...GROUPS.filter(g=>!hidden.includes(g.name) && (g.name!=='Testing' || g.actions.some(hasTesting))).map(g=>({group:g.name,
+          description:g.name==='Project Forge'&&single?installedVersion(single.uri.fsPath)+(stableByRoot.has(single.uri.toString())?' · stable observed '+stableByRoot.get(single.uri.toString()):''):undefined}))];
       }
+      if(node.specRoot) return [
+        {action:['openSpec','Open Spec','file'],available:true,arguments:[node.specRoot]},
+        {action:['copyExec','Copy "/exec" (+ New Chat -> Luna)','clippy'],available:true},
+      ];
       const group=GROUPS.find(g=>g.name===node.group);
       if(!group) return [];
       if(group.name==='Testing') return group.actions.filter(hasTesting).map(id=>({
@@ -1133,6 +1301,8 @@ function activateConsole(context, vscode, deps) {
       let tasks=[],configs=[];
       if(single) {try {tasks=await getTasks();configs=launchConfigs(single);} catch {}}
       function available(id) {
+        if(id==='shipPr') return roots.some(folder=>Boolean(safeFile(folder.uri.fsPath,
+          isSource(folder.uri.fsPath)?'tools/dev/forge.py':'tools/project-forge-core/forge_cli.py')));
         if(!single) return true;
         const root=single.uri.fsPath;
         if(id==='usageWatchStop') return Boolean(watch||watchStarting);
@@ -1149,7 +1319,7 @@ function activateConsole(context, vscode, deps) {
     },
     getTreeItem(node) {
       if (node.group) {
-        const item=new vscode.TreeItem(node.group,node.group==='Development'?vscode.TreeItemCollapsibleState.Expanded:vscode.TreeItemCollapsibleState.Collapsed);
+        const item=new vscode.TreeItem(node.group,node.specRoot||node.group==='Development'?vscode.TreeItemCollapsibleState.Expanded:vscode.TreeItemCollapsibleState.Collapsed);
         item.id='projectForge.console.group.'+node.group;
         if(node.description) item.description=node.description;
         return item;
@@ -1157,8 +1327,9 @@ function activateConsole(context, vscode, deps) {
       const [id,label,icon]=node.action;
       const item=new vscode.TreeItem(label,vscode.TreeItemCollapsibleState.None);
       item.iconPath=new vscode.ThemeIcon(icon);
-      if(node.available) item.command={command:prefix+id,title:label};
+      if(node.available) item.command={command:prefix+id,title:label,...(node.arguments?{arguments:node.arguments}:{})};
       else {item.description='Unavailable';item.tooltip='No applicable declared task, helper or documentation is available in this Project.';}
+      if(id==='shipPr') item.tooltip='Runs read-only preflight only; it does not push changes or create a PR.';
       return item;
     }
   };
@@ -1166,6 +1337,7 @@ function activateConsole(context, vscode, deps) {
     vscode.workspace.onDidChangeWorkspaceFolders(()=>{
       if(watch&&!allowed(watch.selection.folder)) stopWatch('Workspace changed');
       if(watchStarting) stopWatch('Workspace changed during setup');
+      updateSpecWatchers();
       refresh();
     }),vscode.workspace.onDidChangeConfiguration(()=>{
       if(watch&&(!allowed(watch.selection.folder)||JSON.stringify(usageNativeState(vscode,watch.selection.folder))!==watch.selection.native))
@@ -1175,6 +1347,18 @@ function activateConsole(context, vscode, deps) {
     vscode.commands.registerCommand(prefix+'refresh',refresh),
     vscode.commands.registerCommand(prefix+'configureGroups',()=>configureGroups()),
     vscode.commands.registerCommand(prefix+'restoreGroups',()=>configureGroups(true)),
+    vscode.commands.registerCommand(prefix+'workflowCheatSheet',async rootPath=>{
+      try {await openWorkflow(rootPath);}
+      catch(error) {await refuse(error instanceof Error&&!error.code?error.message:'Workflow guide unavailable');}
+    }),
+    vscode.commands.registerCommand(prefix+'openSpec',async rootPath=>{
+      try {await openSpec(rootPath);}
+      catch(error) {await refuse(error instanceof Error&&!error.code?error.message:'Workspace spec unavailable');}
+    }),
+    vscode.commands.registerCommand(prefix+'copyExec',async ()=>{
+      try {await copyExec();}
+      catch {await refuse('Clipboard unavailable; no AI was invoked.');}
+    }),
     vscode.commands.registerCommand(prefix+'open',async () => {
       if (vscode.workspace.isTrusted !== true || !folders().length) {
         await refuse('Open a trusted Project Forge workspace');

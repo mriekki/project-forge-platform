@@ -7,6 +7,7 @@ var localBackup = args is ["local-backup"];
 var localRotate = args is ["local-rotate"];
 var localArm = args is ["local-admin-arm"];
 var localConfirm = args is ["local-admin-confirm"];
+var devLoopback = args is ["dev-loopback"];
 var remoteCapture = args is ["remote-capture"];
 var remoteRecoveredServe = args is ["remote-recovered-serve"];
 var remoteServe = args is ["remote-serve"] || remoteRecoveredServe;
@@ -18,9 +19,31 @@ var remoteOperator = args is [string mode] && mode is
     "remote-recover-held" or "remote-recovery-inspect" or
     "remote-recovery-authorize-completion" or "remote-recovery-complete";
 var builder = WebApplication.CreateBuilder(
-    localServe || localInit || localBackup || localRotate || localArm || localConfirm ||
+    devLoopback || localServe || localInit || localBackup || localRotate || localArm || localConfirm ||
     remoteCapture || remoteServe || remoteOperator
         ? Array.Empty<string>() : args);
+if (devLoopback)
+{
+    using var dev = ProjectAuthLocalDevLoopback.Activate(builder, explicitlyOptedIn: true);
+    await using var devApp = builder.Build();
+    dev.MapSyntheticAuth(devApp);
+    await devApp.StartAsync();
+    try
+    {
+        ProjectAuthLocalDevLoopback.VerifyLoopbackSockets(devApp);
+        foreach (var address in devApp.Services
+                     .GetRequiredService<Microsoft.AspNetCore.Hosting.Server.IServer>()
+                     .Features.Get<Microsoft.AspNetCore.Hosting.Server.Features.IServerAddressesFeature>()!
+                     .Addresses)
+            Console.WriteLine("Disposable Auth dev-loopback listening at " + address);
+        await devApp.WaitForShutdownAsync();
+    }
+    finally
+    {
+        await devApp.StopAsync();
+    }
+    return;
+}
 if (localArm || localConfirm)
 {
     if (Console.IsInputRedirected || Console.IsOutputRedirected)
@@ -28,7 +51,10 @@ if (localArm || localConfirm)
     var admin = new ProjectAuthLocalAdministrator(builder.Configuration);
     if (localArm)
     {
-        Console.WriteLine("Open https://localhost/local-admin in the trusted local browser.");
+        var publicOrigin = builder.Configuration["ProjectForge:Authentication:PublicOrigin"];
+        if (!Uri.TryCreate(publicOrigin, UriKind.Absolute, out var origin))
+            throw new InvalidOperationException("Configured Auth PublicOrigin is required for local administrator setup.");
+        Console.WriteLine($"Open {origin.GetLeftPart(UriPartial.Authority)}/local-admin in the trusted local browser.");
         Console.WriteLine("One-time challenge (do not share): " + admin.Arm(DateTimeOffset.UtcNow));
     }
     else
