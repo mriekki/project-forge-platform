@@ -88,10 +88,12 @@ test('handoff migration guidance is generic and repository-authoritative', async
   assert.doesNotMatch(migration, /Lean operating-model/);
 });
 
-test('alignment workflow runs after successful npm publication and after descriptor changes', async () => {
+test('alignment workflow runs on descriptor PRs, main pushes, and manual dispatch without premature pre-receipt false failures', async () => {
   const workflow = await text('.github/workflows/chatgpt-contract-alignment.yml');
-  assert.match(workflow, /workflows: \["Publish npm Package"\]/);
-  assert.match(workflow, /github\.event\.workflow_run\.conclusion == 'success'/);
+  assert.doesNotMatch(workflow, /workflow_run:/);
+  assert.match(workflow, /pull_request:/);
+  assert.match(workflow, /push:\s*\n\s*branches: \[main\]/);
+  assert.match(workflow, /workflow_dispatch:/);
   assert.match(workflow, /chatgpt\/current\.json/);
   assert.match(workflow, /check-chatgpt-contract-alignment\.mjs/);
 });
