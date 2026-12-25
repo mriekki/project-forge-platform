@@ -188,6 +188,10 @@
       "destination": "tools/project-forge-deployment/project_forge_deployment/local_https_schema_migration.py"
     },
     {
+      "source": "src/project_forge_deployment/local_rollout.py",
+      "destination": "tools/project-forge-deployment/project_forge_deployment/local_rollout.py"
+    },
+    {
       "source": "src/project_forge_deployment/local_runtime.py",
       "destination": "tools/project-forge-deployment/project_forge_deployment/local_runtime.py"
     },

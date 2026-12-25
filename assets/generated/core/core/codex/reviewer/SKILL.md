@@ -1,13 +1,14 @@
 ---
 name: reviewer
-description: "Compatibility entry for the read-only /review workflow."
-user-invocable: true
+description: "Compatibility entry for the read-only /review-work-item workflow."
+user-invocable: false
 disable-model-invocation: true
 ---
 # Codex Reviewer
 
-Use `/review` for the canonical, read-only review of the accepted scope, exact diff, and actual test evidence.
-Do not edit files, expand scope, or treat review as Builder approval.
+Use `/review-work-item` for the canonical workflow. **Check #1 — Work-Item Completeness:** read the full Issue or authoritative `brief.md` and match its criteria to the approved spec and exact diff, honoring only an approved `[PARTIAL SLICE]`.
+
+Read the ticket's `review-record --status` first; after pass 1, verify prior blockers and only newly block on security/credential leaks, data loss, or broken Issue criteria. Return structured findings for `/review-work-item` to persist in `.project-forge/review-<slug>.md`. Do not edit implementation or Git.
 Use **READY**, **CHANGES REQUIRED**, or **INSUFFICIENT EVIDENCE** with concise evidence and next action.
 Keep findings tied to changed behavior.
 State missing validation without guessing.

@@ -1157,6 +1157,21 @@ mode supports Linux/WSL2 only; direct Windows-host execution is refused, and no
 Windows ACL behavior is claimed. This sample mode is not a generated-runtime
 or deployment workflow.
 
+Applications can opt in to disposable schema reset by passing an explicit
+target schema version and fingerprint, supported source fingerprints by
+version, and a read-only schema inspector to `ProjectAuthLocalDevLoopback`.
+Reset is limited to a checkout-bound ephemeral store at an exact supported
+older schema. A policy-version change alone leaves the database untouched;
+the usual policy admission rules still apply. Newer, unknown, mismatched and
+legacy unbound stores are not reset.
+
+The dev host leases the store before opening it and through disposal. If a
+pre-lease host is running or cannot be ruled out, reset refuses; shut down
+the old host normally before retrying. Reset requires exclusive SQLite
+access without WAL or journal sidecars. It builds and validates a separate
+synthetic database before replacing the old one; failed seeding leaves the
+original intact. This is not a migration or recovery path for enrolled data.
+
 ### Candidate local first-administrator authorization
 
 Only `local-serve` registers the one-shot coordinator and local browser

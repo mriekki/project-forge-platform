@@ -218,6 +218,15 @@ def build_parser() -> argparse.ArgumentParser:
     https_status = https_actions.add_parser("status", help="Inspect local Auth HTTPS resources and trust state")
     _add_https_identity(https_status)
     https_status.add_argument("--json", action="store_true")
+    for action in ("rollout-status", "rollout-prepare", "rollout-apply", "rollout-stop-prepare", "rollout-stop-apply"):
+        rollout = https_actions.add_parser(action, help="Observe dedicated enrolled HTTPS rollout evidence")
+        _add_https_identity(rollout)
+        if action in {"rollout-prepare", "rollout-apply"}:
+            rollout.add_argument("--image", required=True, help="Exact locally built successor image ID")
+            rollout.add_argument("--source-commit", required=True, help="Exact source commit of the build")
+        if action.endswith("-apply"):
+            rollout.add_argument("--expected-state", required=True, help="Exact subject confirmed by the operator")
+        rollout.add_argument("--json", action="store_true")
     https_plan = https_actions.add_parser("plan", help="Create a read-only local Auth HTTPS deployment plan")
     _add_https_spec(https_plan)
     https_plan.add_argument("--json", action="store_true")
@@ -486,6 +495,23 @@ def _local_https_main(args: argparse.Namespace) -> int:
         _print(local_https_auth.local_https_auth_status_for_identity(**identity), as_json=args.json)
         return 0
     owner = {"ownerRepo": args.owner_repo, "appSlug": args.app_slug, "environment": args.environment}
+    if args.https_command.startswith("rollout-"):
+        from . import local_rollout
+
+        if args.https_command == "rollout-apply":
+            evidence = local_rollout.apply(owner, args.image, args.source_commit, args.expected_state)
+            _print(evidence, as_json=args.json)
+            return 1 if evidence["failedStep"] is not None else 0
+        if args.https_command == "rollout-status":
+            evidence = local_rollout.status(owner)
+        elif args.https_command == "rollout-stop-prepare":
+            evidence = local_rollout.prepare_stop(owner)
+        elif args.https_command == "rollout-stop-apply":
+            evidence = local_rollout.apply_stop(owner, args.expected_state)
+        else:
+            evidence = local_rollout.prepare(owner, args.image, args.source_commit)
+        _print(evidence, as_json=args.json)
+        return 0
     if args.https_command in {"stop-plan", "stop-apply", "maintenance-plan", "maintenance-apply"}:
         capability_path = getattr(args, "capability", None)
         plan = local_https_auth.plan_local_https_auth_custody(owner, capability_path=capability_path)

@@ -303,6 +303,79 @@ Use disposable predecessor/successor built-image tests before applying to
 a real Project. Runtime, provider, browser, Production and restore acceptance
 are separate. A change to the protected Auth policy or runtime settings is
 not covered by this bounded migration capability.
+
+The dedicated enrolled HTTPS rollout uses two fixed application commands
+after the enrolled serving command prefix. `local-schema-info` runs in the
+exact successor (and predecessor when migrating) image without storage mounts
+and emits a JSON object with `schemaVersion`, `currentSchema`,
+`supportedSourceSchemas` (older app versions mapped to their exact schema
+fingerprints), and optional `migrationHandlers` (`local-backup`,
+`local-schema-preflight`, `local-schema-migrate`, `local-schema-verify`
+required for forward schema migrations). `local-schema-observe`
+runs in the enrolled image with only read-only data and control mounts and
+emits the live `schemaVersion` and `currentSchema` from a SQLite read-only
+snapshot. Both jobs have no network. Versions describe the application
+schema, not Auth's `user_version`; unknown schemas or unavailable read-only
+snapshots must fail explicitly.
+
+`local https rollout-status` only inspects the dedicated enrollment and
+reports live/target schema and live Caddy authority verification as unknown. `local https rollout-prepare`
+requires an exact local successor image ID and source commit; it runs the
+fixed helpers and reports the observed custody, schema decision, and
+confirmation subject without stopping the runtime or writing enrolled data.
+After the operator confirms the displayed subject, `local https
+rollout-apply` takes the same image and commit plus `--expected-state`.
+It refuses drift before stopping, replaces only the stopped app container
+for an equal schema, and uses the existing maintenance contract with a
+verified backup for a forward schema change. It checks `/health` for HTTP
+200 through the exact enrolled Caddy route. If a durable intent is
+ambiguous, leave it in place for explicit reconciliation. None of these
+commands changes ingress or applies to a remote Project.
+
+For the Core CLI and Console, commit a Project-owned `LOCAL_ROLLOUT.json`
+with this shape (use the actual enrolled app slug and environment):
+
+```json
+{
+  "appSlug": "example-app",
+  "environment": "development",
+  "build": {"context": ".", "dockerfile": "Dockerfile"}
+}
+```
+
+Paths are relative to the Project root; the Dockerfile must be inside the
+context. If the context must be generated, `build.prepareScript` identifies
+a tracked Python script that prepares it inside the disposable commit
+snapshot before the single Docker build. It must not build or deploy an image
+itself or depend on ignored output in the active checkout. The builder
+captures Docker's image ID directly, never by resolving a mutable tag.
+
+### Adopting in an existing enrolled Project
+
+1. **Update installed tools:** Run `/project-forge-update` in the Project and
+   run Console **Setup** (reloading the editor if prompted) so the updated
+   Core CLI, Deployment Kit, Auth Kit, and VS Code Console extension are active.
+2. **Declare rollout and schema callbacks in one Project PR:**
+   - Commit `LOCAL_ROLLOUT.json` (and a tracked `build.prepareScript` if the
+     Docker build context is assembled from compiled web/API outputs, without
+     calling `docker build` inside the prepare script).
+   - Pass `ProjectAuthApplicationSchemaContract` and a read-only
+     `ProjectAuthApplicationSchemaInspector` to
+     `ProjectAuthLocalDevLoopback.Activate(...)` so **Preview / Debug (F5)**
+     automatically resets `.project-forge/dev-data/dev.sqlite` on forward
+     schema bumps.
+   - Add `local-schema-info` and `local-schema-observe` to the enrolled CLI
+     entrypoint, ensure `/health` returns HTTP 200 when healthy, and retire
+     bespoke manual SHA-copy-paste orchestration scripts once cut over.
+3. **One-time cutover of an older running container:** If the currently
+   enrolled container on `https://localhost` was built before
+   `local-schema-observe` existed, replace that container once using the
+   existing low-level `stop-plan`/`stop-apply` and `plan`/`apply` commands (or
+   the Project's existing container-update task) so the enrolled runtime runs
+   the rollout-capable binary—preserving enrollment, OAuth material, CA trust,
+   and SQLite volumes. Every subsequent code-only or forward-schema update
+   then runs in one **Deploy Local** confirmation.
+
 ## Opt in to named-volume SQLite on a fresh workstation scope
 
 Use `local sqlite-volume` with `--owner-repo OWNER/REPO --app-slug APP

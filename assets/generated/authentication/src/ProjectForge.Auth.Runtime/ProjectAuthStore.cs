@@ -1,3 +1,7 @@
+// High-coupling Auth store: persistence, sessions, and recovery.
+// Isolate edits and budget for P0 Authentication CI.
+// Keep changes minimal; avoid speculative local-only ceremony.
+
 using System;
 using System.Collections.Generic;
 using System.Globalization;
@@ -58,6 +62,16 @@ public delegate bool ProjectAccountDisableParticipant(
 /// <summary>Creates fresh Project-owned tables on the borrowed Auth transaction.</summary>
 public delegate void ProjectAuthApplicationSchemaProvisioner(
     SqliteConnection connection, SqliteTransaction transaction);
+
+public sealed record ProjectAuthApplicationSchemaInfo(
+    int SchemaVersion, string Fingerprint);
+
+public sealed record ProjectAuthApplicationSchemaContract(
+    int TargetSchemaVersion, string TargetSchema,
+    IReadOnlyDictionary<int, string> SupportedSourceSchemas);
+
+public delegate ProjectAuthApplicationSchemaInfo ProjectAuthApplicationSchemaInspector(
+    SqliteConnection readOnlyConnection);
 
 /// <summary>
 /// Policy for an explicitly enrolled Project store. The same borrowed-transaction
@@ -272,10 +286,10 @@ public sealed partial class ProjectAuthStore
                     return;
 
             using var marker = Sql(db, null, """
-                SELECT EXISTS(
-                    SELECT 1 FROM main.pf_local_store_identity WHERE store_id=$marker);
-                """, ("$marker", ProjectAuthLocalDevLoopback.EphemeralStoreMarker));
-            if (marker.ExecuteScalar() is 1L)
+                SELECT store_id FROM main.pf_local_store_identity WHERE singleton=1;
+                """);
+            var storeId = marker.ExecuteScalar() as string;
+            if (ProjectAuthLocalDevLoopback.IsEphemeralStoreId(storeId))
                 throw new InvalidOperationException(
                     "Ephemeral dev-loopback Auth databases cannot be opened by protected Auth stores.");
         }
@@ -296,7 +310,16 @@ public sealed partial class ProjectAuthStore
         string databasePath, ProjectAuthApplicationPolicy? policy = null,
         ProjectAuthApplicationSchemaProvisioner? provisionApplicationSchema = null,
         Action<SqliteConnection, SqliteTransaction>? seedDevData = null)
+        => OpenOrCreateEphemeralDevLoopbackStore(databasePath, policy,
+            provisionApplicationSchema, seedDevData, ProjectAuthLocalDevLoopback.EphemeralStoreMarker);
+
+    internal static ProjectAuthStore OpenOrCreateEphemeralDevLoopbackStore(
+        string databasePath, ProjectAuthApplicationPolicy? policy,
+        ProjectAuthApplicationSchemaProvisioner? provisionApplicationSchema,
+        Action<SqliteConnection, SqliteTransaction>? seedDevData, string storeId)
     {
+        if (!ProjectAuthLocalDevLoopback.IsEphemeralStoreId(storeId))
+            throw new ArgumentException("The dev-loopback store identity is invalid.", nameof(storeId));
         if (policy is null)
         {
             if (provisionApplicationSchema is not null || seedDevData is not null)
@@ -313,8 +336,12 @@ public sealed partial class ProjectAuthStore
         ProjectAuthStore store;
         if (exists)
         {
+            var existingStoreId = ReadEphemeralDevLoopbackStoreId(databasePath);
+            if (!string.Equals(existingStoreId, storeId, StringComparison.Ordinal))
+                throw new InvalidOperationException(
+                    "The existing dev-loopback store is not bound to this checkout identity.");
             store = new ProjectAuthStore(databasePath, null,
-                ProjectAuthLocalDevLoopback.EphemeralStoreMarker, false, policy,
+                storeId, false, policy,
                 allowProtectedLocal: true, allowEphemeralDevLoopback: true);
         }
         else
@@ -325,10 +352,10 @@ public sealed partial class ProjectAuthStore
                     File.SetUnixFileMode(databasePath, UnixFileMode.UserRead | UnixFileMode.UserWrite);
             }
             var initializer = new ProjectAuthStore(databasePath, null, null, initializingLocal: true);
-            initializer.InitializeCore(ProjectAuthLocalDevLoopback.EphemeralStoreMarker);
+            initializer.InitializeCore(storeId);
 
             var bootstrap = new ProjectAuthStore(databasePath, null,
-                ProjectAuthLocalDevLoopback.EphemeralStoreMarker, false, policy,
+                storeId, false, policy,
                 allowProtectedLocal: true, allowEphemeralDevLoopback: true);
             if (policy is null)
             {
@@ -339,7 +366,7 @@ public sealed partial class ProjectAuthStore
             {
                 SeedEphemeralDevLoopbackAccounts(bootstrap, includeBootstrapOnly: true);
                 store = EnrollApplicationPolicyCore(
-                    databasePath, ProjectAuthLocalDevLoopback.EphemeralStoreMarker, policy,
+                    databasePath, storeId, policy,
                     GoogleIssuer, "dev-loopback-admin", provisionApplicationSchema!,
                     allowEphemeralDevLoopback: true,
                     afterPolicyEnrollment: (db, tx) =>
@@ -351,8 +378,26 @@ public sealed partial class ProjectAuthStore
         }
 
         store.ValidateServingPolicy();
-        ValidateEphemeralDevLoopbackStore(store, policy is not null);
+        ValidateEphemeralDevLoopbackStore(store, policy is not null, storeId);
         return store;
+    }
+
+    internal static string ReadEphemeralDevLoopbackStoreId(string databasePath)
+    {
+        using var db = new SqliteConnection(new SqliteConnectionStringBuilder
+        {
+            DataSource = databasePath,
+            Mode = SqliteOpenMode.ReadOnly,
+            Pooling = false
+        }.ToString());
+        db.Open();
+        using var marker = Sql(db, null, """
+            SELECT store_id FROM main.pf_local_store_identity WHERE singleton=1;
+            """);
+        var storeId = marker.ExecuteScalar() as string;
+        if (storeId is null || !ProjectAuthLocalDevLoopback.IsEphemeralStoreId(storeId))
+            throw new InvalidOperationException("The existing Auth database is not a dev-loopback store.");
+        return storeId;
     }
 
     private static void SeedEphemeralDevLoopbackAccounts(
@@ -412,14 +457,40 @@ public sealed partial class ProjectAuthStore
             identity.ExecuteNonQuery();
     }
 
-    private static void ValidateEphemeralDevLoopbackStore(ProjectAuthStore store, bool hasPolicy)
+    private static void ValidateEphemeralDevLoopbackStore(
+        ProjectAuthStore store, bool hasPolicy, string expectedStoreId)
     {
         using var db = store.OpenDatabase(readOnly: true);
-        ValidateEphemeralDevLoopbackAuthRecords(db, null, hasPolicy);
+        ValidateEphemeralDevLoopbackAuthRecords(db, null, hasPolicy, expectedStoreId);
+    }
+
+    internal static int ValidateEphemeralDevLoopbackResetSource(
+        string databasePath, Guid expectedBindingId, string expectedStoreId)
+    {
+        using var db = new SqliteConnection(new SqliteConnectionStringBuilder
+        {
+            DataSource = databasePath,
+            Mode = SqliteOpenMode.ReadOnly,
+            Pooling = false
+        }.ToString());
+        db.Open();
+        using var tx = db.BeginTransaction(deferred: true);
+        ValidateEphemeralDevLoopbackAuthRecords(
+            db, tx, hasPolicy: true, expectedStoreId: expectedStoreId);
+        using var policy = Sql(db, tx, """
+            SELECT binding_id, policy_version FROM main.app_project_auth_policy;
+            """);
+        using var row = policy.ExecuteReader();
+        if (!row.Read() || row.GetValue(0) is not string binding ||
+            binding != expectedBindingId.ToString("N") ||
+            row.GetValue(1) is not long version || version < 1 || row.Read())
+            throw new InvalidOperationException("The dev-loopback application policy binding is not exact.");
+        tx.Commit();
+        return checked((int)version);
     }
 
     private static void ValidateEphemeralDevLoopbackAuthRecords(
-        SqliteConnection db, SqliteTransaction? tx, bool hasPolicy)
+        SqliteConnection db, SqliteTransaction? tx, bool hasPolicy, string expectedStoreId)
     {
         using (var personaTable = Sql(db, tx, """
             SELECT COUNT(*) FROM main.sqlite_schema WHERE name='dev_personas';
@@ -457,7 +528,7 @@ public sealed partial class ProjectAuthStore
         using (var marker = Sql(db, tx, """
             SELECT store_id FROM main.pf_local_store_identity WHERE singleton=1;
             """))
-            if (marker.ExecuteScalar() as string != ProjectAuthLocalDevLoopback.EphemeralStoreMarker)
+            if (marker.ExecuteScalar() as string != expectedStoreId)
                 throw new InvalidOperationException("The dev-loopback Auth store marker is unexpected.");
         using var accounts = Sql(db, tx, """
             SELECT id,email,normalized_email,is_admin,disabled,email_verified
@@ -501,7 +572,7 @@ public sealed partial class ProjectAuthStore
         string accountId, DateTimeOffset now, bool revoked)
     {
         if (!_allowEphemeralDevLoopback ||
-            _localStoreId != ProjectAuthLocalDevLoopback.EphemeralStoreMarker)
+            !ProjectAuthLocalDevLoopback.IsEphemeralStoreId(_localStoreId))
             throw new InvalidOperationException("Only the internal dev-loopback store can issue synthetic sessions.");
         using var db = OpenDatabase();
         using var tx = db.BeginTransaction(deferred: false);
@@ -650,7 +721,8 @@ public sealed partial class ProjectAuthStore
         {
             store.RequireExistingLocalSchema(db, tx);
             store.RequireApplicationPolicy(db, tx);
-            ValidateEphemeralDevLoopbackAuthRecords(db, tx, hasPolicy: true);
+            ValidateEphemeralDevLoopbackAuthRecords(
+                db, tx, hasPolicy: true, expectedStoreId: store._localStoreId!);
         }
         tx.Commit();
         return store;

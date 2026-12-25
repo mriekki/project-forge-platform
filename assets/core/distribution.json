@@ -396,6 +396,10 @@
       "destination": "tools/project-forge-copilot-usage/usage.py"
     },
     {
+      "source": "tools/copilot_usage/session_store.py",
+      "destination": "tools/project-forge-copilot-usage/session_store.py"
+    },
+    {
       "source": "tools/copilot_usage/README.md",
       "destination": "tools/project-forge-copilot-usage/README.md"
     },
@@ -456,40 +460,52 @@
       "destination": ".agents/skills/design/agents/openai.yaml"
     },
     {
-      "source": "core/skills/plan/SKILL.md",
-      "destination": ".github/skills/plan/SKILL.md"
+      "source": "core/skills/plan-work-item/SKILL.md",
+      "destination": ".github/skills/plan-work-item/SKILL.md"
     },
     {
-      "source": "core/skills/plan/SKILL.md",
-      "destination": ".agents/skills/plan/SKILL.md"
-    },
-    {
-      "source": "core/codex/explicit-only.openai.yaml",
-      "destination": ".agents/skills/plan/agents/openai.yaml"
-    },
-    {
-      "source": "core/skills/exec/SKILL.md",
-      "destination": ".github/skills/exec/SKILL.md"
-    },
-    {
-      "source": "core/skills/exec/SKILL.md",
-      "destination": ".agents/skills/exec/SKILL.md"
+      "source": "core/skills/plan-work-item/SKILL.md",
+      "destination": ".agents/skills/plan-work-item/SKILL.md"
     },
     {
       "source": "core/codex/explicit-only.openai.yaml",
-      "destination": ".agents/skills/exec/agents/openai.yaml"
+      "destination": ".agents/skills/plan-work-item/agents/openai.yaml"
     },
     {
-      "source": "core/skills/review/SKILL.md",
-      "destination": ".github/skills/review/SKILL.md"
+      "source": "core/skills/implement-work-item/SKILL.md",
+      "destination": ".github/skills/implement-work-item/SKILL.md"
     },
     {
-      "source": "core/skills/review/SKILL.md",
-      "destination": ".agents/skills/review/SKILL.md"
+      "source": "core/skills/implement-work-item/SKILL.md",
+      "destination": ".agents/skills/implement-work-item/SKILL.md"
     },
     {
       "source": "core/codex/explicit-only.openai.yaml",
-      "destination": ".agents/skills/review/agents/openai.yaml"
+      "destination": ".agents/skills/implement-work-item/agents/openai.yaml"
+    },
+    {
+      "source": "core/skills/unblock/SKILL.md",
+      "destination": ".github/skills/unblock/SKILL.md"
+    },
+    {
+      "source": "core/skills/unblock/SKILL.md",
+      "destination": ".agents/skills/unblock/SKILL.md"
+    },
+    {
+      "source": "core/codex/explicit-only.openai.yaml",
+      "destination": ".agents/skills/unblock/agents/openai.yaml"
+    },
+    {
+      "source": "core/skills/review-work-item/SKILL.md",
+      "destination": ".github/skills/review-work-item/SKILL.md"
+    },
+    {
+      "source": "core/skills/review-work-item/SKILL.md",
+      "destination": ".agents/skills/review-work-item/SKILL.md"
+    },
+    {
+      "source": "core/codex/explicit-only.openai.yaml",
+      "destination": ".agents/skills/review-work-item/agents/openai.yaml"
     },
     {
       "source": "core/skills/learn/SKILL.md",
@@ -510,14 +526,20 @@
     ".agents/skills/db-lab/SKILL.md",
     ".agents/skills/define-feature/SKILL.md",
     ".agents/skills/docs/SKILL.md",
+    ".agents/skills/exec/SKILL.md",
+    ".agents/skills/exec/agents/openai.yaml",
     ".agents/skills/export-requirements/SKILL.md",
     ".agents/skills/grill-me/SKILL.md",
     ".agents/skills/manage-backlog/SKILL.md",
     ".agents/skills/next-step/SKILL.md",
+    ".agents/skills/plan/SKILL.md",
+    ".agents/skills/plan/agents/openai.yaml",
     ".agents/skills/pull-latest/SKILL.md",
     ".agents/skills/refine-requirements/SKILL.md",
     ".agents/skills/replatform/SKILL.md",
     ".agents/skills/review-user-feedback/SKILL.md",
+    ".agents/skills/review/SKILL.md",
+    ".agents/skills/review/agents/openai.yaml",
     ".agents/skills/run/SKILL.md",
     ".agents/skills/system-lab/SKILL.md",
     ".agents/skills/upstream-fix/SKILL.md",
@@ -531,14 +553,17 @@
     ".github/skills/db-lab/SKILL.md",
     ".github/skills/define-feature/SKILL.md",
     ".github/skills/docs/SKILL.md",
+    ".github/skills/exec/SKILL.md",
     ".github/skills/export-requirements/SKILL.md",
     ".github/skills/grill-me/SKILL.md",
     ".github/skills/manage-backlog/SKILL.md",
     ".github/skills/next-step/SKILL.md",
+    ".github/skills/plan/SKILL.md",
     ".github/skills/pull-latest/SKILL.md",
     ".github/skills/refine-requirements/SKILL.md",
     ".github/skills/replatform/SKILL.md",
     ".github/skills/review-user-feedback/SKILL.md",
+    ".github/skills/review/SKILL.md",
     ".github/skills/run/SKILL.md",
     ".github/skills/system-lab/SKILL.md",
     ".github/skills/upstream-fix/SKILL.md",

@@ -94,44 +94,29 @@ Do not commit it or share its contents. Configure does not change IDE settings.
 Disable stops reporter refresh, not the native exporter; follow the native
 disable procedure separately.
 
-## Consent-led Usage Setup
+## Optional Local Reporter Setup
 
-Open **Project Forge: Usage Setup** in the trusted Project. Choose Enable
-Usage Reporting (local only), Later or Skip. The explicit personal consent
-covers local discovery, private path preparation and the initial reporter
-registration/weekly refresh; never use it for employer or shared-device
-activity. No configuration is written on activation, install, update,
-Later or Skip. Existing local reporting configuration and aliases are reused.
+The Console no longer exposes Usage Setup. Its **Usage & Cost Flags** action is
+separate: it reads aggregate metadata from the local Copilot session store only
+when clicked and requires no reporter configuration.
 
-Automatic discovery is intentionally restricted to the observed stable
-Remote-WSL VS Code 1.149.0 and 1.150.0 host/settings shapes. The workspace
-extension must identify its actual Linux WSL distro and local filesystem.
-Editor inspection is not proof of effective runtime settings; verify the
-actual Remote Machine scope, no network exporter or conflicting inherited
-environment/managed policy, and that content and named identity capture are
-disabled. If any of these cannot be verified, do not enable collection.
+The selected-file reporter remains optional and is configured explicitly with
+the local usage CLI shown above. Before enabling it, personally opt in and
+verify the effective native host settings, including the actual Remote Machine
+scope, absence of network exporters or conflicting inherited policy, and that
+content and named identity capture are disabled. Editor inspection alone does
+not prove effective runtime settings. If any of these cannot be verified, do
+not enable collection or scan unrelated files.
 
-If no destination is configured, the consented Setup prepares an owner-private
-raw file below the host-specific ~/.project-forge/copilot-agent-host directory,
-separate from the reporting database. Existing data is not truncated or
-replaced. The Copy native settings action copies only the proposed keys and
-destination; it never writes editor settings. Merge the keys into the
-actual Preferences: Open Remote Settings (JSON), not Workspace settings;
-preserve unrelated settings. If the installed host does not expose an
-identity capture setting, verify the supported effective identity controls
-separately. Save work, fully restart the relevant VS Code host if needed,
-and reopen Usage Setup after ordinary activity. No automatic restart,
-background polling or additional AI invocation is required.
-
-When the configured private source is found, Setup checks that it is on the
-same host, outside Git, a regular owner-private unlinked file in a private
-directory; it rejects symlinks, unsafe ancestors and shared destinations.
-Missing or empty files wait; nonempty files receive a non-storing probe before
-initial configuration. Probe success is format evidence only; zero/partial
-observations and cached/stale reports are not complete capture or billing.
-Advanced manual import remains available on supported POSIX hosts; on unknown
-hosts, unsupported versions or conflicting configuration, follow native
-guidance rather than overriding settings or scanning unrelated files.
+The explicit `setup-source --prepare` command may prepare an owner-private raw
+file below the host-specific `~/.project-forge/copilot-agent-host` directory,
+separate from the reporting database. It does not replace existing data or
+write editor settings. The selected-file reporter rejects sources outside the
+same host, inside Git, symlinked files, unsafe ancestors and shared
+destinations. Missing or empty files wait; nonempty files receive a
+non-storing probe before initial configuration. Probe success is format
+evidence only; zero/partial observations and cached/stale reports are not
+complete capture or billing.
 
 Disable Usage Reporting stops and checks the reporter state for all configured
 Projects. It does not disable the native exporter. Follow the native
@@ -143,6 +128,29 @@ the private raw source and history.
     python3 -B tools/project-forge-copilot-usage/usage.py status
     python3 -B tools/project-forge-copilot-usage/usage.py refresh
     python3 -B tools/project-forge-copilot-usage/usage.py report --period week
+    python3 -B tools/project-forge-copilot-usage/usage.py session-report [--days N] [--all-workspaces] [--db PATH]
+
+The session-store report reads only aggregate metadata from
+`~/.copilot/session-store.db` using a read-only SQLite connection. In WSL, it
+can use an unambiguous Windows profile database under `/mnt/c/Users` when the
+Linux-local database is absent. On native Windows, keep the selected database
+inside the current user profile; Windows ACLs control access there.
+
+Cost flags and PR metrics describe observed local workflow behavior:
+
+- WRONG_TIER_EXEC counts distinct architect-tier primary turns as a heuristic,
+  not confirmed tool-execution turns. Tool-execution attribution is unavailable
+  until the native session/turn join is verified; no tool table or content is read.
+  Avoidable AIU is unknown without a defensible fast-tier rate.
+- CACHE_BUST compares consecutive primary calls within a session, ignoring
+  subagents and model-name casing. CONTEXT_BLOAT uses absence of a linked PR,
+  not evidence of PR completion.
+- SUBAGENT_DRIFT uses measured nano-AIU only; unknown costs are counted
+  separately, and request multipliers are not substituted as measured AIU.
+- PR efficiency reports linked PRs and the subset with fully attributable
+  observed AIU in each window. A PR with any session linked to multiple PRs or
+  missing cost evidence is excluded from the cost average; coverage and
+  ambiguous session counts remain visible. Cache uses unique linked sessions.
 
 Report supports day, week, month, or custom --start and --end (UTC dates, end
 exclusive), --project alias and --format table, json or csv. Use --format json
@@ -263,58 +271,37 @@ exporter separately as described above. All choices are optional.
 `defer-project --repository owner/demo` remembers **Later** using the same
 private onboarding decision file, distinct from Skip. Neither creates a usage
 database, enables collection, registers a Project or refreshes observations.
-Normal setup/update does not prompt again after either choice; use **Usage
-Setup** explicitly when ready. A registered/disabled Project remains governed
-by its actual configuration. Project status reads the existing database in
-read-only mode; a busy/recovery state is reported as unavailable, not repaired.
+Normal setup/update does not prompt again after either choice; use the local
+usage CLI's `configure` or `register-project` command when ready. A
+registered/disabled Project remains governed by its actual configuration.
+Project status reads the existing database in read-only mode; a busy/recovery
+state is reported as unavailable, not repaired.
 
 
-## Personal Usage Insights and Watch
+## Manual CLI Diagnostics
 
-Open **Usage Insights** in the existing Usage group. Explicitly confirm saved
-personal local sources, choose Project or My Usage (approved Projects only),
-a UTC period and optionally an observed session. The separate retained period
-report uses existing canonical aggregation and may be stale. Source timelines
-show at most the latest 100 admitted chat requests, with omitted count, exact
-UTC intervals and unknown/ambiguous coverage. A selected session is
-source-backed, not complete session history. Aggregate fallback and AIU are
-not added to chat totals. Cache and reasoning are subsets; tool durations and
-counts are not tokens, credits or dollars. Retention remains 90-day detail
-and 12-month daily totals; six-month detail and persistent request metadata
-are deferred.
+The current Console no longer exposes Usage Insights or Watch actions. The
+local usage CLI still provides explicit, non-storing `insights` and one-shot
+`watch-scan` diagnostics for selected private sources; these are not
+background monitoring, editor timers or popup alerts. Use each command's
+`--help` for its required repository, saved setup identity, period and session
+arguments. `watch-scan` requires an explicitly selected observed session.
 
-Diagnostics use the same parser and existing lock without persisting
-additional metadata. Tool and skill categories depend on supported non-content
-fields and validated scope/time linkage. Only fixed safe built-in and managed
-skill labels are displayed; MCP names/hashes, arbitrary names, tool inputs,
-results and raw identities are not emitted. Explicit failures are not inferred
-retries. Unknown/missing metadata is not zero. Input growth and tool activity
-can be measured or temporally associated, never allocated causal token cost.
-Use native Agent Debug Logs Summary and Cache Explorer for instruction/tool
-definitions and context; these may contain sensitive content, so inspect
-locally only. No automatic log export or AI analysis.
+Diagnostics use the existing parser and local operation lock without
+persisting additional metadata. Tool and skill categories depend on supported
+non-content fields and validated scope/time linkage. Only fixed safe built-in
+and managed skill labels are displayed; MCP names/hashes, arbitrary names,
+tool inputs, results and raw identities are not emitted. Explicit failures
+are not inferred retries. Unknown/missing metadata is not zero. Input growth
+and tool activity can be measured or temporally associated, never allocated
+causal token cost. Use native Agent Debug Logs Summary and Cache Explorer for
+instruction/tool definitions and context; these may contain sensitive content,
+so inspect locally only. No automatic log export or AI analysis.
 
-**Start Usage Watch** explicitly selects one observed Project session and a
-soft observed input+output limit (0 = no limit). No retrospective crossing
-alert; newly completed observations with verified diagnostic linkage may
-cause one advisory crossing and newly evidenced comparable-context suggestions
-(five-minute cooldown). Historical tool failure findings remain in manual
-Insights, not proactive popups. Uncertain linkage or overlapping order
-suppresses warnings, not canonical observations. No interruption or settings
-change. Reporter enablement and approved configuration identity are rechecked
-before consuming each diagnostic result, including after session selection. One editor-window timer checks approximately every 30
-seconds; unchanged sources skip parsing. It recomputes the observed set
-without store writes or additional collection. It stops on unsafe/changed
-configuration or source identity, truncation, unavailable session or failed
-check; a changing source is stale until successfully rechecked. Late or
-changed earlier observations rebase the subtotal without inferring a crossing.
-Click the indicator or **Stop Usage Watch**; closing the editor or losing the
-trusted Project also stops monitoring. A bounded already-running read may
-finish but its result is discarded. No auto-start after restart, OS daemon,
-network or AI calls. Stop before manual Insights. Diagnostic cap: 1 GiB
-combined and 500,000 physical records (including replays and nonspan records),
-4 MiB per line, 250,000 normalized spans and retained interaction identities,
-100 recent timeline rows and 50 session choices. Over-limit input is refused, not truncated.
-Ordinary reporting limits unchanged. Native metadata/capture and polling
-behavior require installed-host acceptance. If a dimension is unavailable,
-use native diagnostics rather than enabling additional content capture.
+Diagnostics are bounded to 1 GiB combined and 500,000 physical records
+(including replays and nonspan records), 4 MiB per line, 250,000 normalized
+spans and retained interaction identities, and 100 recent timeline rows.
+Over-limit input is refused, not truncated. Ordinary reporting limits are
+unchanged. Native metadata/capture behavior requires installed-host
+acceptance. If a dimension is unavailable, use native diagnostics rather than
+enabling additional content capture.
