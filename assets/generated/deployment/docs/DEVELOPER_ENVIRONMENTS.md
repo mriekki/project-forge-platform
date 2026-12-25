@@ -4,7 +4,7 @@
 
 ## Local development
 
-Use the Project's declared commands and isolated test resources. The `F5` `dev-loopback` path is for fast local development. The shared HTTPS gateway on `:18443` exercises the shared route and real OAuth when configured. These are distinct from deployment readiness.
+Use the Project's declared commands and isolated test resources. The `F5` `dev-loopback` path is for fast local Preview / Debug without Docker. Where a Project is enrolled on dedicated protected local HTTPS at `https://localhost`, `Deploy Local` and `Stop Local` use `LOCAL_ROLLOUT.json` and the Deployment Kit rollout commands with one confirmation. The shared HTTPS gateway on `:18443` exercises the shared route when configured; these paths are distinct from remote deployment readiness.
 
 ## Readiness and work-item flow
 

@@ -1,5 +1,9 @@
 """Opt-in WSL2 loopback HTTPS ingress for one local Auth Kit application."""
 
+# High-coupling local HTTPS Auth boundary; isolate edits.
+# Budget for P0 Deployment CI.
+# Keep changes minimal; avoid speculative local-only ceremony.
+
 from __future__ import annotations
 
 import base64
@@ -8,7 +12,9 @@ import fcntl
 import hashlib
 import http.client
 import ipaddress
+from itertools import permutations, product
 import json
+from math import factorial
 import os
 import re
 import selectors
@@ -33,6 +39,7 @@ from .local_runtime import _preflight_material
 from .local_spec import normalize_workstation_spec
 
 LOCAL_HTTPS_AUTH_SCHEMA_VERSION = 1
+_MAX_LEGACY_CUSTODY_MOUNT_ORDERINGS = 65536
 LOCAL_HTTPS_AUTH_PERSISTENCE_SCHEMA_VERSION = 2
 _ENROLLMENT_STATE_VERSION = 3
 LOCAL_HTTPS_AUTH_ENROLL_WRITE_PHRASE = "[LOCAL HTTPS AUTH ENROLL]"
@@ -359,7 +366,7 @@ def _lifecycle_lock(spec: dict[str, Any], timeout_seconds: float = 10.0):
 
 
 @contextmanager
-def _lifecycle_observation_lock(spec: dict[str, Any]):
+def _lifecycle_observation_lock(spec: dict[str, Any], *, existing_only: bool = False):
     root = _open_state_root(spec, create=False)
     if root is None:
         yield False
@@ -371,9 +378,8 @@ def _lifecycle_observation_lock(spec: dict[str, Any]):
                 ("/run/lock/project-forge-local-https-auth.lock", None),
                 ("lifecycle.lock", root),
             ):
-                descriptor = os.open(
-                    path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600, dir_fd=directory,
-                )
+                access = os.O_RDONLY if existing_only else os.O_RDWR | os.O_CREAT
+                descriptor = os.open(path, access | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600, dir_fd=directory)
                 descriptors.append(descriptor)
                 if not stat.S_ISREG(os.fstat(descriptor).st_mode):
                     raise DeploymentKitError("Local HTTPS Auth lifecycle lock is not a regular file.")
@@ -490,6 +496,7 @@ def normalize_local_https_auth_spec(
     read_only_mounts: list[dict[str, str]] | None = None,
     require_persistence_initialization: bool = False,
     enrollment_phase: str | None = None,
+    existing_subnets: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     if run_as != _AUTH_UID_GID:
         raise DeploymentKitError("Local Auth Kit containers must run as the reviewed non-root UID/GID 1654:1654.")
@@ -547,8 +554,17 @@ def normalize_local_https_auth_spec(
     if secret_source.name not in secret_file:
         raise DeploymentKitError("Google ClientSecretFile name must match its exact container mount path.")
 
-    identity = f"{owner_repo}|{app_slug}|{environment}"
-    candidate_subnets = _candidate_subnets(identity)
+    if existing_subnets is not None:
+        try:
+            candidate_subnets = {
+                name: ipaddress.ip_network(existing_subnets[name], strict=True)
+                for name in ("ingress", "app", "egress")
+            }
+        except (KeyError, TypeError, ValueError) as error:
+            raise DeploymentKitError("Enrolled local Auth network subnets are invalid.") from error
+    else:
+        identity = f"{owner_repo}|{app_slug}|{environment}"
+        candidate_subnets = _candidate_subnets(identity)
     peer_ip = str(candidate_subnets["app"].network_address + 2)
     supplied.update(
         {
@@ -1422,7 +1438,8 @@ def _verify_enrollment_job(docker: str, cid: str, operation: dict[str, Any]) -> 
     config, host = info.get("Config", {}), info.get("HostConfig", {})
     preparing = operation["command"] == "prepare"
     interactive = operation["command"] in {"confirmArgs", "household-bootstrap"}
-    destinations = {"/data", "/auth-control"}
+    command = operation["command"]
+    destinations = set() if command == "local-schema-info" else {"/data", "/auth-control"}
     if operation.get("backup") is not None:
         destinations.add("/auth-backup")
     if (
@@ -1445,13 +1462,16 @@ def _verify_enrollment_job(docker: str, cid: str, operation: dict[str, Any]) -> 
         )
     ):
         raise DeploymentKitError("Enrollment job does not match the reviewed container contract.")
-    command = operation["command"]
-    if command in {*schema_migration.COMMANDS, schema_migration.COMPATIBILITY, *schema_migration.INSPECTIONS}:
-        expected_access = (dict.fromkeys(destinations, False) if command in schema_migration.INSPECTIONS
+    observation = command in {"local-schema-info", "local-schema-observe", "rollout-compatibility"}
+    if observation or command in {
+        *schema_migration.COMMANDS, schema_migration.COMPATIBILITY, *schema_migration.INSPECTIONS
+    }:
+        expected_access = (dict.fromkeys(destinations, False) if observation or command in schema_migration.INSPECTIONS
                            else schema_migration.command_access(command))
         mounts = info.get("Mounts", [])
         if (
-            operation.get("backup") is None or operation.get("access") != expected_access
+            (not observation and command != "schema-inspect-protected" and operation.get("backup") is None)
+            or operation.get("access") != expected_access
             or set(expected_access) != destinations
             or host.get("PublishAllPorts") is not False
             or host.get("SecurityOpt") != ["no-new-privileges"]
@@ -1464,6 +1484,100 @@ def _verify_enrollment_job(docker: str, cid: str, operation: dict[str, Any]) -> 
         ):
             raise DeploymentKitError("Schema maintenance container differs from the exact read/write boundary.")
     return info
+
+
+def _observe_rollout_schema(
+    docker: str, spec: dict[str, Any], state: dict[str, Any], image: str, *, live: bool,
+    compatibility: bool = False, backup: dict[str, str] | None = None,
+    inspect_protected: bool = False,
+) -> str:
+    inspecting = backup is not None or inspect_protected
+    command = (
+        "schema-inspect-complete" if backup is not None
+        else "schema-inspect-protected" if inspect_protected
+        else "rollout-compatibility" if compatibility
+        else "local-schema-observe" if live else "local-schema-info"
+    )
+    contract = state["persistence"]["maintenanceContract"]
+    if inspecting:
+        if not live or compatibility or (backup is not None and inspect_protected) or state["lifecycle"] != _CUSTODY_STOPPED:
+            raise DeploymentKitError("Stopped inventory inspection requires exact stopped custody.")
+        image = state["persistence"]["preparationImageId"]
+        if _resolve_preparation_image(docker) != image:
+            raise DeploymentKitError("The pinned maintenance inspection image changed.")
+        image_info = _maintenance_inspect(docker, "image", image)
+        image_env = image_info.get("Config", {}).get("Env") if image_info is not None else None
+        if (not isinstance(image_env, list) or any(not isinstance(item, str) for item in image_env)
+                or image_info.get("Id") != image):
+            raise DeploymentKitError("Exact maintenance inspection image environment is unavailable.")
+        entrypoint = "/bin/sh"
+        args = schema_migration.inspection_args(command, state["persistence"]["volumeGeneration"])
+    else:
+        if compatibility and (not live or state["lifecycle"] not in {"active", _CUSTODY_STOPPED}):
+            raise DeploymentKitError("Successor compatibility requires exact enrolled custody.")
+        if live and not compatibility and image != state["appImage"]:
+            raise DeploymentKitError("Schema observation requires the enrolled image.")
+        schema_migration.validate_image(docker, {"image": state["appImage"], "successorImage": image}, state)
+        entrypoint = contract["entrypoint"]
+        args = contract["compatibilityArgs"] if compatibility else [*contract["serveArgs"][:-1], command]
+        if not compatibility and any(args[:len(contract[key])] == contract[key] for key in (
+            "firstInstallArgs", "compatibilityArgs", "captureArgs", "confirmArgs", "serveArgs",
+        )):
+            raise DeploymentKitError("Schema observation cannot alias an enrolled runtime command.")
+        image_env = contract.get("imageEnvironment", [])
+    running = state["lifecycle"] == "active"
+    before = _verify_enrolled_custody(docker, spec, state, running=running, backup=backup)
+    volumes = _enrollment_volumes(docker, spec, state) if live else {}
+    if backup is not None:
+        volumes["/auth-backup"] = backup
+    access = dict.fromkeys(volumes, False)
+    environment = {} if inspecting or not live else _enrollment_environment(state)
+    if any(key in environment for key, _, _ in (item.partition("=") for item in image_env)):
+        raise DeploymentKitError("Schema observation environment overlaps the enrolled image environment.")
+    nonce = uuid.uuid4().hex
+    name = f"pf-local-auth-observe-{nonce}"
+    operation = {
+        "nonce": nonce, "name": name, "image": image, "entrypoint": entrypoint,
+        "args": args, "command": command, "access": access,
+        "environmentSha256": _state_snapshot_hash(sorted([
+            *image_env, *(f"{key}={value}" for key, value in environment.items()),
+        ])),
+    }
+    if backup is not None:
+        operation["backup"] = backup["name"]
+    cid = _maintenance_run(docker, [
+        "create", "--pull", "never", "--name", name, "--label", f"{_MAINTENANCE_LABEL}={nonce}",
+        "--network", "none", "--restart", "no", "--read-only", "--no-healthcheck", "--log-driver", "none",
+        "--user", _AUTH_UID_GID, "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+        "--tmpfs", "/tmp:rw,nosuid,nodev,size=64m", *_enrollment_mount_args(volumes, access),
+        *(flag for key, value in environment.items() for flag in ("--env", f"{key}={value}")),
+        "--entrypoint", entrypoint, image, *args,
+    ]).stdout.strip()
+    if not _MAINTENANCE_CONTAINER_ID.fullmatch(cid):
+        raise DeploymentKitError("Temporary schema observation container identity is unavailable.")
+    if _verify_enrollment_job(docker, cid, operation).get("State", {}).get("Status") != "created":
+        raise DeploymentKitError("Temporary schema observation container was started unexpectedly.")
+    try:
+        if live:
+            attachments = {before[0]: _enrollment_access("serve"), cid: access}
+            if before != _verify_enrolled_custody(
+                docker, spec, state, running=running, attachments=attachments, backup=backup,
+            ):
+                raise DeploymentKitError("Custody changed before schema observation.")
+        result = _maintenance_run(docker, ["start", "--attach", cid], check=False)
+        observed = _verify_enrollment_job(docker, cid, operation)["State"]
+        if (result.returncode != 0 or observed.get("Status") != "exited"
+                or observed.get("Running") is not False or observed.get("ExitCode") != 0
+                or observed.get("OOMKilled") is not False or observed.get("Error") != ""):
+            raise DeploymentKitError("The fixed read-only schema observer did not complete successfully.")
+    finally:
+        _verify_enrollment_job(docker, cid, operation)
+        _maintenance_run(docker, ["rm", "--force", cid])
+        if _maintenance_inspect(docker, "container", cid) is not None:
+            raise DeploymentKitError("Temporary schema observation container removal could not be verified.")
+    if before != _verify_enrolled_custody(docker, spec, state, running=running, backup=backup):
+        raise DeploymentKitError("Custody changed during schema observation.")
+    return result.stdout
 
 
 def _assert_enrollment_attachments(
@@ -1507,9 +1621,28 @@ def _assert_enrollment_attachments(
         or not allowed.keys() <= set(ids)
     ):
         raise DeploymentKitError("Complete enrollment attachment inventory could not be verified.")
+    def inspect_containers(batch: list[str]) -> list[dict[str, Any] | None]:
+        if len(batch) <= 4:
+            return [_maintenance_inspect(docker, "container", cid) for cid in batch]
+        completed = _maintenance_run(docker, ["container", "inspect", "--", *batch], check=False)
+        if completed.returncode != 0:
+            return [_maintenance_inspect(docker, "container", cid) for cid in batch]
+        try:
+            records = json.loads(completed.stdout)
+        except (json.JSONDecodeError, TypeError):
+            raise DeploymentKitError("Docker returned malformed maintenance inspection evidence.")
+        if (
+            not isinstance(records, list) or len(records) != len(batch)
+            or any(not isinstance(item, dict) for item in records)
+        ):
+            raise DeploymentKitError("Docker returned unexpected maintenance inspection evidence.")
+        return records
+
     by_name = {volume["name"]: target for target, volume in volumes.items()}
-    for cid in ids:
-        info = _maintenance_inspect(docker, "container", cid)
+    records: list[dict[str, Any] | None] = []
+    for index in range(0, len(ids), 32):
+        records.extend(inspect_containers(ids[index:index + 32]))
+    for cid, info in zip(ids, records, strict=True):
         mounts = info.get("Mounts") if info is not None else None
         if not isinstance(mounts, list) or info.get("Id") != cid:
             raise DeploymentKitError("Enrollment attachment inspection is incomplete or changed.")
@@ -2376,9 +2509,29 @@ def _route_networks() -> list[ipaddress.IPv4Network]:
 
 def _existing_networks(docker: str) -> list[ipaddress.IPv4Network]:
     listed = _run(docker, ["network", "ls", "--format", "{{.Name}}"])
+    names = [line.strip() for line in listed.stdout.splitlines() if line.strip()]
+    networks: list[tuple[str, dict[str, Any] | None]] = []
+    for index in range(0, len(names), 64):
+        chunk = names[index:index + 64]
+        if len(chunk) <= 4:
+            networks.extend((name, _inspect(docker, "network", name)) for name in chunk)
+            continue
+        completed = _run(docker, ["network", "inspect", "--", *chunk], check=False)
+        if completed.returncode != 0:
+            networks.extend((name, _inspect(docker, "network", name)) for name in chunk)
+            continue
+        try:
+            records = json.loads(completed.stdout)
+        except json.JSONDecodeError as error:
+            raise DeploymentKitError("Docker returned malformed network inspection evidence.") from error
+        if (
+            not isinstance(records, list) or len(records) != len(chunk)
+            or any(not isinstance(item, dict) for item in records)
+        ):
+            raise DeploymentKitError("Docker returned unexpected network inspection evidence.")
+        networks.extend(zip(chunk, records, strict=True))
     result: list[ipaddress.IPv4Network] = []
-    for name in (line.strip() for line in listed.stdout.splitlines() if line.strip()):
-        network = _inspect(docker, "network", name)
+    for name, network in networks:
         if network is None:
             continue
         ipam = network.get("IPAM", {}).get("Config", [])
@@ -2747,6 +2900,39 @@ def _start_enrollment_app(docker: str, spec: dict[str, Any], state: dict[str, An
     return _enrollment_app(docker, spec, state)
 
 
+def _replace_stopped_enrollment_app(
+    docker: str, spec: dict[str, Any], state: dict[str, Any], successor: dict[str, Any],
+    record: dict[str, Any], *, backup: dict[str, str] | None = None,
+) -> str:
+    cid, _, _ = _verify_enrolled_custody(docker, spec, state, running=False, backup=backup)
+    record.update({
+        "phase": "container-replacement-intent", "priorContainerId": cid,
+        "priorImage": state["appImage"], "successorImage": successor["image"],
+    })
+    _safe_state_write(spec, state)
+    _maintenance_run(docker, ["rm", cid])
+    if _maintenance_inspect(docker, "container", cid) is not None:
+        raise DeploymentKitError("Exact prior stopped container removal could not be verified.")
+    state["resourceIds"].pop("appContainer")
+    state["appImage"] = successor["image"]
+    state["specSha256"] = successor["specSha256"]
+    state["persistence"]["imageId"] = successor["image"]
+    state["enrollmentRuntimeScope"] = _enrollment_runtime_scope(successor)
+    state.pop("custodyFingerprint", None)
+    state.pop("custodyStoppedWindow", None)
+    state["custodyCreated"] = True
+    record["phase"] = "successor-create-intent"
+    _safe_state_write(spec, state)
+    app = _create_enrollment_app(docker, successor, state)
+    if app["State"].get("Status") != "created" or app["State"].get("Running") is not False:
+        raise DeploymentKitError("The successor was not admitted without execution.")
+    cid = app["Id"]
+    state["custodyStoppedWindow"] = [app["State"].get("StartedAt"), app["State"].get("FinishedAt")]
+    record["successorContainerId"] = cid
+    _safe_state_write(spec, state)
+    return cid
+
+
 
 def _enrollment_app(docker: str, spec: dict[str, Any], state: dict[str, Any]) -> dict[str, Any]:
     cid = state.get("resourceIds", {}).get("appContainer")
@@ -2818,7 +3004,7 @@ def _custody_backup_volume(docker: str, spec: dict[str, Any], name: str) -> dict
 def _verify_enrolled_custody(
     docker: str, spec: dict[str, Any], state: dict[str, Any], *,
     running: bool, attachments: dict[str, dict[str, bool]] | None = None,
-    backup: dict[str, str] | None = None, containment: bool = False,
+    backup: dict[str, str] | None = None, containment: bool = False, inspect_only: bool = False,
 ) -> tuple[str, str, list[str]]:
     if state.get("enrollmentPhase") != "serve":
         raise DeploymentKitError("Stopped custody requires the enrolled serving profile.")
@@ -2872,19 +3058,32 @@ def _verify_enrolled_custody(
         caddy_volumes[name] = (caddy["Id"], volume["Mountpoint"])
     drift, _ = _inspect_status(
         runtime, live, enrollment_attachments=(volumes, attachments or allowed, caddy_volumes),
-        probe_caddy_content=not containment,
+        probe_caddy_content=not containment and not inspect_only,
     )
     required_drift = set() if running else {"app-container-not-running"}
     allowed_drift = required_drift | ({"caddy-container-not-running"} if containment else set())
     if not required_drift <= set(drift) <= allowed_drift:
         raise DeploymentKitError(f"Enrolled runtime custody drift: {', '.join(drift) or 'unexpected app state'}.")
-    if not containment:
+    if not containment and not inspect_only:
         ca = _maintenance_run(docker, ["exec", caddy["Id"], "cat", "/data/caddy/pki/authorities/local/root.crt"])
         if _certificate_identity(ca.stdout) != (state["caThumbprint"], state["caSha256"]):
             raise DeploymentKitError("The exact Caddy container's public CA root changed.")
     image = _maintenance_inspect(docker, "image", app["Image"])
     if not image or image.get("Id") != app["Image"]:
         raise DeploymentKitError("The exact enrolled application image is unavailable.")
+    legacy_mounts = {}
+    for name, item in snapshot["containers"].items():
+        mounts = item.get("Mounts")
+        if not isinstance(mounts, list) or any(not isinstance(mount, dict) for mount in mounts):
+            raise DeploymentKitError("Exact enrolled container mount inventory is unavailable.")
+        legacy_mounts[name] = list(mounts)
+        item["Mounts"] = sorted(
+            mounts,
+            key=lambda mount: (
+                str(mount.get("Destination") or ""),
+                str(mount.get("Source") or ""),
+            ),
+        )
     inventory = {
         "runtime": _snapshot_hash(snapshot),
         "containers": {key: {
@@ -2897,6 +3096,7 @@ def _verify_enrolled_custody(
     fingerprint = _state_snapshot_hash(inventory)
     recorded = state.get("custodyFingerprint", fingerprint)
     if recorded != fingerprint:
+        alternate = None
         # Docker can report an explicitly disabled OOM-kill setting as null
         # after a migration-created successor first starts. Reconstruct only
         # the recorded value, never normalize the observed inventory.
@@ -2919,7 +3119,53 @@ def _verify_enrolled_custody(
             }
             fingerprint = _state_snapshot_hash(alternate)
         if recorded != fingerprint:
-            raise DeploymentKitError("The recorded stopped custody inventory changed.")
+            mount_keys = tuple(legacy_mounts)
+            legacy_match = False
+            for candidate in (inventory, alternate):
+                if candidate is None:
+                    continue
+                legacy_inventory = {
+                    **candidate,
+                    "containers": {
+                        key: {**container, "Mounts": legacy_mounts[key]}
+                        for key, container in candidate["containers"].items()
+                    },
+                }
+                if recorded == _state_snapshot_hash(legacy_inventory):
+                    fingerprint = _state_snapshot_hash(candidate)
+                    legacy_match = True
+                    break
+            if not legacy_match:
+                legacy_order_count = 1
+                for key in mount_keys:
+                    legacy_order_count *= factorial(len(legacy_mounts[key]))
+                    if legacy_order_count > _MAX_LEGACY_CUSTODY_MOUNT_ORDERINGS:
+                        raise DeploymentKitError(
+                            "The recorded stopped custody mount order is too ambiguous to verify safely."
+                        )
+                mount_orderings = tuple(
+                    tuple(permutations(legacy_mounts[key])) for key in mount_keys
+                )
+                for candidate in (inventory, alternate):
+                    if candidate is None:
+                        continue
+                    for mount_order in product(*mount_orderings):
+                        selected_mounts = dict(zip(mount_keys, mount_order))
+                        legacy_inventory = {
+                            **candidate,
+                            "containers": {
+                                key: {**container, "Mounts": list(selected_mounts[key])}
+                                for key, container in candidate["containers"].items()
+                            },
+                        }
+                        if recorded == _state_snapshot_hash(legacy_inventory):
+                            fingerprint = _state_snapshot_hash(candidate)
+                            legacy_match = True
+                            break
+                    if legacy_match:
+                        break
+            if recorded != fingerprint and not legacy_match:
+                raise DeploymentKitError("The recorded stopped custody inventory changed.")
     return app["Id"], fingerprint, process_window
 
 
@@ -3025,26 +3271,34 @@ def apply_local_https_auth_custody(
             raise DeploymentKitError("The reviewed enrolled custody plan changed.")
         if capability_path is not None and plan["capability"]["operation"] == schema_migration.OPERATION:
             return schema_migration.apply_under_lock(docker, spec, state, plan)
-        cid = plan["appContainerId"]
         if capability_path is None:
-            _custody_state_write(spec, state, "enrolled-stop-intent", fingerprint=plan["inventorySnapshot"])
-            _maintenance_run(docker, ["stop", cid], timeout_seconds=30)
-        else:
-            if plan["capability"]["operation"] == "household-bootstrap" and (
-                not sys.stdin.isatty() or not sys.stdout.isatty()
-            ):
-                raise DeploymentKitError("Household bootstrap requires an interactive operator terminal.")
-            _custody_state_write(spec, state, "enrolled-maintenance-intent")
-            _run_enrollment_job(
-                docker, spec, state, plan["capability"]["operation"], allowed={cid: _enrollment_access("serve")},
-                capability=plan["capability"], backup=plan["backup"],
-            )
-        _, _, stopped_window = _verify_enrolled_custody(docker, spec, state, running=False, backup=plan.get("backup"))
-        if stopped_window[0] != plan["processWindow"][0]:
-            raise DeploymentKitError("The app process changed during the reviewed custody action.")
-        state["custodyStoppedWindow"] = stopped_window
-        _custody_state_write(spec, state, _CUSTODY_STOPPED)
-        return {"state": _CUSTODY_STOPPED, "mutated": True, "appContainerId": cid}
+            return _stop_enrolled_under_lock(docker, spec, state, plan)
+        cid = plan["appContainerId"]
+        if plan["capability"]["operation"] == "household-bootstrap" and (
+            not sys.stdin.isatty() or not sys.stdout.isatty()
+        ):
+            raise DeploymentKitError("Household bootstrap requires an interactive operator terminal.")
+        _custody_state_write(spec, state, "enrolled-maintenance-intent")
+        _run_enrollment_job(
+            docker, spec, state, plan["capability"]["operation"], allowed={cid: _enrollment_access("serve")},
+            capability=plan["capability"], backup=plan["backup"],
+        )
+        return _finish_enrolled_stop(docker, spec, state, plan)
+
+
+def _stop_enrolled_under_lock(docker: str, spec: dict, state: dict, plan: dict) -> dict:
+    _custody_state_write(spec, state, "enrolled-stop-intent", fingerprint=plan["inventorySnapshot"])
+    _maintenance_run(docker, ["stop", plan["appContainerId"]], timeout_seconds=30)
+    return _finish_enrolled_stop(docker, spec, state, plan)
+
+
+def _finish_enrolled_stop(docker: str, spec: dict, state: dict, plan: dict) -> dict:
+    cid, _, stopped_window = _verify_enrolled_custody(docker, spec, state, running=False, backup=plan.get("backup"))
+    if cid != plan["appContainerId"] or stopped_window[0] != plan["processWindow"][0]:
+        raise DeploymentKitError("The app process changed during the reviewed custody action.")
+    state["custodyStoppedWindow"] = stopped_window
+    _custody_state_write(spec, state, _CUSTODY_STOPPED)
+    return {"state": _CUSTODY_STOPPED, "mutated": True, "appContainerId": cid}
 
 
 def plan_local_https_auth_enrollment(identity: dict[str, Any], capture_id: str) -> dict[str, Any]:
@@ -3562,15 +3816,15 @@ def _export_ca_root(docker: str, spec: dict[str, Any], state: dict[str, Any]) ->
         return thumbprint, sha256
 
 
-def _https_status(spec: dict[str, Any], *, timeout: float = 3.0) -> int | None:
+def _https_status(spec: dict[str, Any], *, timeout: float = 3.0, path: str | None = None) -> int | None:
     root = _root_certificate_file(spec)
     try:
         context = ssl.create_default_context(cafile=str(root))
         connection = http.client.HTTPSConnection("localhost", LOCAL_HTTPS_AUTH_PORT, timeout=timeout, context=context)
         try:
-            connection.request("GET", spec["healthPath"])
+            connection.request("GET", path if path is not None else spec["healthPath"])
             response = connection.getresponse()
-            response.read()
+            response.read(4096)
             return response.status
         finally:
             connection.close()
@@ -3590,6 +3844,62 @@ def _wait_for_https(spec: dict[str, Any], *, timeout_seconds: float = 120.0) -> 
         f"Local HTTPS Auth did not become ready through {LOCAL_HTTPS_AUTH_ORIGIN}{spec['healthPath']}; "
         f"last HTTP status was {last_status!r}."
     )
+
+
+def _verify_rollout_health(
+    docker: str, spec: dict, state: dict, image: str, *, wait_seconds: float = 0,
+) -> None:
+    if state.get("appImage") != image:
+        raise DeploymentKitError("The exact rollout image is not active.")
+    before = _verify_enrolled_custody(docker, spec, state, running=True)
+    _verify_rollout_caddy_config(docker, state)
+    deadline = time.monotonic() + wait_seconds
+    while _https_status(spec, path="/health") != 200:
+        if time.monotonic() >= deadline:
+            raise DeploymentKitError("The enrolled HTTPS /health endpoint did not return HTTP 200.")
+        time.sleep(1)
+    after = _verify_enrolled_custody(docker, spec, state, running=True)
+    _verify_rollout_caddy_config(docker, state)
+    if before != after:
+        raise DeploymentKitError("Enrolled custody changed during the HTTPS health probe.")
+
+
+def _verify_rollout_caddy_config(docker: str, state: dict) -> None:
+    caddy = state["resourceIds"]["caddyContainer"]
+    adapted = _maintenance_run(docker, [
+        "exec", caddy, "caddy", "adapt", "--config", "/etc/caddy/Caddyfile", "--adapter", "caddyfile",
+    ])
+    live = _maintenance_run(docker, ["exec", caddy, "wget", "-qO-", "http://127.0.0.1:2019/config/"])
+    try:
+        expected, observed = json.loads(adapted.stdout), json.loads(live.stdout)
+    except json.JSONDecodeError:
+        raise DeploymentKitError("Invalid live or adapted dedicated Caddy configuration.") from None
+    if not isinstance(expected, dict) or expected != observed:
+        raise DeploymentKitError("Live dedicated Caddy configuration differs from the enrolled upstream.")
+
+
+def _resume_stopped_enrollment_under_lock(
+    docker: str, spec: dict, state: dict, cid: str, *, rollout: bool = False,
+) -> dict:
+    _custody_state_write(spec, state, "enrolled-resume-intent")
+    _run_enrollment_job(docker, spec, state, "compatibilityArgs", allowed={cid: _enrollment_access("serve")})
+    _verify_enrolled_custody(docker, spec, state, running=False)
+    _maintenance_run(docker, ["start", cid])
+    health_status = None if rollout else _wait_for_https(spec)
+    _verify_enrolled_custody(docker, spec, state, running=True)
+    if rollout:
+        state.pop("healthStatus", None)
+        state.pop("readyAt", None)
+    else:
+        state["healthStatus"] = health_status
+        state["readyAt"] = datetime.now(timezone.utc).isoformat()
+    _custody_state_write(spec, state, "active")
+    return {
+        "state": "active" if rollout else "ready", "mutated": True, "appContainerId": cid,
+        "caddyContainerId": state["resourceIds"]["caddyContainer"], "healthStatus": health_status,
+        "publicOrigin": LOCAL_HTTPS_AUTH_ORIGIN, "caddyPeerIp": spec["caddyPeerIp"],
+        "caddyImage": CADDY_IMAGE, "trustStoreChanged": False,
+    }
 
 
 def _resume_active_runtime(docker: str, spec: dict[str, Any], state: dict[str, Any]) -> dict[str, Any]:
@@ -3945,21 +4255,7 @@ def _apply_local_https_auth_unlocked(plan: dict[str, Any]) -> dict[str, Any]:
         cid, fingerprint, _ = _verify_enrolled_custody(docker, spec, state, running=False)
         if plan.get("custodyFingerprint") != fingerprint:
             raise DeploymentKitError("The reviewed stopped custody inventory changed.")
-        _custody_state_write(spec, state, "enrolled-resume-intent")
-        _run_enrollment_job(docker, spec, state, "compatibilityArgs", allowed={cid: _enrollment_access("serve")})
-        _verify_enrolled_custody(docker, spec, state, running=False)
-        _maintenance_run(docker, ["start", cid])
-        health_status = _wait_for_https(spec)
-        _verify_enrolled_custody(docker, spec, state, running=True)
-        state["healthStatus"] = health_status
-        state["readyAt"] = datetime.now(timezone.utc).isoformat()
-        _custody_state_write(spec, state, "active")
-        return {
-            "state": "ready", "mutated": True, "appContainerId": cid,
-            "caddyContainerId": state["resourceIds"]["caddyContainer"], "healthStatus": health_status,
-            "publicOrigin": LOCAL_HTTPS_AUTH_ORIGIN, "caddyPeerIp": spec["caddyPeerIp"],
-            "caddyImage": CADDY_IMAGE, "trustStoreChanged": False,
-        }
+        return _resume_stopped_enrollment_under_lock(docker, spec, state, cid)
     if spec.get("requirePersistenceInitialization"):
         if not isinstance(state, dict):
             raise DeploymentKitError("Explicit persistence initialization evidence is missing.")

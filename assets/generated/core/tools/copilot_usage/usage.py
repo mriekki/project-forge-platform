@@ -19,6 +19,9 @@ from billing import parse_personal_ai_usage_csv
 from native import (MAX_COMPARISON_BYTES, MAX_DIAGNOSTIC_BYTES, compare_chat_usage,
                     read_native_files, repository_identity)
 from reporting import MAX_BYTES, SOURCE, UsageError, _day, _label, decode_snapshot, encode_snapshot, household_report, diagnostic_insights
+from session_store import (
+    SessionStoreError, analyze_session_store, format_usage_report, load_registry,
+)
 from store import UsageStore, _private
 
 
@@ -380,7 +383,7 @@ def reuse_selection(cfg: dict, repo: str) -> dict:
 def require_reuse_selection(cfg: dict, repo: str, expected: str) -> dict:
     selection = reuse_selection(cfg, repo)
     if selection["setup_identity"] != expected:
-        raise UsageError("Saved usage configuration or private export changed; reopen Usage Setup")
+        raise UsageError("Saved usage configuration or private export changed; review and repeat explicit local CLI setup")
     return selection
 
 
@@ -493,7 +496,7 @@ def usage_insights(store: UsageStore, cfg: dict, args: argparse.Namespace) -> di
     repo = repository_arg(args.repository)
     status = project_status(Path(args.directory).expanduser().resolve(), repo, cfg)
     if status["project_state"] != "registered":
-        raise UsageError("Usage disabled or unregistered; use Usage Setup")
+        raise UsageError("Usage disabled or unregistered; configure and register this Project with the local usage CLI")
     selection = require_reuse_selection(cfg, repo, args.setup_identity)
     paths = [Path(s["path"]) for s in selection["sources"]]
     def source_state():
@@ -691,6 +694,13 @@ def arguments(argv: list[str] | None = None) -> argparse.Namespace:
     parser = parser_type(description=__doc__)
     parser.add_argument("--directory", default=str(default_directory()))
     commands = parser.add_subparsers(dest="command", required=True)
+    session_report = commands.add_parser(
+        "session-report", help="Read aggregate metadata from the local Copilot session store",
+    )
+    session_report.add_argument("--days", type=int, default=30)
+    session_report.add_argument("--all-workspaces", action="store_true")
+    session_report.add_argument("--db", type=Path)
+    session_report.add_argument("--json", action="store_true")
     setup = commands.add_parser("configure", help="Explicit opt-in for the selected local export files")
     setup.add_argument("--developer", required=True)
     setup.add_argument("--project", action="append", required=True, help="alias=owner/repository")
@@ -765,6 +775,15 @@ def arguments(argv: list[str] | None = None) -> argparse.Namespace:
 def main(argv: list[str] | None = None) -> int:
     args = arguments(argv)
     try:
+        if args.command == "session-report":
+            root = Path.cwd()
+            report = analyze_session_store(
+                root, load_registry(root), db_path=args.db, days=args.days,
+                all_workspaces=args.all_workspaces,
+            )
+            print(json.dumps(report, indent=2, sort_keys=True) if args.json
+                  else format_usage_report(report))
+            return 0
         result = run(args)
         if args.command == "report" and args.format == "csv":
             writer = csv.DictWriter(sys.stdout, fieldnames=["day", "project", "model", "metric", "total", "known", "missing"])
@@ -785,6 +804,9 @@ def main(argv: list[str] | None = None) -> int:
         else:
             print(json.dumps(result, indent=2, sort_keys=True))
         return 0
+    except SessionStoreError as error:
+        print(f"Session store usage: {error}", file=sys.stderr)
+        return 1
     except UsageError as error:
         print(f"Usage reporting: {error}", file=sys.stderr)
         return 1

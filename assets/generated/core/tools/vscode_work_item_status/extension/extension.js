@@ -10,13 +10,34 @@ const { promisify } = require('util');
 const execFileAsync = promisify(execFile);
 const WORK_ITEMS_RELATIVE = path.join('docs', 'work-items');
 const ID_FROM_NAME = /^([A-Za-z][A-Za-z0-9]*-\d+)(?:-|$)/;
-const ID_FROM_BRANCH = /(?:^|\/)([A-Za-z][A-Za-z0-9]*-\d+)(?:-|\/|$)/i;
+const ID_FROM_BRANCH = /(?:^|\/)((?:[A-Za-z][A-Za-z0-9]*-\d+)|(?:[1-9]\d*))(?:-|\/|$)/i;
 const MARKER = /<!--\s*project-forge-work-item:\s*([A-Za-z][A-Za-z0-9]*-\d+)\s*-->/gi;
+const ACTIVE_SPEC_NAME = /^spec-([1-9]\d*|(?:fb|en)-[a-z0-9]+(?:-[a-z0-9]+)*)\.md$/i;
 const REFRESH_INTERVAL_MS = 120000;
 const REVIEW_TOOL_NAME = 'projectForge_openReviewArtifact';
 
 function normalizeId(value) {
   return value ? value.toUpperCase() : undefined;
+}
+
+function specWorkItemSelector(relative) {
+  if (typeof relative !== 'string') return undefined;
+  const match = ACTIVE_SPEC_NAME.exec(path.posix.basename(relative.replace(/\\/g, '/')));
+  if (!match) return undefined;
+  const slug = match[1];
+  return /^[1-9]\d*$/.test(slug) ? slug : slug.toUpperCase();
+}
+
+function localSpecForIssue(issue, record, specs, diagnostics) {
+  if (record.conflict) return undefined;
+  const matches = specs.filter(spec =>
+    spec.issueNumber === issue.number ||
+    (record.id && spec.slug.toUpperCase() === record.id.toUpperCase()));
+  if (matches.length > 1) {
+    diagnostics.push('Issue #' + issue.number + ': multiple active local specs match');
+    return undefined;
+  }
+  return matches.length === 1 ? matches[0].relative : undefined;
 }
 
 function workItemIdFromFolderName(name) {
@@ -75,6 +96,55 @@ async function command(commandName, args, cwd, timeout = 15000) {
   }
 }
 
+async function listActiveSpecs(root) {
+  const directory = path.join(root, '.project-forge');
+  try {
+    if (!isPathInside(root, directory) || fs.lstatSync(directory).isSymbolicLink() ||
+        !fs.statSync(directory).isDirectory()) return [];
+    const realRoot = fs.realpathSync(root);
+    const realDirectory = fs.realpathSync(directory);
+    if (realDirectory !== path.join(realRoot, '.project-forge')) return [];
+    const entries = await fsp.readdir(directory, { withFileTypes: true });
+    return entries.flatMap(entry => {
+      const match = ACTIVE_SPEC_NAME.exec(entry.name);
+      if (!entry.isFile() || !match) return [];
+      const relative = path.posix.join('.project-forge', entry.name);
+      const candidate = verifiedActiveSpec(root, relative);
+      if (!candidate) return [];
+      const slug = match[1];
+      return [{
+        slug,
+        issueNumber: /^[1-9]\d*$/.test(slug) ? Number(slug) : undefined,
+        relative,
+      }];
+    });
+  } catch (error) {
+    if (error.code === 'ENOENT') return [];
+    throw error;
+  }
+}
+
+function verifiedActiveSpec(root, relative) {
+  if (!root || typeof relative !== 'string') return undefined;
+  const segments = relative.split(/[\\/]/);
+  if (segments.length !== 2 || segments[0] !== '.project-forge' ||
+      !ACTIVE_SPEC_NAME.test(segments[1])) return undefined;
+  try {
+    const directory = path.join(root, '.project-forge');
+    const candidate = path.resolve(root, relative);
+    if (!isPathInside(root, candidate) || fs.lstatSync(directory).isSymbolicLink() ||
+        fs.lstatSync(candidate).isSymbolicLink() || !fs.statSync(candidate).isFile()) return undefined;
+    const realRoot = fs.realpathSync(root);
+    const realDirectory = fs.realpathSync(directory);
+    const realCandidate = fs.realpathSync(candidate);
+    if (realDirectory !== path.join(realRoot, '.project-forge') ||
+        realCandidate !== path.join(realDirectory, segments[1])) return undefined;
+    return realCandidate;
+  } catch {
+    return undefined;
+  }
+}
+
 async function jsonCommand(args, cwd, execute = command) {
   const result = await execute('gh', args, cwd);
   if (!result.ok) return result;
@@ -90,6 +160,54 @@ async function githubPages(repo, endpoint, root, execute = command) {
     return { ok: false, error: 'invalid or incomplete pagination' };
   }
   return { ok: true, value: result.value.flat() };
+}
+
+async function githubIssueStatuses(repo, root, execute = command) {
+  const [owner, name] = repo.split('/');
+  let cursor;
+  const statuses = new Map();
+  const cursors = new Set();
+  for (let page = 0; page < 100; page++) {
+    const cursorClause = cursor ? ', $cursor: String!' : '';
+    const afterClause = cursor ? ', after: $cursor' : '';
+    const query = 'query IssueStatuses($owner: String!, $name: String!' + cursorClause +
+      ') { repository(owner: $owner, name: $name) { issues(first: 100, states: [OPEN, CLOSED]' +
+      afterClause + ') { nodes { number status { name category { key } } } ' +
+      'pageInfo { hasNextPage endCursor } } } }';
+    const args = ['api', '--hostname', 'github.com', 'graphql',
+      '-f', 'query=' + query, '-F', 'owner=' + owner, '-F', 'name=' + name];
+    if (cursor) args.push('-F', 'cursor=' + cursor);
+    const result = await jsonCommand(args, root, execute);
+    if (!result.ok) return result;
+    const errors = result.value && result.value.errors;
+    if (Array.isArray(errors) && errors.length) {
+      const detail = errors.map(item => String(item?.message || '')).join('; ');
+      const unsupported = /(?:cannot query field|does not exist|doesn't exist|unknown field|unsupported).*(?:status|issues)|(?:status|issues).*(?:cannot query field|does not exist|doesn't exist|unknown field|unsupported)/i.test(detail);
+      return { ok: false, error: unsupported ? 'native status preview unavailable' : 'GraphQL status query failed' };
+    }
+    const connection = result.value?.data?.repository?.issues;
+    if (!connection || !Array.isArray(connection.nodes) ||
+        typeof connection.pageInfo?.hasNextPage !== 'boolean') {
+      return { ok: false, error: 'invalid or incomplete GraphQL status response' };
+    }
+    for (const item of connection.nodes) {
+      if (!Number.isSafeInteger(item?.number) || item.number < 1 ||
+          (item.status !== null && (!item.status || typeof item.status.name !== 'string' ||
+            typeof item.status.category?.key !== 'string'))) {
+        return { ok: false, error: 'invalid GraphQL Issue status entry' };
+      }
+      if (statuses.has(item.number)) return { ok: false, error: 'duplicate GraphQL Issue status entry' };
+      statuses.set(item.number, item.status || undefined);
+    }
+    if (!connection.pageInfo.hasNextPage) return { ok: true, value: statuses };
+    const next = connection.pageInfo.endCursor;
+    if (typeof next !== 'string' || !next || cursors.has(next)) {
+      return { ok: false, error: 'GraphQL status pagination did not advance' };
+    }
+    cursors.add(next);
+    cursor = next;
+  }
+  return { ok: false, error: 'GraphQL status pagination exceeded its safety limit' };
 }
 
 async function workspaceSource(root) {
@@ -171,6 +289,11 @@ function branchClaims(branch, byId) {
   const ids = branchIds(branch);
   const claims = [];
   for (const id of ids) {
+    const issueNumber = /^([1-9]\d*)$/.exec(id);
+    if (issueNumber) {
+      claims.push({ number: Number(issueNumber[1]) });
+      continue;
+    }
     const numeric = /^ISSUE-([1-9]\d*)$/.exec(id);
     if (numeric) {
       claims.push({ number: Number(numeric[1]) });
@@ -224,17 +347,61 @@ function specificationLinks(body, repo, base, folders, root) {
   return links;
 }
 
-function issueDisposition(issue, active) {
+function nativeIssueDisposition(issue) {
+  const status = issue.nativeStatus;
+  if (!status || typeof status.name !== 'string' ||
+      typeof status.category?.key !== 'string') return undefined;
+  const name = status.name.toLowerCase();
+  const category = status.category.key.toLowerCase();
+  if (issue.state === 'open') {
+    const open = {
+      backlog: ['backlog', 'Backlog'],
+      todo: ['planned', 'Todo'],
+      'in progress': ['started', 'In progress'],
+      'in review': ['started', 'In review'],
+    }[name];
+    if (open && open[0] === category) {
+      return { state: name === 'in progress' || name === 'in review' ? 'in-progress' : 'open',
+        group: open[1], detail: 'Native GitHub status: ' + open[1] };
+    }
+  }
   if (issue.state === 'closed') {
-    if (issue.state_reason === 'completed') return { state: 'complete', group: 'Closed — completed', detail: 'Issue closed as completed; acceptance is not independently verified' };
-    return { state: 'closed', group: 'Closed — other / unknown', detail: issue.state_reason === 'not_planned' ? 'Issue closed as not planned' : issue.state_reason === 'duplicate' ? 'Issue closed as duplicate' : 'Issue closure reason unknown or other' };
+    if (name === 'done' && category === 'completed' && issue.state_reason === 'completed') {
+      return { state: 'complete', group: 'Done', detail: 'Native GitHub status: Done (completed)' };
+    }
+    if ((name === 'not planned' || name === 'duplicate') &&
+        category === 'not_planned' &&
+        ['not_planned', 'duplicate'].includes(issue.state_reason)) {
+      return { state: 'closed', group: 'Not planned / Duplicate',
+        detail: 'Native GitHub status: ' + status.name };
+    }
+  }
+  return undefined;
+}
+
+function issueDisposition(issue, active) {
+  const labels = new Set((Array.isArray(issue.labels) ? issue.labels : []).map(l => typeof l === 'string' ? l.toLowerCase() : String(l?.name || '').toLowerCase()));
+  const waitingBlocked = labels.has('blocked') || labels.has('waiting') || labels.has('waiting for acceptance');
+  const native = nativeIssueDisposition(issue);
+  if (native) {
+    if (issue.state === 'open' && waitingBlocked) {
+      return { ...native, detail: native.detail + '; explicit waiting/blocked Issue label' };
+    }
+    return native;
+  }
+  if (issue.state === 'closed') {
+    if (issue.state_reason === 'completed') return { state: 'complete', group: 'Done', detail: 'Issue closed as completed; acceptance is not independently verified' };
+    if (issue.state_reason === 'not_planned' || issue.state_reason === 'duplicate') {
+      return { state: 'closed', group: 'Not planned / Duplicate',
+        detail: issue.state_reason === 'not_planned' ? 'Issue closed as not planned' : 'Issue closed as duplicate' };
+    }
+    return { state: 'closed', group: 'Closed — other / unknown', detail: 'Issue closure reason unknown or other' };
   }
   if (issue.state !== 'open') return { state: 'unknown', group: 'Unknown', detail: 'Issue state unavailable' };
-  const labels = new Set((Array.isArray(issue.labels) ? issue.labels : []).map(l => typeof l === 'string' ? l.toLowerCase() : String(l?.name || '').toLowerCase()));
-  if (labels.has('blocked') || labels.has('waiting') || labels.has('waiting for acceptance')) return { state: active ? 'in-progress' : 'open', group: 'Waiting / blocked', detail: active ? 'Explicit waiting/blocked Issue label; ' + active : 'Explicit waiting/blocked Issue label' };
+  if (waitingBlocked) return { state: active ? 'in-progress' : 'open', group: 'Waiting / blocked', detail: active ? 'Explicit waiting/blocked Issue label; ' + active : 'Explicit waiting/blocked Issue label' };
   if (active) return { state: 'in-progress', group: 'In progress', detail: active };
-  if (labels.has('planned') || /^\*\*Target:\*\*\s+V\d+\s+—\s+PLANNED\b/m.test(issue.body || '')) return { state: 'open', group: 'Planned', detail: 'Explicit roadmap evidence' };
-  return { state: 'open', group: 'Open', detail: 'Open Issue; readiness not asserted' };
+  if (labels.has('planned') || /^\*\*Target:\*\*\s+V\d+\s+—\s+PLANNED\b/m.test(issue.body || '')) return { state: 'open', group: 'Todo', detail: 'Explicit roadmap evidence' };
+  return { state: 'open', group: 'Backlog', detail: 'Open Issue; readiness not asserted' };
 }
 
 function resolveIssueRows(issues, prs, folders, evidence) {
@@ -354,9 +521,16 @@ function resolveIssueRows(issues, prs, folders, evidence) {
     const status = issueDisposition(issue, active);
     const folder = !record.conflict && record.id ? folders.find(f => f.id === record.id) : undefined;
     const artifact = folder && record.links.find(link => link.verified && link.folder === folder);
+    const localSpec = localSpecForIssue(
+      issue, record, evidence.activeSpecs || [], diagnostics,
+    );
+    if (localSpec && status.group === 'Backlog') {
+      status.group = 'Todo (Spec Ready)';
+      status.detail += '; active local spec found; approval is not implied';
+    }
     return { ...status, number: issue.number, id: record.conflict ? undefined : record.id,
       title: String(issue.title || 'Issue #' + issue.number), url: issue.html_url, prs: linkedPrs,
-      folder, artifact: artifact && artifact.relative };
+      folder, artifact: artifact && artifact.relative, localSpec };
   });
   return { rows, diagnostics, blockedIds: [...blockedIds] };
 }
@@ -380,7 +554,9 @@ function resolveLocalRows(folders, prs, evidence) {
 }
 
 async function computeRootStatus(root, execute = command) {
-  const [config, folders] = await Promise.all([workspaceSource(root), listWorkItemFolders(root)]);
+  const [config, folders, activeSpecs] = await Promise.all([
+    workspaceSource(root), listWorkItemFolders(root), listActiveSpecs(root),
+  ]);
   if (config.error) return { source: 'unknown', rows: [], diagnostics: [config.error] };
   if (config.unsupported) return { source: config.source, rows: [], diagnostics: ['Configured work-item source is not supported by this view'] };
   if (config.source === 'local-docs' && !folders.length) return { source: config.source, rows: [], diagnostics: ['No local work-item folders'] };
@@ -396,6 +572,12 @@ async function computeRootStatus(root, execute = command) {
   const [prResult, issueResult] = await Promise.all(queries);
   if (!prResult.ok) diagnostics.push('PR evidence unavailable: ' + prResult.error);
   const prs = prResult.ok ? prResult.value : [];
+  const nativeStatusResult = issueResult?.ok
+    ? await githubIssueStatuses(evidence.repo, root, execute)
+    : { ok: false, error: 'Issue evidence unavailable' };
+  if (issueResult?.ok && !nativeStatusResult.ok) {
+    diagnostics.push('Native Issue status unavailable: ' + nativeStatusResult.error);
+  }
   // Recheck local authority after the remote read, including linked worktree
   // configurations or changes that were not delivered as watcher events.
   const [currentConfig, currentRemote, currentBranch] = await Promise.all([
@@ -419,7 +601,13 @@ async function computeRootStatus(root, execute = command) {
     rows: config.source === 'hybrid' ? resolveLocalRows(folders, [], evidence) : [],
     diagnostics: [...diagnostics, 'Issue evidence unavailable: ' + issueResult.error],
   };
-  const result = resolveIssueRows(issueResult.value, prs, folders, { ...evidence, root });
+  const nativeStatuses = nativeStatusResult.ok ? nativeStatusResult.value : new Map();
+  const issues = issueResult.value.map(item => ({
+    ...item, nativeStatus: nativeStatuses.get(item.number),
+  }));
+  const result = resolveIssueRows(issues, prs, folders, {
+    ...evidence, root, activeSpecs,
+  });
   const rows = config.source === 'hybrid'
     ? [...result.rows, ...resolveLocalRows(folders.filter(folder =>
       !result.rows.some(row => row.id === folder.id) && !result.blockedIds.includes(folder.id)), prs, evidence)]
@@ -474,7 +662,7 @@ async function resolveReviewUri(target) {
   if (!requested) {
     requested = (await vscode.window.showInputBox({
       prompt: 'Workspace-relative Project Forge review artifact path',
-      placeHolder: '.project-forge/spec.md',
+      placeHolder: '.project-forge/spec-<slug>.md (or legacy .project-forge/spec.md)',
       ignoreFocusOut: true,
     })) || '';
   }
@@ -668,7 +856,9 @@ class WorkItemTree {
         if (!groups.has(row.group)) groups.set(row.group, []);
         groups.get(row.group).push(row);
       }
-      const order = ['In progress', 'Waiting / blocked', 'Open', 'Planned', 'Closed — completed', 'Closed — other / unknown', 'Merged PR', 'No execution evidence', 'Unknown'];
+      const order = ['In review', 'In progress', 'Todo (Spec Ready)', 'Todo', 'Backlog',
+        'Waiting / blocked', 'Done', 'Closed — completed', 'Not planned / Duplicate',
+        'Closed — other / unknown', 'Merged PR', 'No execution evidence', 'Unknown'];
       const nodes = [...groups].sort((a, b) => order.indexOf(a[0]) - order.indexOf(b[0]))
         .map(([group, rows]) => ({ type: 'group', group, rows, snapshot }));
       const diagnostics = snapshot.diagnostics.map(message => ({ type: 'diagnostic', message }));
@@ -679,6 +869,19 @@ class WorkItemTree {
       const { row, snapshot } = element;
       const children = [];
       let linkedCandidate;
+      if (row.localSpec) {
+        const candidate = verifiedActiveSpec(snapshot.root, row.localSpec);
+        const implementSelector = specWorkItemSelector(row.localSpec);
+        if (candidate && implementSelector) {
+          children.push({ type: 'artifact', root: snapshot.root, candidate, label: 'Open Spec' });
+          children.push({
+            type: 'implement',
+            root: snapshot.root,
+            relative: row.localSpec,
+            label: 'Copy "/implement-work-item ' + implementSelector + '"',
+          });
+        }
+      }
       if (row.url) children.push({ type: 'link', url: row.url, label: 'Open Issue #' + row.number, icon: 'issues' });
       if (row.artifact) {
         linkedCandidate = verifiedSpecification(snapshot.root, row.folder, row.artifact);
@@ -698,7 +901,7 @@ class WorkItemTree {
       for (const pr of row.prs || []) children.push({ type: 'link', url: pr.url, label: 'Open PR #' + pr.number, icon: 'git-pull-request' });
       if (!['complete', 'closed'].includes(row.state)) {
         const target = row.id || (row.number ? '#' + row.number : undefined);
-        if (target) children.push({ type: 'plan', target, label: 'Copy "/plan ' + target + '"' });
+        if (target) children.push({ type: 'plan', target, label: 'Copy "/plan-work-item ' + target + '"' });
       }
       return children;
     }
@@ -739,6 +942,13 @@ class WorkItemTree {
     } else if (element.type === 'plan') {
       item.iconPath = new vscode.ThemeIcon('clippy');
       item.command = { command: 'projectForge.copyPlanCommand', title: element.label, arguments: [element.target] };
+    } else if (element.type === 'implement') {
+      item.iconPath = new vscode.ThemeIcon('clippy');
+      item.command = {
+        command: 'projectForge.console.copyImplementWorkItem',
+        title: element.label,
+        arguments: [element.root, element.relative],
+      };
     } else item.iconPath = new vscode.ThemeIcon('info');
     return item;
   }
@@ -749,6 +959,7 @@ class WorkItemTree {
 
   hasArtifact(root, candidate) {
     return this.snapshots.some(snapshot => snapshot.root === root && snapshot.rows.some(row => {
+      if (row.localSpec && verifiedActiveSpec(root, row.localSpec) === candidate) return true;
       if (row.artifact && verifiedSpecification(root, row.folder, row.artifact) === candidate) return true;
       if (!row.folder) return false;
       return ['brief.md', 'README.md'].some(name =>
@@ -992,8 +1203,8 @@ function activate(context, dependencies = {}) {
     vscode.commands.registerCommand('projectForge.copyPlanCommand', async target => {
       if (typeof target !== 'string' || !/^(?:[A-Za-z][A-Za-z0-9]*-\d+|#[1-9]\d*)$/.test(target)) return;
       try {
-        await vscode.env.clipboard.writeText('/plan ' + target);
-        await vscode.window.showInformationMessage('Copied "/plan ' + target + '". Run it in an Architect session (Sol / Carbon / ChatGPT) when ready; no AI was invoked.');
+        await vscode.env.clipboard.writeText('/plan-work-item ' + target);
+        await vscode.window.showInformationMessage('Copied "/plan-work-item ' + target + '". No AI was invoked.');
       } catch {
         await vscode.window.showWarningMessage('Project Forge: Clipboard unavailable; no AI was invoked.');
       }
@@ -1020,7 +1231,8 @@ function activate(context, dependencies = {}) {
     watchers = [];
     for (const folder of roots()) {
       for (const pattern of ['.git', '.git/HEAD', '.git/refs/heads/**', '.git/config',
-        '.git/config.worktree', 'docs/work-items/**', '.github/project-forge-workspace.json']) {
+        '.git/config.worktree', 'docs/work-items/**', '.project-forge/spec-*.md',
+        '.github/project-forge-workspace.json']) {
         const watcher = vscode.workspace.createFileSystemWatcher(new vscode.RelativePattern(folder, pattern));
         const authority = pattern !== 'docs/work-items/**';
         const invalidate = () => void invalidateRoot(folder.uri.fsPath);
@@ -1053,7 +1265,8 @@ function deactivate() {}
 module.exports = {
   activate, deactivate, openReviewArtifact, presentReviewArtifact, resolveReviewUri,
   // Pure/fixture-testable evidence and refresh functions; no new runtime dependencies.
-  githubOrigin, failureCode, workspaceSource, githubPages, checkoutEvidence, resolveIssueRows, resolveLocalRows,
+  githubOrigin, failureCode, workspaceSource, githubPages, githubIssueStatuses,
+  listActiveSpecs, verifiedActiveSpec, checkoutEvidence, resolveIssueRows, resolveLocalRows,
   computeRootStatus, createRefreshQueue, WorkItemDecorationProvider, WorkItemTree,
   readRootAuthority, watchAuthorityFiles, collectRootSnapshots,
 };

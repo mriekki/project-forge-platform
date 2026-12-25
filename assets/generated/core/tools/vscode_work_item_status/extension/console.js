@@ -3,8 +3,14 @@
 // A thin native editor surface over trusted, workspace-owned tasks and Git.
 // No shell snippets from issue text, automatic model invocation or collector.
 const fs = require('fs');
+const os = require('os');
 const path = require('path');
-const crypto = require('crypto');
+const {execFile, execFileSync, spawn} = require('child_process');
+const {promisify} = require('util');
+const {createHash, randomBytes} = require('crypto');
+
+const execFileAsync = promisify(execFile);
+const MAX_OUTPUT = 8 * 1024 * 1024;
 
 // Exact repository-declared task labels; never synthesize or infer a test command.
 const TEST_ACTIONS = new Map([["testAll","test all"],["testUnit","test unit"],["testIntegration","test integration"],["testBrowser","test browser"],["testCoverage","test coverage"],["testAccessibility","test accessibility"]]);
@@ -16,31 +22,71 @@ const ACTIONS = [
   ['testCoverage', 'Generate Coverage Report', 'graph'],
   ['testAccessibility', 'Run Accessibility Tests', 'accessibility'],
   ['build', 'Build', 'tools'], ['run', 'Run (:18443 HTTPS)', 'play'], ['stop', 'Stop (:18443 HTTPS)', 'debug-stop'],
-  ['restart', 'Restart', 'debug-restart'], ['debug', 'Debug (F5 Fast Loopback)', 'debug-alt'],
+  ['restart', 'Restart', 'debug-restart'], ['debug', 'Preview / Debug (F5)', 'debug-alt'],
+  ['deployLocal', 'Deploy Local', 'cloud-upload'], ['stopLocal', 'Stop Local', 'debug-stop'],
   ['test', 'Test', 'beaker'], ['status', 'Status', 'pulse'], ['setup', 'Setup', 'gear'],
   ['pullLatest', 'Pull Latest', 'cloud-download'], ['gitStatus', 'Git Status', 'git-branch'],
   ['ciStatus', 'PR / CI Status', 'checklist'], ['backlog', 'Open Backlog', 'list-tree'],
-  ['shipPr', 'Ship PR', 'git-pull-request-create'],
+  ['deliver', 'Deliver', 'git-pull-request'],
+  ['platformRelease', 'Platform Release', 'package'],
+  ['copyReview', 'Copy Review Command', 'clippy'],
+  ['runImplement', 'Run Implementation (Luna)', 'play'],
+  ['runReview', 'Run Independent Review (Terra)', 'eye'],
+  ['runUnblock', 'Run Unblock (Sol)', 'terminal'],
   ['doctor','Environment Check','check-circle'], ['docs','Open Documentation','book-open'],
   ['learning','Learning & Coaching','mortar-board'],
-  ['update','Update Project Forge','cloud-download'], ['usageReport','Usage Report','graph'],
-  ['usageSetup','Usage Setup','gear'],
-  ['usageInsights','Usage Insights','graph-line'],
-  ['usageWatchStart','Start Usage Watch','play'],
-  ['usageWatchStop','Stop Usage Watch','debug-stop'],
+  ['update','Update Project Forge','cloud-download'],
+  ['usageFlags','Usage & Cost Flags','warning'],
 ];
 const prefix = 'projectForge.console.';
 const taskActions = new Set(['build', 'run', 'stop', 'restart', 'test', 'status', 'setup', 'debug preparation', ...TEST_ACTIONS.keys()]);
 const GROUPS = [
-  {name:'Development', actions:['build','run','stop','restart','debug','test']},
+  {name:'Development', actions:['debug','test']},
+  {name:'Deployment', actions:['deployLocal','stopLocal']},
   {name:'Testing', actions:[...TEST_ACTIONS.keys()]},
-  {name:'Workspace', actions:['status','gitStatus','pullLatest','ciStatus','backlog','shipPr']},
-  {name:'Project Forge', actions:['doctor','setup','update','docs']},
-  {name:'Usage', actions:['usageReport','usageSetup','usageInsights','usageWatchStart','usageWatchStop']},
+  {name:'Workspace', actions:['status','gitStatus','pullLatest','ciStatus','backlog','deliver']},
+  {name:'Project Forge', actions:['doctor','setup','update','platformRelease','docs']},
+  {name:'Usage', actions:['usageFlags']},
   {name:'Learning & Coaching', actions:['learning']},
 ];
 const GROUP_STATE = 'projectForge.console.hiddenGroups';
-const DEFAULT_HIDDEN = ['Usage'];
+const DEFAULT_HIDDEN = [];
+const LOCAL_DEPLOY_ACTIONS = new Set(['deployLocal','stopLocal']);
+function rolloutConfirmation(plan,stop) {
+  const image=/^sha256:[0-9a-f]{64}$/;
+  const scope=plan?.identity;
+  if(plan?.publicOrigin!=='https://localhost'||!/^[0-9a-f]{64}$/.test(plan?.expectedState||'')||
+     !scope||!/^[-.\w]+\/[-.\w]+$/.test(scope.ownerRepo)||!/^[-\w]+$/.test(scope.appSlug)||
+     !/^[-\w]+$/.test(scope.environment)||!image.test(plan.priorImage||'')||
+     !['active','enrolled-stopped'].includes(plan.lifecycle)||!/^[0-9a-f]{64}$/.test(plan.appContainerId||''))
+    throw Error('Unsupported or incomplete dedicated enrollment evidence');
+  const detail=[`${scope.ownerRepo} / ${scope.appSlug} / ${scope.environment}`,
+    plan.publicOrigin, `Current custody: ${plan.lifecycle} (${plan.appContainerId})`,
+    `Current image: ${plan.priorImage}`];
+  if(stop) {
+    if(plan.operation!=='stop-custody'||plan.lifecycle!=='active') throw Error('Unsupported local stop subject');
+    return [...detail,'Stop only the exact enrolled app. Keep its volumes and Caddy route.'].join('\n');
+  }
+  const schema=value=>Number.isSafeInteger(value?.schemaVersion)&&/^[0-9a-f]{64}$/.test(value?.currentSchema||'');
+  const effects=new Map([
+    ['stop-enrolled-app','Stop the exact enrolled app.'],
+    ['create-and-verify-backup','Create and verify a backup.'],
+    ['migrate-schema','Apply the confirmed schema migration.'],
+    ['remove-exact-stopped-container','Remove the exact stopped predecessor container, leaving its data and image.'],
+    ['create-exact-successor','Create the exact successor container.'],
+    ['start-enrolled-app','Start the enrolled app.'],
+    ['verify-exact-https-health','Verify the exact enrolled app returns HTTPS 200.'],
+  ]);
+  if(!image.test(plan.successorImage||'')||!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(plan.sourceCommit||'')||
+      !schema(plan.sourceSchema)||!schema(plan.targetSchema)||typeof plan.backupRequired!=='boolean'||
+      plan.operation!==(plan.backupRequired?'migrate-schema':'preserve-schema')||
+      !Array.isArray(plan.effects)||!plan.effects.length||plan.effects.some(effect=>!effects.has(effect)))
+    throw Error('Unsupported or incomplete local deploy subject');
+  return [...detail,`Source: ${plan.sourceCommit}`,`Successor image: ${plan.successorImage}`,
+    `Schema: ${plan.sourceSchema.schemaVersion} (${plan.sourceSchema.currentSchema}) → ${plan.targetSchema.schemaVersion} (${plan.targetSchema.currentSchema})`,
+    ...plan.effects.map(effect=>effects.get(effect)),
+    ...(plan.backupRequired?[]:['Preserve the current schema; no backup or migration.'])].join('\n');
+}
 function observedConsoleActivation(vscode,row) {
   if(!row || !['already-complete','completed'].includes(row.state) || !row.installedPath) return false;
   const extension=vscode.extensions?.getExtension('project-forge.project-forge-work-item-status');
@@ -54,14 +100,1212 @@ function hiddenGroups(value) {
 }
 function safeFile(root,relative) {
   const target=path.join(root,relative);
-  try {return contained(root,target) && fs.statSync(target).isFile() ? target : undefined;}
+  try {return !fs.lstatSync(target).isSymbolicLink() && contained(root,target) && fs.statSync(target).isFile() ? target : undefined;}
   catch {return undefined;}
+}
+function rolloutAvailable(root) {
+  return Boolean(safeFile(root,'LOCAL_ROLLOUT.json')&&safeFile(root,'tools/project-forge-core/forge_cli.py'));
+}
+function artifactDirectory(root) {
+  const directory=path.join(root,'.project-forge');
+  try {
+    return fs.lstatSync(directory).isDirectory()?directory:undefined;
+  } catch {return undefined;}
+}
+const specName=/^spec[^/\\]*\.md$/i;
+const blockerName=/^blocker-([a-z0-9]+(?:-[a-z0-9]+)*)\.md$/i;
+const reviewName=/^review-([a-z0-9]+(?:-[a-z0-9]+)*)\.md$/i;
+
+function resolveCopilotCommand(deps) {
+  if(deps && Object.prototype.hasOwnProperty.call(deps, 'copilotPath')) {
+    return typeof deps.copilotPath === 'string' && deps.copilotPath ? deps.copilotPath : undefined;
+  }
+  const exeNames = process.platform === 'win32' ? ['copilot.exe', 'copilot.cmd', 'copilot'] : ['copilot'];
+  const dirs = String(process.env.PATH || '').split(path.delimiter).filter(Boolean);
+  dirs.push(path.join(os.homedir(), '.local', 'bin'));
+  for(const dir of dirs) {
+    for(const name of exeNames) {
+      const candidate = path.join(dir, name);
+      try {
+        const resolved = fs.realpathSync(candidate);
+        const st = fs.statSync(resolved);
+        if(!st.isFile()) continue;
+        if(process.platform !== 'win32') fs.accessSync(resolved, fs.constants.X_OK);
+        return resolved;
+      } catch {}
+    }
+  }
+  return undefined;
+}
+
+const CARRY_FORWARD_REJECT_PREFIXES = [
+  '.github/','.agents/','.codex/','.vscode/','.project-forge/',
+  'contracts/','evidence/','experiments/','config/',
+  'packages/npm/','packages/core/core/','packages/core/docs/','packages/core/distributions/',
+  'packages/deployment/src/','packages/deployment/distributions/',
+  'packages/bootstrap/','packages/adoption/',
+  'kits/authentication/src/','kits/authentication/distributions/',
+  'kits/feedback/adapters/dotnet/projectforge.feedback.github/','kits/feedback/distributions/',
+  'kits/release-notes/src/','kits/release-notes/distributions/',
+  'tools/dev/','tools/npm/','tools/release/','tools/shared/','tools/monorepo/','tools/feedback/',
+  'docs/development/','docs/chatgpt/','docs/adrs/','docs/project-forge/','docs/process/',
+  'docs/p0_','docs/adr_',
+];
+const CARRY_FORWARD_REJECT_NAMES = new Set([
+  'agents.md','claude.md','workflow.md','rtk.md','constitution.md','review.md','skill.md',
+  'human_gates.md','human_in_loop_gates.md','platform_release_runbook.md','source_workflow_adapter.md',
+  'release_process.md','sync_contract.md',
+  'core_baseline.json','project_forge_baseline.json','compatibility.json','project_bootstrap.json','local_rollout.json',
+]);
+const CARRY_FORWARD_REJECT_SEGMENTS = new Set(['.github','.agents','.codex','.vscode','.project-forge','distributions']);
+const CARRY_FORWARD_TEST_DIRS = new Set(['tests','test','__tests__']);
+const CARRY_FORWARD_TEST_EXTS = new Set(['.py','.ts','.tsx','.js','.jsx','.mjs','.cjs','.cs']);
+const CARRY_FORWARD_TEST_FILE_RE = /^(?:test_[\w.-]+\.py|[\w.-]+_test\.py|[\w.-]+\.(?:test|spec)\.(?:ts|tsx|js|jsx|mjs|cjs)|[\w.-]+tests\.cs)$/i;
+
+function isCarryForwardDocOrTestPath(relPath) {
+  if(typeof relPath !== 'string' || !relPath || relPath.startsWith('/') || relPath.includes('\\') || /[\x00-\x1f\x7f]/.test(relPath)) return false;
+  const parts = relPath.split('/');
+  if(parts.some(p => !p || p === '.' || p === '..')) return false;
+  const lower = relPath.toLowerCase();
+  if(CARRY_FORWARD_REJECT_PREFIXES.some(p => lower.startsWith(p))) return false;
+  const lowerParts = parts.map(p => p.toLowerCase());
+  if(lower.startsWith('packages/core/tools/') && !lowerParts.slice(0, -1).includes('tests')) return false;
+  if(lowerParts.slice(0, -1).some(p => CARRY_FORWARD_REJECT_SEGMENTS.has(p))) return false;
+  const nameLower = lowerParts[lowerParts.length - 1];
+  if(CARRY_FORWARD_REJECT_NAMES.has(nameLower) ||
+     nameLower.endsWith('.instructions.md') || nameLower.endsWith('.agent.md') || nameLower.endsWith('.prompt.md')) return false;
+  if(nameLower.endsWith('.md')) return true;
+  const ext = path.posix.extname(nameLower);
+  if(!CARRY_FORWARD_TEST_EXTS.has(ext) || nameLower.includes('.config.')) return false;
+  const inTestDir = lowerParts.slice(0, -1).some(
+    p => CARRY_FORWARD_TEST_DIRS.has(p) || p.endsWith('.tests') || p.endsWith('.contracttests') || p.endsWith('.integrationtests'),
+  );
+  return inTestDir || CARRY_FORWARD_TEST_FILE_RE.test(nameLower);
+}
+
+function isCarryForwardReadySync(root, parsed, receipt) {
+  try {
+    const shaRe = /^[0-9a-f]{40}$/;
+    const reviewHead = parsed?.head;
+    const receiptHead = receipt?.head;
+    const recBranch = parsed?.branch;
+    const recBase = parsed?.base;
+    if(parsed?.verdict !== 'READY' || !shaRe.test(reviewHead || '') || !shaRe.test(receiptHead || '') ||
+       reviewHead === receiptHead || typeof recBranch !== 'string' || !recBranch.startsWith('work/') ||
+       recBranch !== receipt?.branch || !shaRe.test(recBase || '') || recBase !== receipt?.base ||
+       !fs.existsSync(path.join(root, '.git'))) return false;
+    const env = {...process.env, GIT_OPTIONAL_LOCKS:'0', GIT_TERMINAL_PROMPT:'0'};
+    const gitOut = args => execFileSync('git', ['--no-optional-locks', ...args], {
+      cwd:root, env, encoding:'buffer', stdio:['ignore','pipe','ignore'], timeout:5000, maxBuffer:MAX_OUTPUT,
+    });
+    const tip = gitOut(['rev-parse', '--verify', `refs/heads/${recBranch}^{commit}`]).toString('utf8').trim();
+    if(tip !== receiptHead) return false;
+    gitOut(['merge-base', '--is-ancestor', recBase, reviewHead]);
+    gitOut(['merge-base', '--is-ancestor', reviewHead, receiptHead]);
+    const merges = gitOut(['rev-list', '--merges', `${reviewHead}..${receiptHead}`]).toString('utf8').trim();
+    if(merges) return false;
+    const commits = gitOut(['rev-list', `${reviewHead}..${receiptHead}`]).toString('utf8').split(/\r?\n/).filter(Boolean);
+    if(!commits.length) return false;
+    const delta = new Set(
+      gitOut(['diff', '--no-renames', '--name-only', '-z', reviewHead, receiptHead, '--']).toString('utf8').split('\0').filter(Boolean),
+    );
+    for(const sha of commits) {
+      if(!shaRe.test(sha)) return false;
+      for(const p of gitOut(['diff-tree', '--no-commit-id', '--root', '-r', '--no-renames', '--name-only', '-z', sha, '--']).toString('utf8').split('\0').filter(Boolean)) {
+        delta.add(p);
+      }
+    }
+    return delta.size > 0 && [...delta].every(isCarryForwardDocOrTestPath);
+  } catch {
+    return false;
+  }
+}
+
+function localReviewState(root, receipt) {
+  const required = receipt?.risk === 'elevated';
+  const slug = typeof receipt?.subject === 'string' ? receipt.subject : '';
+  const relative = slug ? '.project-forge/review-' + slug + '.md' : '';
+  const target = relative ? safeFile(root, relative) : undefined;
+  if(!target) {
+    return {required, pass:0, verdict:null, head:null, currentHeadMatch:false, carriedForward:false, ready:!required, path:relative};
+  }
+  try {
+    const text = fs.readFileSync(target, 'utf8');
+    const prefixText = '# Review: ' + slug + '\n\n```json\n';
+    const suffixText = '\n```\n';
+    if(!text.startsWith(prefixText) || !text.endsWith(suffixText)) {
+      return {required, pass:0, verdict:null, head:null, currentHeadMatch:false, carriedForward:false, ready:false, path:relative};
+    }
+    const parsed = JSON.parse(text.slice(prefixText.length, -suffixText.length));
+    const head = typeof parsed?.head === 'string' ? parsed.head : null;
+    const verdict = typeof parsed?.verdict === 'string' ? parsed.verdict : null;
+    const pass = Number.isSafeInteger(parsed?.pass) ? parsed.pass : 0;
+    const headMatch = Boolean(head && head === receipt.head);
+    const carriedForward = Boolean(!headMatch && verdict === 'READY' && isCarryForwardReadySync(root, parsed, receipt));
+    return {
+      required,
+      pass,
+      verdict,
+      head,
+      currentHeadMatch: headMatch,
+      carriedForward,
+      ready: !required || (verdict === 'READY' && (headMatch || carriedForward)),
+      path: relative,
+    };
+  } catch {
+    return {required, pass:0, verdict:null, head:null, currentHeadMatch:false, carriedForward:false, ready:false, path:relative};
+  }
+}
+
+const DELIVERY_PHASE_LABELS = {
+  workspace: 'Inspecting local Git, receipts & GitHub state…',
+  prepare_pr: 'Pushing work branch & creating pull request…',
+  push_pr: 'Fast-forward pushing commit update to open pull request…',
+  watch_ci: 'Watching required PR checks live…',
+  rerun_ci: 'Re-triggering failed GitHub Actions jobs…',
+  merge: 'Verifying PR guards, squash-merging & finalizing local checkout…',
+  cleanup: 'Fast-forwarding main, pruning merged branch & archiving spec…',
+  rebase: 'Syncing branch with origin/main & re-running validations…',
+  review: 'Streaming independent review (Terra)…',
+};
+
+function createEventParser(onEvent) {
+  let partial = '';
+  let bytes = 0;
+  let finished = false;
+  const MAX_TOTAL = 2 * 1024 * 1024;
+  const MAX_LINE = 64 * 1024;
+  return {
+    push(chunk) {
+      bytes += Buffer.byteLength(chunk, 'utf8');
+      if(bytes > MAX_TOTAL) throw new Error('Event stream exceeded output bound');
+      const lines = (partial + chunk).split('\n');
+      partial = lines.pop();
+      if(partial.length > MAX_LINE) throw new Error('Event stream line exceeded bound');
+      for(const raw of lines) {
+        const line = raw.trim();
+        if(!line) continue;
+        if(finished || line.length > MAX_LINE) throw new Error('Invalid event stream framing');
+        const parsed = JSON.parse(line);
+        if(!parsed || parsed.schemaVersion !== 1 || typeof parsed.event !== 'string') {
+          throw new Error('Unsupported event stream payload');
+        }
+        if(parsed.event === 'result' || parsed.event === 'error') finished = true;
+        onEvent(parsed);
+      }
+    },
+    finish() {
+      if(partial.trim() || !finished) {
+        throw new Error('Event stream ended without a terminal event');
+      }
+    },
+  };
+}
+
+function computeDeliverySteps(cockpitState) {
+  if(cockpitState === 'IDLE' || cockpitState === 'COMPLETE') return ['done', 'done', 'done', 'done'];
+  if(cockpitState === 'AWAITING_REVIEW' || cockpitState === 'NEEDS_REBASE') return ['active', 'pending', 'pending', 'pending'];
+  if(cockpitState === 'NEEDS_PR' || cockpitState === 'PR_NEEDS_PUSH') return ['done', 'active', 'pending', 'pending'];
+  if(cockpitState === 'PR_CHECKS_PENDING') return ['done', 'done', 'active', 'pending'];
+  if(cockpitState === 'PR_CHECKS_FAILED') return ['done', 'done', 'error', 'pending'];
+  if(cockpitState === 'PR_READY_TO_MERGE' || cockpitState === 'POST_MERGE_CLEANUP') return ['done', 'done', 'done', 'active'];
+  return ['error', 'pending', 'pending', 'pending'];
+}
+
+function verifiedRepoLinks(repo, urls) {
+  if(!repo || !/^[A-Za-z0-9][A-Za-z0-9-]*\/[A-Za-z0-9_.-]+$/.test(repo) || !urls || typeof urls !== 'object') {
+    return [];
+  }
+  const escaped = repo.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const specs = [
+    ['issue', 'Issue', new RegExp('^https://github\\.com/' + escaped + '/issues/[1-9]\\d*$', 'i')],
+    ['pullRequest', 'Pull Request', new RegExp('^https://github\\.com/' + escaped + '/pull/[1-9]\\d*$', 'i')],
+    ['ciRun', 'CI Run', new RegExp('^https://github\\.com/' + escaped + '/actions/runs/[1-9]\\d*(?:/job/[1-9]\\d*)?$', 'i')],
+  ];
+  const out = [];
+  for(const [key, label, pattern] of specs) {
+    const value = urls[key];
+    if(typeof value === 'string' && pattern.test(value)) {
+      out.push({key, label, url:value});
+    }
+  }
+  return out;
+}
+
+function sanitizeDeliveryViewReport(report) {
+  if(!report || typeof report !== 'object' || typeof report.cockpitState !== 'string' ||
+     !/^[a-f0-9]{64}$/.test(report.subject || '')) {
+    throw new Error('Invalid Delivery Cockpit report payload');
+  }
+  const repo = typeof report.repo === 'string' ? report.repo : '';
+  const ds = report.deliverySubject && typeof report.deliverySubject === 'object' ? report.deliverySubject : null;
+  const links = verifiedRepoLinks(repo, report.urls);
+  const localArtifacts = [];
+  if(typeof report.specPath === 'string' && /^\.project-forge\/spec[^/\\]*\.md$/i.test(report.specPath)) {
+    localArtifacts.push({key:'spec', label:'Open Spec', relative:report.specPath});
+  }
+  if(report.review && typeof report.review.path === 'string' &&
+     /^\.project-forge\/review-[a-z0-9-]+\.md$/i.test(report.review.path) && report.review.pass > 0) {
+    localArtifacts.push({key:'review', label:'Open Review', relative:report.review.path});
+  }
+  if(report.failureDigest && typeof report.failureDigest.path === 'string' &&
+     /(?:^|[\\/])failures[\\/](?:ci|rebase)-[a-z0-9.-]+\.md$/i.test(report.failureDigest.path)) {
+    localArtifacts.push({key:'digest', label:'Open Digest', fullPath:report.failureDigest.path});
+  }
+  const activeDeliveries = Array.isArray(report.activeDeliveries)
+    ? report.activeDeliveries
+        .filter(item => item && typeof item.workItem === 'string' && /^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(item.workItem))
+        .map(item => ({
+          workItem: String(item.workItem),
+          label: `${String(item.label || item.workItem)} · ${String(item.branch || '')}${item.prNumber ? ` (PR #${item.prNumber})` : ''}${item.bucket === 'housekeeping' ? ' [merged]' : ''}`,
+          selected: Boolean(item.selected),
+        }))
+    : [];
+  const closureOptions = [];
+  if(report.cockpitState === 'NEEDS_PR' && report.issue?.status === 'verified' &&
+     Number.isSafeInteger(report.issue.number) && report.issue.number > 0) {
+    const num = report.issue.number;
+    closureOptions.push(
+      {value:'close:' + num, label:`Close #${num} on merge`},
+      {value:'keep:' + num, label:`Keep #${num} open`},
+    );
+  }
+  const checks = Array.isArray(report.requiredChecks)
+    ? report.requiredChecks.map(c => ({
+        label: String(c?.name || 'check'),
+        state: String(c?.bucket || c?.state || 'pending').toUpperCase(),
+      }))
+    : [];
+  const rev = report.review;
+  const readyLabel = rev?.carriedForward && rev?.head
+    ? `READY ✓ (carried from ${String(rev.head).slice(0, 10)})`
+    : 'READY ✓';
+  const riskText = report.risk
+    ? (report.risk === 'elevated'
+        ? `elevated · ${rev?.ready ? readyLabel : rev?.verdict ? `${rev.verdict}${rev.currentHeadMatch ? '' : ' (stale HEAD)'}` : 'awaiting review'}`
+        : `${report.risk} · self-review`)
+    : '—';
+  const scopeList = Array.isArray(report.scope) ? report.scope.map(String) : [];
+  const impactComps = Array.isArray(report.mappedNpmImpact?.components) && report.mappedNpmImpact.components.length
+    ? ` · npm: ${report.mappedNpmImpact.components.join(', ')}`
+    : '';
+  const scopeText = scopeList.length ? `${scopeList.length} file${scopeList.length === 1 ? '' : 's'}${impactComps}` : '—';
+  const closureStatus = report.prClosure?.status === 'closing-keywords'
+    ? (Array.isArray(report.prClosure.references) && report.prClosure.references.length
+        ? report.prClosure.references.join(', ')
+        : 'closes Issue')
+    : report.prClosure?.status === 'no-closing-keyword'
+      ? 'keeps Issue open'
+      : '';
+  const prText = ds?.pr?.number
+    ? `PR #${ds.pr.number}${closureStatus ? ' · ' + closureStatus : ''}`
+    : 'Not created';
+  const workItemText = ds?.workItem
+    ? `${workItemLabel(String(ds.workItem))}${report.issue?.status === 'verified' ? ` (Issue #${report.issue.number} open)` : ''}`
+    : 'None active';
+  const baseHeadText = ds?.base && ds?.head
+    ? `${String(ds.base).slice(0, 10)} → ${String(ds.head).slice(0, 10)}`
+    : '—';
+  const failureExcerpt = typeof report.failureDigest?.excerpt === 'string' && report.failureDigest.excerpt.trim()
+    ? report.failureDigest.excerpt
+    : '';
+  return {
+    view: {
+      cockpitState: report.cockpitState,
+      subject: report.subject,
+      workItem: ds?.workItem ? String(ds.workItem) : '',
+      branch: ds?.branch ? String(ds.branch) : 'main',
+      headline: String(report.headline || ''),
+      detail: String(report.detail || ''),
+      error: report.error ? String(report.error) : '',
+      failureExcerpt,
+      metaWorkItem: workItemText,
+      metaRisk: riskText,
+      metaBranch: ds?.branch ? String(ds.branch) : 'main',
+      metaBaseHead: baseHeadText,
+      metaScope: scopeText,
+      metaPR: prText,
+      activeDeliveries,
+      closureOptions,
+      action: report.action ? {id:String(report.action.id), label:String(report.action.label)} : null,
+      secondaryAction: report.secondaryAction ? {id:String(report.secondaryAction.id), label:String(report.secondaryAction.label)} : null,
+      steps: computeDeliverySteps(report.cockpitState),
+      checks,
+      links: links.map(({key, label}) => ({key, label})),
+      localArtifacts: localArtifacts.map(({key, label}) => ({key, label})),
+      updatedAt: new Date().toLocaleTimeString(),
+    },
+    links,
+    localArtifacts,
+  };
+}
+
+function deliveryWebviewClientScript() {
+  const vscode = acquireVsCodeApi();
+  const $ = id => document.getElementById(id);
+  let startTime = Date.now();
+  let timerId = null;
+  let running = false;
+
+  function renderTimer() {
+    const total = Math.max(0, Math.floor((Date.now() - startTime) / 1000));
+    const mins = Math.floor(total / 60);
+    const secs = total % 60;
+    $('elapsed').textContent = mins > 0 ? `${mins}m ${secs}s` : `${secs}s`;
+  }
+
+  function appendLog(text, kind) {
+    const row = document.createElement('div');
+    row.className = 'log-row ' + (kind || '');
+    const ts = new Date().toLocaleTimeString();
+    row.textContent = `[${ts}] ${text}`;
+    const box = $('log');
+    box.appendChild(row);
+    box.scrollTop = box.scrollHeight;
+  }
+
+  function setBusy(isBusy, bannerText) {
+    running = isBusy;
+    $('refreshBtn').disabled = isBusy;
+    $('primaryBtn').disabled = isBusy;
+    $('secondaryBtn').disabled = isBusy;
+    $('ticketSelect').disabled = isBusy;
+    $('closureSelect').disabled = isBusy;
+    $('cancelBtn').style.display = isBusy ? 'inline-block' : 'none';
+    $('spinner').style.display = isBusy ? 'inline-block' : 'none';
+    if(isBusy) {
+      startTime = Date.now();
+      clearInterval(timerId);
+      renderTimer();
+      timerId = setInterval(renderTimer, 500);
+      if(bannerText) $('liveBanner').textContent = bannerText;
+    } else {
+      clearInterval(timerId);
+      renderTimer();
+    }
+  }
+
+  $('refreshBtn').addEventListener('click', () => {
+    if(!running) vscode.postMessage({type:'refresh', workItem:$('ticketSelect').value || undefined});
+  });
+
+  $('cancelBtn').addEventListener('click', () => {
+    vscode.postMessage({type:'cancel'});
+  });
+
+  $('ticketSelect').addEventListener('change', () => {
+    if(!running && $('ticketSelect').value) {
+      vscode.postMessage({type:'selectTicket', workItem:$('ticketSelect').value});
+    }
+  });
+
+  $('primaryBtn').addEventListener('click', () => {
+    if(!running && $('primaryBtn').dataset.actionId) {
+      vscode.postMessage({
+        type:'runAction',
+        actionId:$('primaryBtn').dataset.actionId,
+        workItem:$('ticketSelect').value || undefined,
+        closure:$('closureSelect').value || undefined,
+      });
+    }
+  });
+
+  $('secondaryBtn').addEventListener('click', () => {
+    if(!running && $('secondaryBtn').dataset.actionId) {
+      vscode.postMessage({
+        type:'runAction',
+        actionId:$('secondaryBtn').dataset.actionId,
+        workItem:$('ticketSelect').value || undefined,
+        closure:$('closureSelect').value || undefined,
+      });
+    }
+  });
+
+  window.addEventListener('message', ({data}) => {
+    if(data.type === 'start') {
+      setBusy(true, data.message || 'Running…');
+      $('errorBox').style.display = 'none';
+      appendLog(data.message || 'Started operation', 'info');
+      return;
+    }
+    if(data.type === 'activity') {
+      $('liveBanner').textContent = data.message;
+      if(data.checkLabel && data.checkState) {
+        const checksBox = $('checks');
+        let pill = Array.from(checksBox.children).find(el => el.dataset.checkLabel === data.checkLabel);
+        if(!pill) {
+          pill = document.createElement('span');
+          pill.dataset.checkLabel = data.checkLabel;
+          checksBox.appendChild(pill);
+        }
+        pill.className = 'pill check-' + String(data.checkState).toLowerCase();
+        pill.textContent = `${data.checkLabel}: ${data.checkState}`;
+      }
+      appendLog(data.message, data.kind || 'step');
+      return;
+    }
+    if(data.type === 'error') {
+      setBusy(false);
+      $('primaryBtn').dataset.actionId = '';
+      $('primaryBtn').style.display = 'none';
+      $('secondaryBtn').dataset.actionId = '';
+      $('secondaryBtn').style.display = 'none';
+      $('liveBanner').textContent = 'Stopped — click Refresh Status to inspect live state';
+      $('errorBox').textContent = data.message;
+      $('errorBox').style.display = 'block';
+      appendLog('ERROR: ' + data.message, 'err');
+      return;
+    }
+    if(data.type === 'report') {
+      setBusy(false);
+      const v = data.view;
+      const hasErr = v.cockpitState === 'BLOCKED' || v.cockpitState === 'MISSING_EVIDENCE' || Boolean(v.error);
+      $('errorBox').style.display = hasErr ? 'block' : 'none';
+      if(hasErr) $('errorBox').textContent = v.error || v.detail || v.headline;
+
+      if(v.failureExcerpt) {
+        $('digestPre').textContent = v.failureExcerpt;
+        $('digestWrap').style.display = 'block';
+      } else {
+        $('digestPre').textContent = '';
+        $('digestWrap').style.display = 'none';
+      }
+
+      $('headline').textContent = v.headline;
+      $('detail').textContent = v.detail;
+      $('liveBanner').textContent = `Updated at ${v.updatedAt}`;
+      $('metaWorkItem').textContent = v.metaWorkItem;
+      $('metaRisk').textContent = v.metaRisk;
+      $('metaBranch').textContent = v.metaBranch;
+      $('metaBaseHead').textContent = v.metaBaseHead;
+      $('metaScope').textContent = v.metaScope;
+      $('metaPR').textContent = v.metaPR;
+
+      const stepNames = ['1. Local & Review', '2. Push & PR', '3. Required CI', '4. Merge & Cleanup'];
+      const stepper = $('stepper');
+      stepper.replaceChildren();
+      v.steps.forEach((st, idx) => {
+        const el = document.createElement('div');
+        el.className = 'step step-' + st;
+        const badge = st === 'done' ? '✓ ' : st === 'active' ? '● ' : st === 'error' ? '✕ ' : '○ ';
+        el.textContent = badge + stepNames[idx];
+        stepper.appendChild(el);
+      });
+
+      const ticketWrap = $('ticketWrap');
+      const ticketSelect = $('ticketSelect');
+      ticketSelect.replaceChildren();
+      if(v.activeDeliveries.length > 1) {
+        for(const item of v.activeDeliveries) {
+          const opt = document.createElement('option');
+          opt.value = item.workItem;
+          opt.textContent = item.label;
+          if(item.selected) opt.selected = true;
+          ticketSelect.appendChild(opt);
+        }
+        ticketWrap.style.display = 'inline-flex';
+      } else {
+        if(v.workItem) {
+          const opt = document.createElement('option');
+          opt.value = v.workItem;
+          opt.textContent = v.workItem;
+          opt.selected = true;
+          ticketSelect.appendChild(opt);
+        }
+        ticketWrap.style.display = 'none';
+      }
+
+      const closureWrap = $('closureWrap');
+      const closureSelect = $('closureSelect');
+      closureSelect.replaceChildren();
+      if(v.closureOptions.length > 0) {
+        for(const optItem of v.closureOptions) {
+          const opt = document.createElement('option');
+          opt.value = optItem.value;
+          opt.textContent = optItem.label;
+          closureSelect.appendChild(opt);
+        }
+        closureWrap.style.display = 'inline-flex';
+      } else {
+        closureWrap.style.display = 'none';
+      }
+
+      const pBtn = $('primaryBtn');
+      if(v.action) {
+        pBtn.textContent = v.action.label;
+        pBtn.dataset.actionId = v.action.id;
+        pBtn.style.display = 'inline-block';
+      } else {
+        pBtn.dataset.actionId = '';
+        pBtn.style.display = 'none';
+      }
+
+      const sBtn = $('secondaryBtn');
+      if(v.secondaryAction) {
+        sBtn.textContent = v.secondaryAction.label;
+        sBtn.dataset.actionId = v.secondaryAction.id;
+        sBtn.style.display = 'inline-block';
+      } else {
+        sBtn.dataset.actionId = '';
+        sBtn.style.display = 'none';
+      }
+
+      const checksBox = $('checks');
+      checksBox.replaceChildren();
+      for(const c of v.checks) {
+        const pill = document.createElement('span');
+        pill.dataset.checkLabel = c.label;
+        pill.className = 'pill check-' + c.state.toLowerCase();
+        pill.textContent = `${c.label}: ${c.state}`;
+        checksBox.appendChild(pill);
+      }
+
+      const linksBox = $('links');
+      linksBox.replaceChildren();
+      for(const item of v.links) {
+        const b = document.createElement('button');
+        b.className = 'secondary-btn';
+        b.textContent = '↗ ' + item.label;
+        b.addEventListener('click', () => vscode.postMessage({type:'openLink', key:item.key}));
+        linksBox.appendChild(b);
+      }
+      for(const art of v.localArtifacts) {
+        const b = document.createElement('button');
+        b.className = 'secondary-btn';
+        b.textContent = '📄 ' + art.label;
+        b.addEventListener('click', () => vscode.postMessage({type:'openArtifact', key:art.key}));
+        linksBox.appendChild(b);
+      }
+      appendLog(`Status: ${v.headline}`, 'ok');
+    }
+  });
+
+  vscode.postMessage({type:'ready'});
+}
+
+function renderDeliveryCockpitHtml() {
+  const nonce = randomBytes(18).toString('base64');
+  return `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'nonce-${nonce}'; script-src 'nonce-${nonce}';">
+<title>Delivery Cockpit</title>
+<style nonce="${nonce}">
+  body { font-family: var(--vscode-font-family, sans-serif); color: var(--vscode-foreground); background: var(--vscode-editor-background); padding: 20px 24px; margin: 0; line-height: 1.45; }
+  .header-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 4px; }
+  h1 { font-size: 18px; margin: 0; font-weight: 600; }
+  .banner-bar { display: flex; align-items: center; gap: 10px; font-size: 12px; color: var(--vscode-descriptionForeground); margin-bottom: 16px; }
+  .spinner { width: 12px; height: 12px; border: 2px solid var(--vscode-progressBar-background, #0e70c0); border-top-color: transparent; border-radius: 50%; display: none; animation: spin 0.8s linear infinite; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  .stepper { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin-bottom: 16px; }
+  .step { padding: 8px 10px; border-radius: 4px; font-size: 12px; font-weight: 600; border: 1px solid var(--vscode-widget-border, #444); background: var(--vscode-editorWidget-background); }
+  .step-done { border-color: #2ea043; color: #3fb950; }
+  .step-active { border-color: var(--vscode-focusBorder, #007fd4); background: var(--vscode-list-activeSelectionBackground, rgba(0,127,212,0.18)); }
+  .step-error { border-color: #f85149; color: #f85149; }
+  .step-pending { opacity: 0.65; }
+  .card { border: 1px solid var(--vscode-widget-border, #444); border-radius: 6px; padding: 16px; margin-bottom: 16px; background: var(--vscode-editorWidget-background); }
+  .headline { font-size: 15px; font-weight: 600; margin: 0 0 6px 0; }
+  .detail { font-size: 13px; color: var(--vscode-descriptionForeground); margin: 0 0 14px 0; }
+  .actions-row { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+  button { cursor: pointer; border-radius: 4px; font-size: 13px; padding: 7px 14px; border: none; font-weight: 500; }
+  button:disabled { opacity: 0.5; cursor: not-allowed; }
+  .primary-btn { background: var(--vscode-button-background); color: var(--vscode-button-foreground); }
+  .primary-btn:hover:not(:disabled) { background: var(--vscode-button-hoverBackground); }
+  .secondary-btn { background: var(--vscode-button-secondaryBackground); color: var(--vscode-button-secondaryForeground); padding: 6px 12px; font-size: 12px; }
+  .danger-btn { background: #b91c1c; color: #fff; padding: 6px 12px; font-size: 12px; display: none; }
+  select { background: var(--vscode-dropdown-background); color: var(--vscode-dropdown-foreground); border: 1px solid var(--vscode-dropdown-border, #555); border-radius: 4px; padding: 6px 8px; font-size: 13px; }
+  .meta-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; font-size: 12px; margin-bottom: 14px; }
+  .meta-item span { display: block; color: var(--vscode-descriptionForeground); font-size: 11px; }
+  .meta-item strong { font-family: var(--vscode-editor-font-family, monospace); font-size: 12px; word-break: break-all; }
+  .pills { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+  .pill { font-size: 11px; padding: 3px 8px; border-radius: 10px; border: 1px solid var(--vscode-widget-border, #555); }
+  .check-pass, .check-success { border-color: #2ea043; color: #3fb950; }
+  .check-pending, .check-waiting { border-color: #d29922; color: #e3b341; }
+  .check-fail, .check-failed, .check-cancel, .check-skipping { border-color: #f85149; color: #f85149; }
+  .error-box { display: none; border: 1px solid #f85149; background: rgba(248,81,73,0.12); color: #ff7b72; padding: 10px 12px; border-radius: 4px; font-size: 12px; margin-bottom: 14px; white-space: pre-wrap; }
+  .digest-wrap { display: none; margin-bottom: 14px; }
+  .digest-pre { font-family: var(--vscode-editor-font-family, monospace); font-size: 11.5px; max-height: 180px; overflow-y: auto; border: 1px solid #f85149; border-radius: 4px; padding: 8px 10px; margin: 4px 0 0 0; background: var(--vscode-terminal-background, rgba(0,0,0,0.25)); white-space: pre-wrap; word-break: break-word; }
+  .log-box { font-family: var(--vscode-editor-font-family, monospace); font-size: 11.5px; max-height: 220px; overflow-y: auto; border: 1px solid var(--vscode-widget-border, #333); border-radius: 4px; padding: 8px 10px; background: var(--vscode-terminal-background, rgba(0,0,0,0.2)); }
+  .log-row { padding: 2px 0; white-space: pre-wrap; word-break: break-word; }
+  .log-row.err { color: #ff7b72; }
+  .log-row.ok { color: #3fb950; }
+</style>
+</head>
+<body>
+  <div class="header-row">
+    <h1>Delivery Cockpit</h1>
+    <label id="ticketWrap" style="display:none;align-items:center;gap:6px;font-size:12px;">
+      Active Ticket: <select id="ticketSelect"></select>
+    </label>
+  </div>
+  <div class="banner-bar">
+    <span id="spinner" class="spinner"></span>
+    <span id="liveBanner" aria-live="polite">Initializing…</span>
+    <span>· Elapsed: <strong id="elapsed">0s</strong></span>
+  </div>
+  <div id="stepper" class="stepper"></div>
+  <div id="errorBox" class="error-box"></div>
+  <div id="digestWrap" class="digest-wrap">
+    <strong style="font-size:12px;color:#ff7b72;">Pre-Extracted Failure Excerpt (0 Tokens)</strong>
+    <pre id="digestPre" class="digest-pre"></pre>
+  </div>
+  <div class="card">
+    <p id="headline" class="headline">Inspecting delivery state…</p>
+    <p id="detail" class="detail">Checking local receipts, branch refs, and GitHub PR state (0 AI tokens).</p>
+    <div class="meta-grid">
+      <div class="meta-item"><span>Work Item / Issue</span><strong id="metaWorkItem">—</strong></div>
+      <div class="meta-item"><span>Risk &amp; Review</span><strong id="metaRisk">—</strong></div>
+      <div class="meta-item"><span>Branch</span><strong id="metaBranch">—</strong></div>
+      <div class="meta-item"><span>Base → Head</span><strong id="metaBaseHead">—</strong></div>
+      <div class="meta-item"><span>Scope / Impact</span><strong id="metaScope">—</strong></div>
+      <div class="meta-item"><span>Pull Request &amp; Closure</span><strong id="metaPR">—</strong></div>
+    </div>
+    <div class="actions-row">
+      <label id="closureWrap" style="display:none;align-items:center;gap:6px;font-size:12px;">
+        Issue: <select id="closureSelect"></select>
+      </label>
+      <button id="primaryBtn" class="primary-btn" style="display:none;"></button>
+      <button id="secondaryBtn" class="secondary-btn" style="display:none;"></button>
+      <button id="refreshBtn" class="secondary-btn">↻ Refresh Status</button>
+      <button id="cancelBtn" class="danger-btn">✕ Cancel Active Step</button>
+    </div>
+    <div id="checks" class="pills"></div>
+    <div id="links" class="pills"></div>
+  </div>
+  <details open>
+    <summary style="cursor:pointer;font-size:12px;font-weight:600;margin-bottom:6px;">Live Activity Stream</summary>
+    <div id="log" class="log-box"></div>
+  </details>
+  <script nonce="${nonce}">(${deliveryWebviewClientScript.toString()})();</script>
+</body>
+</html>`;
+}
+
+async function openDeliveryCockpit({
+  vscode, root, helper, channel, verifyRoot, panels, deps,
+  launchCopilotTerminal, initialWorkItem, autoRunReview,
+}) {
+  const validSlug = v => typeof v === 'string' && /^[a-z0-9]+(?:-[a-z0-9]+)*$/i.test(v) ? v.toLowerCase() : undefined;
+  const existing = panels.get(root);
+  if(existing) {
+    existing.panel.reveal();
+    const nextItem = validSlug(initialWorkItem);
+    if(nextItem) existing.selectWorkItem(nextItem, Boolean(autoRunReview));
+    else if(autoRunReview) existing.triggerReview();
+    return existing.panel;
+  }
+
+  const panel = vscode.window.createWebviewPanel(
+    'projectForge.deliveryCockpit',
+    'Delivery Cockpit',
+    vscode.ViewColumn?.Active ?? 1,
+    {enableScripts:true, retainContextWhenHidden:true, localResourceRoots:[]},
+  );
+
+  let disposed = false;
+  let activeRun = null;
+  let currentReport = null;
+  let allowedLinks = [];
+  let allowedArtifacts = [];
+  let selectedWorkItem = validSlug(initialWorkItem);
+  let pendingCiFix = null;
+  let autoReviewQueued = Boolean(autoRunReview);
+
+  const post = msg => {
+    if(!disposed) void panel.webview.postMessage(msg);
+  };
+
+  const stopActive = () => {
+    const prev = activeRun;
+    activeRun = null;
+    if(prev) prev.cancel();
+  };
+
+  function runStream(subcommandArgs, startMessage, onCompleteReport) {
+    stopActive();
+    let child = null;
+    let timer = null;
+    const token = {
+      cancel() {
+        clearTimeout(timer);
+        if(child && !child.killed) child.kill();
+      },
+    };
+    activeRun = token;
+    post({type:'start', message:startMessage});
+
+    const fail = msg => {
+      if(activeRun !== token) return;
+      stopActive();
+      currentReport = null;
+      allowedLinks = [];
+      allowedArtifacts = [];
+      channel.appendLine(`Deliver: ${msg}`);
+      post({type:'error', message:msg});
+    };
+
+    (async () => {
+      try {
+        await verifyRoot();
+        if(activeRun !== token) return;
+        let finalEvent = null;
+        const parser = createEventParser(ev => {
+          if(ev.event === 'progress') {
+            const text = DELIVERY_PHASE_LABELS[ev.phase] || `Stage: ${ev.phase}`;
+            post({type:'activity', message:text, kind:'step'});
+          } else if(ev.event === 'substep' || ev.event === 'heartbeat') {
+            post({type:'activity', message:String(ev.message || ''), kind:'step'});
+          } else if(ev.event === 'ci_poll') {
+            const label = `${ev.target}: ${ev.state}${ev.pr ? ` (PR #${ev.pr})` : ''}`;
+            post({
+              type:'activity',
+              message:label,
+              kind:'ci',
+              checkLabel:String(ev.target || ''),
+              checkState:String(ev.state || ''),
+            });
+          } else if(ev.event === 'result' || ev.event === 'error') {
+            finalEvent = ev;
+          }
+        });
+
+        const executable = process.platform === 'win32' ? 'python' : 'python3';
+        const spawner = deps?.spawnDelivery || spawn;
+        child = spawner(executable, ['-B', helper, ...subcommandArgs], {
+          cwd:root,
+          stdio:['ignore', 'pipe', 'ignore'],
+          windowsHide:true,
+        });
+        timer = setTimeout(
+          () => fail('Operation timed out after 45 minutes; click Refresh Status to resume safely.'),
+          2700000,
+        );
+        child.stdout.setEncoding('utf8');
+        child.stdout.on('data', chunk => {
+          if(activeRun !== token) return;
+          try {
+            parser.push(chunk);
+          } catch {
+            fail('Malformed event received from delivery runner.');
+          }
+        });
+        child.on('error', () => fail('Failed to launch Python delivery runner.'));
+        child.on('close', code => {
+          if(activeRun !== token) return;
+          clearTimeout(timer);
+          try {
+            parser.finish();
+            if(finalEvent.event === 'error') {
+              fail(String(finalEvent.diagnostic || 'Delivery operation stopped.'));
+              return;
+            }
+            const {view, links, localArtifacts} = sanitizeDeliveryViewReport(finalEvent.report);
+            activeRun = null;
+            currentReport = finalEvent.report;
+            if(view.cockpitState === 'COMPLETE' || view.cockpitState === 'IDLE' ||
+               (view.activeDeliveries.length > 0 && !view.activeDeliveries.some(item => item.workItem === view.workItem))) {
+              selectedWorkItem = undefined;
+            } else if(view.workItem) {
+              selectedWorkItem = view.workItem;
+            }
+            allowedLinks = links;
+            allowedArtifacts = localArtifacts;
+            post({type:'report', view});
+            if(onCompleteReport && code === 0) {
+              void onCompleteReport(finalEvent.report);
+            }
+          } catch(err) {
+            fail(err instanceof Error && err.message ? err.message : `Delivery runner exited unexpectedly (code ${code ?? 'unknown'}).`);
+          }
+        });
+      } catch(err) {
+        fail(err instanceof Error && err.message ? err.message : 'Workspace verification failed.');
+      }
+    })();
+  }
+
+  function loadStatus(workItemOverride, afterLoad) {
+    const targetItem = validSlug(workItemOverride) || selectedWorkItem;
+    const args = ['deliver', '--cockpit-status'];
+    if(targetItem) args.push('--work-item', targetItem);
+    runStream(args, 'Inspecting local Git, receipts & GitHub state…', afterLoad);
+  }
+
+  function startStreamedReview(slug) {
+    const safe = validSlug(slug);
+    if(!safe) return;
+    const args = isSource(root) && /^\d+$/.test(safe)
+      ? ['run-review', '--issue', safe, '--stream']
+      : ['run-review', safe, '--stream'];
+    runStream(args, `Running independent review (Terra) for ${workItemLabel(safe)}…`);
+  }
+
+  async function handleAction(actionId, closureValue) {
+    if(!currentReport || activeRun) return;
+    const report = currentReport;
+    await verifyRoot();
+    const slug = validSlug(report.deliverySubject?.workItem) || selectedWorkItem;
+
+    if(actionId === 'run-review' && slug) {
+      startStreamedReview(slug);
+      return;
+    }
+
+    if(actionId === 'copy-review' && slug) {
+      await vscode.env.clipboard.writeText('/review-work-item ' + slug);
+      post({type:'activity', message:`Copied "/review-work-item ${slug}" to clipboard.`, kind:'info'});
+      return;
+    }
+
+    if(actionId === 'copilot-fix-ci' && slug) {
+      pendingCiFix = {workItem:slug, priorHead:report.deliverySubject?.head || ''};
+      await launchCopilotTerminal('fix-ci', slug, report.failureDigest?.path);
+      post({
+        type:'activity',
+        message:`Launched Copilot CLI (Luna) for ${workItemLabel(slug)} — Cockpit will auto-detect the new ship receipt.`,
+        kind:'info',
+      });
+      return;
+    }
+
+    if(actionId === 'copilot-fix-review' && slug) {
+      await launchCopilotTerminal('fix-review', slug);
+      post({
+        type:'activity',
+        message:`Launched Copilot CLI (Luna) to address review findings for ${workItemLabel(slug)}.`,
+        kind:'info',
+      });
+      return;
+    }
+
+    if(actionId === 'copilot-fix-rebase' && slug) {
+      await launchCopilotTerminal('fix-rebase', slug, report.failureDigest?.path);
+      post({
+        type:'activity',
+        message:`Launched Copilot CLI (Luna) to sync & re-validate ${workItemLabel(slug)}.`,
+        kind:'info',
+      });
+      return;
+    }
+
+    if((actionId === 'copy-fix-ci' || actionId === 'copy-fix-review' || actionId === 'copy-fix-rebase') && slug) {
+      const role = actionId.replace('copy-', '');
+      await launchCopilotTerminal(role, slug, report.failureDigest?.path, true);
+      post({type:'activity', message:`Copied ${role} prompt for ${workItemLabel(slug)} to clipboard.`, kind:'info'});
+      return;
+    }
+
+    const validPhases = new Set([
+      'prepare-pr', 'push-pr', 'watch-ci', 'rerun-ci',
+      'merge-and-cleanup', 'merge-only', 'cleanup', 'cleanup-merged', 'rebase',
+    ]);
+    if(!validPhases.has(actionId)) return;
+
+    const args = ['deliver', '--orchestrate', '--phase', actionId, '--expected-subject', report.subject];
+    if(slug && actionId !== 'cleanup-merged') args.push('--work-item', slug);
+    if(report.deliverySubject?.pr?.number && actionId !== 'cleanup-merged') {
+      args.push('--pr', String(report.deliverySubject.pr.number));
+    }
+    if(actionId === 'prepare-pr' && typeof closureValue === 'string') {
+      const m = /^(close|keep):([1-9]\d*)$/.exec(closureValue);
+      if(m) {
+        args.push(m[1] === 'close' ? '--close-issue' : '--keep-issue-open', m[2]);
+      }
+    }
+    const labelMap = {
+      'prepare-pr': `Pushing ${report.deliverySubject?.branch || 'branch'}, creating PR & watching CI…`,
+      'push-pr': `Pushing update to PR #${report.deliverySubject?.pr?.number || ''} & watching CI…`,
+      'watch-ci': `Watching required CI checks on PR #${report.deliverySubject?.pr?.number || ''}…`,
+      'rerun-ci': `Re-running failed CI jobs & watching PR #${report.deliverySubject?.pr?.number || ''}…`,
+      'merge-and-cleanup': `Squash-merging PR #${report.deliverySubject?.pr?.number || ''} & finalizing local checkout…`,
+      'merge-only': `Squash-merging PR #${report.deliverySubject?.pr?.number || ''}…`,
+      'cleanup': 'Syncing main, deleting work branch & archiving spec…',
+      'cleanup-merged': 'Cleaning up all merged deliveries…',
+      'rebase': `Syncing ${report.deliverySubject?.branch || 'branch'} with origin/main & re-validating…`,
+    };
+    runStream(args, labelMap[actionId] || 'Running delivery phase…');
+  }
+
+  const listener = panel.webview.onDidReceiveMessage(async msg => {
+    if(disposed || !msg || typeof msg.type !== 'string') return;
+    if(msg.type === 'ready') {
+      loadStatus(selectedWorkItem, loaded => {
+        if(autoReviewQueued) {
+          autoReviewQueued = false;
+          const slug = validSlug(loaded.deliverySubject?.workItem) || selectedWorkItem;
+          if(slug) startStreamedReview(slug);
+        }
+      });
+      return;
+    }
+    if(msg.type === 'cancel') {
+      stopActive();
+      currentReport = null;
+      allowedLinks = [];
+      allowedArtifacts = [];
+      post({type:'error', message:'Operation cancelled locally. Click Refresh Status to inspect live state.'});
+      return;
+    }
+    if(msg.type === 'refresh') {
+      loadStatus(msg.workItem);
+      return;
+    }
+    if(msg.type === 'selectTicket') {
+      const next = validSlug(msg.workItem);
+      if(next) {
+        selectedWorkItem = next;
+        loadStatus(selectedWorkItem);
+      }
+      return;
+    }
+    if(msg.type === 'runAction' && typeof msg.actionId === 'string') {
+      const next = validSlug(msg.workItem);
+      if(next) selectedWorkItem = next;
+      try {
+        await handleAction(msg.actionId, msg.closure);
+      } catch(err) {
+        post({type:'error', message:err instanceof Error ? err.message : 'Action failed.'});
+      }
+      return;
+    }
+    if(msg.type === 'openLink' && typeof msg.key === 'string') {
+      const entry = allowedLinks.find(item => item.key === msg.key);
+      if(!entry) return;
+      try {
+        await verifyRoot();
+        if(!disposed) await vscode.env.openExternal(vscode.Uri.parse(entry.url));
+      } catch {
+        post({type:'error', message:'Unable to open verified GitHub link.'});
+      }
+      return;
+    }
+    if(msg.type === 'openArtifact' && typeof msg.key === 'string') {
+      const art = allowedArtifacts.find(item => item.key === msg.key);
+      if(!art) return;
+      try {
+        await verifyRoot();
+        if(art.fullPath) {
+          const commonOut = await deps.command('git', ['rev-parse', '--git-common-dir'], root);
+          if(!commonOut?.ok) throw new Error('Git common directory unavailable');
+          const failuresRoot = path.join(path.resolve(root, commonOut.value), 'project-forge', 'failures');
+          if(fs.lstatSync(art.fullPath).isSymbolicLink()) throw new Error('Digest symlink refused');
+          const resolved = fs.realpathSync(art.fullPath);
+          const resolvedRoot = fs.realpathSync(failuresRoot);
+          if(!contained(resolvedRoot, resolved) || !fs.statSync(resolved).isFile()) {
+            throw new Error('Digest path is outside the failures directory');
+          }
+          await vscode.commands.executeCommand('markdown.showPreview', vscode.Uri.file(resolved));
+          return;
+        }
+        const target = safeFile(root, art.relative);
+        if(!target) throw new Error('Artifact file is unavailable');
+        await vscode.commands.executeCommand('projectForge.openReviewArtifact', {path:target});
+      } catch(err) {
+        post({type:'error', message:err instanceof Error ? err.message : 'Unable to open artifact preview.'});
+      }
+    }
+  });
+
+  const entry = {
+    panel,
+    selectWorkItem(slug, runReviewNow = false) {
+      selectedWorkItem = slug;
+      if(!activeRun) {
+        loadStatus(selectedWorkItem, () => {
+          if(runReviewNow) startStreamedReview(slug);
+        });
+      }
+    },
+    triggerReview() {
+      const slug = validSlug(currentReport?.deliverySubject?.workItem) || selectedWorkItem;
+      if(slug && !activeRun) startStreamedReview(slug);
+    },
+    onExternalChange() {
+      if(disposed || activeRun) return;
+      if(pendingCiFix) {
+        const watched = pendingCiFix;
+        loadStatus(watched.workItem, fresh => {
+          const newHead = fresh?.deliverySubject?.head || '';
+          if(newHead && newHead !== watched.priorHead) {
+            pendingCiFix = null;
+            if(fresh.cockpitState === 'PR_NEEDS_PUSH' && fresh.risk !== 'elevated') {
+              const args = [
+                'deliver', '--orchestrate', '--phase', 'push-pr',
+                '--expected-subject', fresh.subject,
+                '--work-item', watched.workItem,
+              ];
+              if(fresh.deliverySubject?.pr?.number) {
+                args.push('--pr', String(fresh.deliverySubject.pr.number));
+              }
+              runStream(args, `Auto-pushing Luna CI fix (${newHead.slice(0, 10)}) to PR & watching CI…`);
+            }
+          }
+        });
+        return;
+      }
+      loadStatus(selectedWorkItem);
+    },
+    dispose() {
+      panel.dispose();
+    },
+  };
+
+  panels.set(root, entry);
+  panel.onDidDispose(() => {
+    disposed = true;
+    stopActive();
+    listener.dispose();
+    panels.delete(root);
+  });
+
+  panel.webview.html = renderDeliveryCockpitHtml();
+  return panel;
+}
+function workspaceArtifacts(root, pattern) {
+  const directory=artifactDirectory(root);
+  if(!directory) return [];
+  try {
+    return fs.readdirSync(directory,{withFileTypes:true})
+      .filter(entry=>pattern.test(entry.name))
+      .map(entry=>'.project-forge/'+entry.name)
+      .filter(relative=>Boolean(safeFile(root,relative)))
+      .sort();
+  } catch {return [];}
+}
+const workspaceSpecs=root=>workspaceArtifacts(root,specName);
+const workspaceBlockers=root=>workspaceArtifacts(root,blockerName);
+function previewArtifact(root, relative) {
+  const [directory,name,extra]=relative.split('/');
+  if(directory!=='.project-forge'||!name||extra!==undefined||
+     !(specName.test(name)||blockerName.test(name))||!artifactDirectory(root)) return undefined;
+  return safeFile(root,relative);
+}
+function artifactFingerprint(root, relative) {
+  const target=previewArtifact(root,relative);
+  if(!target) return undefined;
+  const canonical=fs.realpathSync(target);
+  if(!contained(root,canonical)||!fs.lstatSync(canonical).isFile()) return undefined;
+  return {target:canonical,digest:createHash('sha256').update(fs.readFileSync(canonical)).digest('hex')};
+}
+function workItemFromSpec(relative) {
+  const name=path.posix.basename(relative);
+  if(name.toLowerCase()==='spec.md') return undefined;
+  const match=/^spec-([a-z0-9]+(?:-[a-z0-9]+)*)\.md$/i.exec(name);
+  if(!match) return undefined;
+  const slug=match[1];
+  if(/^[1-9]\d*$/.test(slug)) return slug;
+  return /^(?:fb|en)-[a-z0-9]+(?:-[a-z0-9]+)*$/i.test(slug)?slug.toUpperCase():undefined;
+}
+function workItemFromBranch(branch) {
+  if(typeof branch!=='string'||!branch.startsWith('work/')||/[\r\n]/.test(branch)) return undefined;
+  const suffix=branch.slice(5);
+  if(!suffix) return undefined;
+  const issue=/^(?:issue-)?([1-9]\d*)(?:-[a-z0-9]+(?:-[a-z0-9]+)*)?$/i.exec(suffix);
+  if(issue) return issue[1];
+  const named=/^((?:fb|en)-\d+)(?:-[a-z0-9]+(?:-[a-z0-9]+)*)?$/i.exec(suffix);
+  if(named) return named[1].toLowerCase();
+  return suffix;
+}
+function workItemLabel(subject) {
+  if(/^[1-9]\d*$/.test(subject)) return '#'+subject;
+  if(/^(?:fb|en)-[a-z0-9]+(?:-[a-z0-9]+)*$/i.test(subject)) return subject.toUpperCase();
+  return subject;
+}
+function validDeliveryReceipt(value,name) {
+  if(!value||typeof value!=='object'||Array.isArray(value)||
+     value.schemaVersion!==1||typeof value.subject!=='string'||
+     !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(value.subject)||
+     name!==value.subject+'.json'||typeof value.repo!=='string'||
+     typeof value.branch!=='string'||!/^work\/[^\r\n]+$/.test(value.branch)||
+     typeof value.base!=='string'||!/^[0-9a-f]{40,64}$/.test(value.base)||
+     typeof value.head!=='string'||!/^[0-9a-f]{40,64}$/.test(value.head)||
+     !['light','standard','elevated'].includes(value.risk)||
+     !Array.isArray(value.scope)||value.scope.some(item=>typeof item!=='string')) return false;
+  const spec=value.spec;
+  return spec===null||(spec&&typeof spec==='object'&&!Array.isArray(spec)&&
+    typeof spec.path==='string'&&/^\.project-forge\/spec[^/]*\.md$/i.test(spec.path)&&
+    typeof spec.sha256==='string'&&/^[0-9a-f]{64}$/.test(spec.sha256));
+}
+function optionalStat(target) {
+  try {return fs.lstatSync(target);}
+  catch(error) {
+    if(error?.code==='ENOENT'||error?.code==='ENOTDIR') return undefined;
+    throw error;
+  }
+}
+function repositoryFromOrigin(origin) {
+  if(typeof origin!=='string') return undefined;
+  const raw=origin.trim();
+  const url=/^(?:https:\/\/github\.com\/|ssh:\/\/git@github\.com\/)([\w.-]+\/[\w.-]+?)(?:\.git)?\/?$/i.exec(raw);
+  if(url) return url[1];
+  const scp=/^git@github\.com:([\w.-]+\/[\w.-]+?)(?:\.git)?$/i.exec(raw);
+  return scp?.[1];
+}
+async function localDeliveryReceipt(root,execute) {
+  await rootGit(root,execute);
+  const git=async (...args)=>requireValue(await execute('git',args,root),'Local Git evidence unavailable');
+  const branchResult=await execute('git',['symbolic-ref','--quiet','--short','HEAD'],root);
+  const branch=branchResult?.ok?branchResult.value:undefined;
+  const head=await git('rev-parse','--verify','HEAD');
+  if(!workItemFromBranch(branch)||!/^[0-9a-f]{40,64}$/.test(head)) return undefined;
+  const origin=await execute('git',['remote','get-url','origin'],root);
+  const repo=(origin?.ok&&repositoryFromOrigin(origin.value))||'local';
+  const commonValue=await git('rev-parse','--git-common-dir');
+  const common=path.resolve(root,commonValue);
+  const commonInfo=optionalStat(common);
+  if(!commonInfo||commonInfo.isSymbolicLink()||!commonInfo.isDirectory()) return undefined;
+  const directory=path.join(common,'project-forge','receipts');
+  for(const parent of [path.join(common,'project-forge'),directory]) {
+    const info=optionalStat(parent);
+    if(!info||info.isSymbolicLink()||!info.isDirectory()) return undefined;
+  }
+  let entries;
+  try {entries=fs.readdirSync(directory,{withFileTypes:true});}
+  catch(error) {
+    if(error?.code==='ENOENT'||error?.code==='ENOTDIR') return undefined;
+    throw error;
+  }
+  const matches=[];
+  for(const entry of entries) {
+    if(!entry.name.endsWith('.json')||entry.isSymbolicLink()) continue;
+    const receiptPath=path.join(directory,entry.name);
+    if(!contained(directory,receiptPath)) continue;
+    const info=optionalStat(receiptPath);
+    if(!info||info.isSymbolicLink()||!info.isFile()) continue;
+    let text;
+    try {text=fs.readFileSync(receiptPath,'utf8');}
+    catch(error) {
+      if(error?.code==='ENOENT') continue;
+      throw error;
+    }
+    let value;
+    try {value=JSON.parse(text);}
+    catch(error) {
+      if(error instanceof SyntaxError) continue;
+      throw error;
+    }
+    if(validDeliveryReceipt(value,entry.name)&&value.repo.toLowerCase()===repo.toLowerCase()&&
+       value.branch===branch&&value.head===head) matches.push(value);
+  }
+  return matches.length===1?matches[0]:undefined;
 }
 function readObject(root,relative) {
   const target=safeFile(root,relative);
   if (!target) return undefined;
   try {const v=JSON.parse(fs.readFileSync(target,'utf8'));return v && typeof v==='object'&&!Array.isArray(v)?v:undefined;}
   catch {return undefined;}
+}
+async function coreBaselineStatus(root,runCheck) {
+  const baseline=readObject(root,'CORE_BASELINE.json');
+  const schema=baseline?.schemaVersion;
+  const helper=Number.isInteger(schema)&&schema>=2
+    ?'tools/project-forge-package/check-managed-baselines.py'
+    :Number.isInteger(schema)&&schema===1
+      ?'tools/project-forge-core/check-core-baseline.py':undefined;
+  if(!helper||!safeFile(root,helper)) return {status:'UNAVAILABLE',helper};
+  const result=await runCheck(root,helper,['--root',root]);
+  return {status:result?.ok===true?'PASS':'UNAVAILABLE',helper};
 }
 function installedVersion(root) {
   if (isSource(root)) return 'Source · no consumer package';
@@ -200,6 +1444,32 @@ function isSource(root) {
     return contained(root,p) && JSON.parse(fs.readFileSync(p,'utf8')).kind === 'project-forge-internal-development-registry';
   } catch { return false; }
 }
+const releaseHelper='tools/dev/forge.py';
+const releaseCockpit='tools/dev/release_cockpit.cjs';
+const SOURCE_ORIGIN_DIGESTS=new Set([
+  '8273c444c836068920d8b1c6e83815451c617092ecccee4fa04959ec00f211f5',
+  '374c601b0ca9f24710a375895d31e6860c2454cb09984a4517ec55ee02299c2a',
+  '8f3b6d5a7d7784e4c48846250258a0b6ae03600e3bb4c5417f0766db2b2cac4a',
+  '0d69012a90123714f099a11c0e0235301792a2f1a7da1bb1165ab90131de1b0c',
+  'e1ccabd4631b3c1345ac03cb621c39090e9ae0a6919208503c32b7945c01cc36',
+  '54824127596b2154ccd7fd149b58dc0372e2b8973b4d98e884693a145cbc3dc6',
+]);
+function isSourceOrigin(value) {
+  return typeof value==='string'&&value.length<=120&&
+    SOURCE_ORIGIN_DIGESTS.has(createHash('sha256').update(value).digest('hex'));
+}
+function releaseAvailable(root) {
+  return isSource(root)&&Boolean(safeFile(root,releaseHelper))&&Boolean(safeFile(root,releaseCockpit));
+}
+function releaseGateUrl(report) {
+  const url=report.urls?.humanGate;
+  if(typeof url!=='string') return undefined;
+  if(['OWNER_OIDC_DISPATCH','OWNER_VERIFY_RECOVERY'].includes(report.humanGate)&&
+      url==='https://github.com/mriekki/project-forge-platform/actions/workflows/npm-publish.yml') return url;
+  if(report.humanGate==='CONTROL_PLANE_PROTECTED_CHANGE'&&
+      /^https:\/\/github\.com\/mriekki\/project-forge-control-plane\/pull\/[1-9]\d*$/.test(url)) return url;
+  throw Error('Release helper returned an unexpected owner gate URL');
+}
 function isProject(root) {
   return isSource(root) || ['PROJECT_FORGE_BASELINE.json','.github/project-forge-workspace.json'].some(p => contained(root,path.join(root,p)));
 }
@@ -286,132 +1556,181 @@ async function runTask(vscode, task) {
     processEnd.dispose(); taskEnd.dispose();
   }
 }
-// Workspace extension runs on the selected editor host. Be deliberately
-// conservative about automatic discovery: only the observed stable WSL
-// versions qualify, and only a positively identified local distro/filesystem.
-// Editor settings are an inspection result, never effective exporter proof.
-function usageNativeState(vscode, folder, host={platform:process.platform,distro:process.env.WSL_DISTRO_NAME}) {
-  const remote=vscode.env?.remoteName, scheme=folder.uri?.scheme;
-  const wsl=remote==='wsl' && host.platform==='linux' && typeof host.distro==='string' &&
-    /^[A-Za-z0-9._ -]{1,100}$/.test(host.distro) &&
-    (scheme==='file' || (scheme==='vscode-remote' &&
-      folder.uri.authority==='wsl+'+host.distro));
-  const manual=wsl || (!remote && ['linux','darwin'].includes(host.platform) && scheme==='file');
-  if(!wsl || vscode.env?.appName!=='Visual Studio Code' || !['1.149.0','1.150.0'].includes(vscode.version))
-    return {state:'unsupported',manual};
-  try {
-    const config=vscode.workspace.getConfiguration('chat.agentHost.otel',folder.uri);
-    const values={}, explicit={};
-    const keys=['enabled','exporterType','outfile','captureContent','captureIdentity'];
-    let identitySetting=false;
-    for(const key of keys) {
-      const entry=config.inspect(key);
-      if(!entry) {
-        if(key==='captureIdentity') continue;
-        return {state:'unsupported',manual};
-      }
-      if(key==='captureIdentity') identitySetting=true;
-      // A workspace or language-specific override is not machine scope.
-      if(['workspaceValue','workspaceFolderValue','defaultLanguageValue','globalLanguageValue',
-          'workspaceLanguageValue','workspaceFolderLanguageValue'].some(k=>entry[k]!==undefined))
-        return {state:'conflict',manual};
-      const expected=entry.globalValue===undefined?entry.defaultValue:entry.globalValue;
-      if(config.get(key)!==expected) return {state:'conflict',manual};
-      values[key]=expected; explicit[key]=entry.globalValue!==undefined;
-    }
-    const hostKey=crypto.createHash('sha256').update('wsl-stable\0'+host.distro).digest('hex');
-    if(values.enabled===true && values.exporterType==='file' && values.captureContent===false &&
-       (!identitySetting || values.captureIdentity===false) &&
-       typeof values.outfile==='string' && path.posix.isAbsolute(values.outfile) &&
-       !/[\r\n\0]/.test(values.outfile))
-      return {state:'configured',manual,hostKey,path:values.outfile,identitySetting};
-    if(values.enabled===false && (values.outfile===undefined || values.outfile==='') &&
-       (!explicit.exporterType || values.exporterType==='file') &&
-       !(explicit.captureContent && values.captureContent!==false) &&
-       !(explicit.captureIdentity && values.captureIdentity!==false))
-      return {state:'unconfigured',manual,hostKey,identitySetting};
-    return {state:'conflict',manual};
-  } catch {return {state:'unsupported',manual};}
+async function chooseSpecPath(specs, vscode, requested) {
+  if (requested !== undefined) {
+    if (!specs.includes(requested)) throw Error('Workspace spec is unavailable or not contained in this Project');
+    return requested;
+  }
+  if (!specs.length) throw Error('No workspace spec is available');
+  const choices = specs.map(relative => ({label:relative,relative}));
+  return (await vscode.window.showQuickPick(
+    choices,{placeHolder:'Select the exact workspace spec'},
+  ))?.relative;
 }
-
-// Pure decision logic. A late/changed historical observation is not a new
-// completed request and cannot generate a limit or pattern notification.
-function watchDecision(previous, current, limit, warned, now, lastAdvice) {
-  const a=previous.diagnostics,b=current.diagnostics;
-  const continuous=a.latest_completion && b.prior_identity===a.observation_identity &&
-    b.latest_completion>a.latest_completion && b.observed_chat_count>a.observed_chat_count &&
-    !current.coverage.partial_lines && !current.coverage.contradictory_linkage_traces &&
-    !a.ambiguous_order && !b.ambiguous_order &&
-    a.uncertain_diagnostic_linkage===0 && b.uncertain_diagnostic_linkage===0;
-  const known=x=>Number.isSafeInteger(x)&&x>=0;
-  const crossed=Boolean(continuous&&!warned&&limit>0&&known(a.observed_token_subtotal)&&
-    known(b.observed_token_subtotal)&&a.observed_token_subtotal<limit&&b.observed_token_subtotal>=limit);
-  const previousKinds=new Set(a.findings.map(f=>f.kind));
-  // Tool failures remain manual Insights evidence. Their historical arrival
-  // is not a new completed failure, and the chat prefix cannot prove it.
-  const pattern=continuous&&now-lastAdvice>=300000&&b.findings.find(f=>
-    f.kind==='input-growth'&&f.new_completed_evidence===true&&!previousKinds.has(f.kind));
-  return {crossed,pattern:pattern||null,continuous:Boolean(continuous)};
-}
-
 function activateConsole(context, vscode, deps) {
-  const {command, checkoutEvidence, workspaceSource, githubOrigin} = deps;
+  const {command, checkoutEvidence, workspaceSource, githubOrigin, deliveryCommand:runDeliveryCommand} = deps;
   const channel = vscode.window.createOutputChannel('Project Forge Developer Console');
   const emitter = new vscode.EventEmitter();
   const busy = new Set();
-  let watch=null, watchEpoch=0, watchStarting=false, watchReading=false, disposed=false;
-  let watchStatus;
-  const schedule=deps.watchSchedule || ((fn,ms)=>setTimeout(fn,ms));
-  const cancelSchedule=deps.watchCancel || (handle=>clearTimeout(handle));
-  function stopWatch(reason='Stopped') {
-    watchEpoch++;
-    const old=watch;
-    watch=null;
-    if(old?.timer!==undefined) cancelSchedule(old.timer);
-    watchStatus?.hide();
-    if(old&&!disposed) channel.appendLine('Usage Watch — '+reason+'; no further monitoring. Last snapshot is not current.');
-    if(!disposed) refresh();
-  }
-  context.subscriptions.push({dispose(){disposed=true;stopWatch('Editor closed');watchStatus?.dispose();}});
   const folders = () => (vscode.workspace.workspaceFolders || []).filter(f => isProject(f.uri.fsPath));
   const allowed = folder => vscode.workspace.isTrusted === true && folders().some(f => sameFolder(f,folder));
-  const notify = msg => vscode.window.showInformationMessage('Project Forge: '+msg);
+  async function releaseSource(folder) {
+    const root=folder.uri.fsPath;
+    if(!allowed(folder)||!releaseAvailable(root)) return false;
+    const [raw,effective]=await Promise.all([
+      command('git',['config','--get-all','remote.origin.url'],root),
+      command('git',['remote','get-url','origin'],root),
+    ]);
+    return allowed(folder)&&raw.ok&&effective.ok&&isSourceOrigin(raw.value)&&isSourceOrigin(effective.value);
+  }
+  const notify = msg => { void vscode.window.showInformationMessage('Project Forge: '+msg); };
   const refuse = msg => vscode.window.showWarningMessage('Project Forge: '+msg);
   const refresh = () => emitter.fire();
   const getTasks = () => vscode.tasks.fetchTasks();
+  const deliveryPanels = new Map();
+  context.subscriptions.push({dispose(){
+    for(const entry of deliveryPanels.values()) entry.dispose();
+    deliveryPanels.clear();
+  }});
+  const notifyDeliveryPanels = root => {
+    try {deliveryPanels.get(root)?.onExternalChange?.();} catch {}
+  };
   const specWatchers = new Map();
+  const receiptWatchers = new Map();
   function updateSpecWatchers() {
-    const activeRoots=new Set(folders().map(folder=>folder.uri.fsPath));
-    for(const [root,handles] of specWatchers) if(!activeRoots.has(root)) {
-      for(const handle of handles) handle.dispose();
+    const activeFolders=folders();
+    const activeRoots=new Set(activeFolders.map(folder=>folder.uri.fsPath));
+    for(const [root,handle] of specWatchers) if(!activeRoots.has(root)) {
+      handle.dispose();
       specWatchers.delete(root);
     }
     if(typeof vscode.workspace.createFileSystemWatcher!=='function'||
        typeof vscode.RelativePattern!=='function') return;
-    for(const root of activeRoots) {
+    for(const folder of activeFolders) {
+      const root=folder.uri.fsPath;
       if(specWatchers.has(root)) continue;
-      const handles=[];
-      try {
-        for(const pattern of ['.project-forge','.project-forge/spec.md']) {
-          const watcher=vscode.workspace.createFileSystemWatcher(new vscode.RelativePattern(
-            (vscode.workspace.workspaceFolders||[]).find(folder=>folder.uri.fsPath===root),pattern));
-          const listeners=[];
-          for(const method of ['onDidChange','onDidCreate','onDidDelete']) {
-            if(typeof watcher[method]==='function') listeners.push(watcher[method](refresh));
-          }
-          handles.push({dispose(){for(const listener of listeners) listener?.dispose?.();watcher.dispose();}});
-        }
-        specWatchers.set(root,handles);
-      } catch {
+      const handles=[], pending=new Map(), fingerprints=new Map();
+      const dispose=()=>{
         for(const handle of handles) handle.dispose();
+        for(const timer of pending.values()) clearTimeout(timer);
+        pending.clear();
+        fingerprints.clear();
+      };
+      const clear=relative=>{
+        clearTimeout(pending.get(relative));
+        pending.delete(relative);
+        fingerprints.delete(relative);
+      };
+      const update=async (relative, seed=false)=>{
+        pending.delete(relative);
+        if(!allowed(folder)) return;
+        try {
+          const fingerprint=artifactFingerprint(root,relative);
+          if(!fingerprint) {clear(relative);return;}
+          const {target,digest}=fingerprint;
+          const previous=fingerprints.get(relative);
+          fingerprints.set(relative,fingerprint);
+          if(seed||(previous?.target===target&&previous.digest===digest)) return;
+          if(vscode.workspace.getConfiguration?.('projectForge.console',folder.uri)?.get('autoOpenSpecs',true)===false) return;
+          await vscode.commands.executeCommand('projectForge.openReviewArtifact',{path:target});
+        } catch {
+          channel.appendLine('Ticket Markdown preview unavailable; use the manual artifact action to retry.');
+        }
+      };
+      try {
+        for(const pattern of ['.project-forge','.project-forge/spec*.md','.project-forge/blocker*.md','.project-forge/review*.md']) {
+          const watcher=vscode.workspace.createFileSystemWatcher(new vscode.RelativePattern(folder,pattern));
+          const listeners=[watcher];
+          handles.push({dispose(){for(const listener of listeners) listener?.dispose?.();}});
+          const change=uri=>{
+            refresh();
+            notifyDeliveryPanels(root);
+            if(pattern==='.project-forge'||pattern==='.project-forge/review*.md'||!uri?.fsPath||!allowed(folder)) return;
+            const relative=path.relative(root,uri.fsPath).split(path.sep).join('/');
+            if(!previewArtifact(root,relative)) return;
+            clearTimeout(pending.get(relative));
+            pending.set(relative,setTimeout(()=>void update(relative),120));
+          };
+          listeners.push(watcher.onDidChange(change),watcher.onDidCreate(change),watcher.onDidDelete(uri=>{
+            refresh();
+            notifyDeliveryPanels(root);
+            if(pattern==='.project-forge') {
+              for(const relative of [...pending.keys(),...fingerprints.keys()]) clear(relative);
+            } else if(uri?.fsPath) clear(path.relative(root,uri.fsPath).split(path.sep).join('/'));
+          }));
+        }
+        if(allowed(folder)) for(const relative of [...workspaceSpecs(root),...workspaceBlockers(root)])
+          void update(relative,true);
+        specWatchers.set(root,{dispose});
+      } catch {
+        dispose();
+        channel.appendLine('Ticket Markdown watcher unavailable; refresh the Console to inspect artifacts.');
       }
     }
   }
   context.subscriptions.push({dispose(){
-    for(const handles of specWatchers.values()) for(const handle of handles) handle.dispose();
+    for(const handle of specWatchers.values()) handle.dispose();
     specWatchers.clear();
   }});
   updateSpecWatchers();
+  async function updateReceiptWatchers(activeFolders=folders()) {
+    const activeRoots=new Set(activeFolders.map(folder=>folder.uri.fsPath));
+    for(const [root,state] of receiptWatchers) if(!activeRoots.has(root)) {
+      for(const watcher of state.handles) watcher.close();
+      receiptWatchers.delete(root);
+    }
+    for(const folder of activeFolders) {
+      const root=folder.uri.fsPath;
+      let state=receiptWatchers.get(root);
+      if(!state) {
+        state={paths:new Set(),handles:[]};
+        receiptWatchers.set(root,state);
+      }
+      try {
+        const git=async (...args)=>requireValue(await command('git',args,root),'Local Git watcher evidence unavailable');
+        const common=path.resolve(root,await git('rev-parse','--git-common-dir'));
+        const gitDir=path.resolve(root,await git('rev-parse','--git-dir'));
+        const headFile=path.resolve(root,await git('rev-parse','--git-path','HEAD'));
+        const watchCandidate=candidate=>{
+          if(!contained(common,candidate)) return;
+          let current=candidate;
+          while(contained(common,current)) {
+            const info=optionalStat(current);
+            if(info&&!info.isSymbolicLink()&&info.isDirectory()) {
+              if(!state.paths.has(current)) {
+                const watcher=fs.watch(current,{persistent:false},()=>{
+                  refresh();
+                  notifyDeliveryPanels(root);
+                  void updateReceiptWatchers(folders());
+                });
+                state.paths.add(current);
+                state.handles.push(watcher);
+              }
+              break;
+            }
+            if(current===common) break;
+            current=path.dirname(current);
+          }
+        };
+        for(const candidate of [common,path.join(common,'project-forge'),
+          path.join(common,'project-forge','receipts'),gitDir,path.dirname(headFile)]) {
+          watchCandidate(candidate);
+        }
+        const branchResult=await command('git',['symbolic-ref','--quiet','--short','HEAD'],root);
+        const branch=branchResult?.ok?branchResult.value:undefined;
+        if(workItemFromBranch(branch)) {
+          const refResult=await command('git',['rev-parse','--git-path','refs/heads/'+branch],root);
+          if(refResult?.ok) watchCandidate(path.dirname(path.resolve(root,refResult.value)));
+        }
+      } catch {
+        channel.appendLine('Local delivery shortcut refresh watcher unavailable; use Console Refresh to recheck.');
+      }
+    }
+  }
+  context.subscriptions.push({dispose(){
+    for(const state of receiptWatchers.values()) for(const watcher of state.handles) watcher.close();
+    receiptWatchers.clear();
+  }});
   const launchConfigs = f => {
     const declared = vscode.workspace.getConfiguration('launch',f.uri).inspect('configurations');
     // Never dispatch user-global launch settings or another root's configuration.
@@ -423,11 +1742,18 @@ function activateConsole(context, vscode, deps) {
     if (vscode.workspace.isTrusted !== true) throw Error('A trusted Project workspace is required');
     let roots = folders();
     if (!roots.length) throw Error('Open a supported Project Forge workspace');
-    if (action === 'shipPr') roots = roots.filter(f => Boolean(safeFile(f.uri.fsPath,
+    if (action === 'deliver') roots = roots.filter(f => Boolean(safeFile(f.uri.fsPath,
       isSource(f.uri.fsPath) ? 'tools/dev/forge.py' : 'tools/project-forge-core/forge_cli.py')));
-    if (action === 'openSpec') roots = roots.filter(f => Boolean(safeFile(f.uri.fsPath, '.project-forge/spec.md')));
+    if (action === 'platformRelease') {
+      const verified=await Promise.all(roots.map(releaseSource));
+      roots=roots.filter((_folder,index)=>verified[index]);
+    }
+    if (LOCAL_DEPLOY_ACTIONS.has(action)) roots = roots.filter(f=>rolloutAvailable(f.uri.fsPath));
+    if (action === 'openSpec') roots = roots.filter(f => workspaceSpecs(f.uri.fsPath).length>0);
+    if (action === 'copyUnblock') roots = roots.filter(f => workspaceBlockers(f.uri.fsPath).length>0);
     if (action === 'workflowCheatSheet') roots = roots.filter(f => Boolean(safeFile(f.uri.fsPath, 'WORKFLOW.md')));
-    if (!roots.length) throw Error(action === 'shipPr' ? 'Read-only preflight helper unavailable' :
+    if (!roots.length) throw Error(LOCAL_DEPLOY_ACTIONS.has(action) ? 'Dedicated rollout declaration or Core helper unavailable' :
+      action === 'deliver' ? 'Delivery helper unavailable' :
       action === 'openSpec' ? 'No workspace spec is available' : action === 'workflowCheatSheet' ?
         'WORKFLOW.md is unavailable in this workspace' : 'Open a supported Project Forge workspace');
     if (TEST_ACTIONS.has(action)) {
@@ -500,6 +1826,30 @@ function activateConsole(context, vscode, deps) {
     if(!target) return {ok:false,error:'Supported helper not present'};
     const executable=process.platform==='win32'?'python':'python3';
     return command(executable,['-B',target,...args],root,timeout);
+  }
+  async function localDeploy(folder,stop) {
+    const root=folder.uri.fsPath, helper='tools/project-forge-core/forge_cli.py';
+    const common=['deploy','local','--json',...(stop?['--stop']:[])];
+    if(!stop) {
+      channel.appendLine('Preparing one declared local build and read-only inspections. The enrolled runtime and data will not change before confirmation.');
+      channel.show(true);
+    }
+    const prepared=await python(root,helper,[...common,'--prepare'],1800000);
+    ensureSelected(folder);
+    if(!prepared.ok) throw Error('Local rollout preparation refused; verify the installed kit and LOCAL_ROLLOUT.json');
+    const plan=JSON.parse(prepared.value);
+    const detail=rolloutConfirmation(plan,stop);
+    const action=stop?'Stop Local':'Deploy Local';
+    if(await vscode.window.showWarningMessage(detail,{modal:true},action)!==action) return;
+    ensureSelected(folder);
+    const result=await python(root,helper,[...common,'--apply','--expected-state',plan.expectedState,
+      ...(stop?[]:['--no-build','--image',plan.successorImage])],1800000);
+    ensureSelected(folder);
+    if(!result.ok) throw Error(action+' failed or was refused; run the local CLI for structured step evidence');
+    const evidence=JSON.parse(result.value);
+    if(evidence.failedStep||evidence.state!==(stop?'enrolled-stopped':'ready'))
+      throw Error(action+' did not verify completion');
+    await notify(stop?'Exact enrolled app stopped':'Exact enrolled successor returned HTTPS 200');
   }
   function routingDetails(report) {
     const targets=[];
@@ -577,7 +1927,6 @@ function activateConsole(context, vscode, deps) {
         channel.appendLine('Console activation: '+(observedConsoleActivation(vscode,row)?'observed active matching installed host/version':
           row.reloadRequired?'reload this VS Code host once; activation unverified':'unverified; run Project Forge: Work Item Diagnostics in the selected host'));
       }
-      if(id==='usage' && row.offer===true) channel.appendLine('Optional Usage Setup available (no collection enabled).');
       if(id==='auth'||id==='environments') channel.appendLine('Protected/runtime readiness remains with the existing setup/deployment workflow.');
     }
     channel.show(true);
@@ -614,8 +1963,10 @@ function activateConsole(context, vscode, deps) {
       } else lines.push('Declared tool inventory: unavailable; use /setup status');
       if(Array.isArray(declaration?.vscodeExtensions)) for(const id of declaration.vscodeExtensions)
         if(typeof id==='string'&&/^[A-Za-z0-9_.-]+$/.test(id)) lines.push(id+': '+(vscode.extensions?.getExtension(id)?'present; activation not verified':'not observed in this host'));
-      const baseline=await python(root,'tools/project-forge-core/check-core-baseline.py',['--root',root]);
-      lines.push('Local Core baseline: '+(baseline.ok&&/Core baseline integrity: PASS/.test(baseline.value)?'PASS (recorded hashes only)':'action needed or unavailable; use /project-forge-update'));
+      const baseline=await coreBaselineStatus(root,python);
+      lines.push('Local Core baseline: '+(baseline.status==='PASS'
+        ?'PASS ('+(baseline.helper.includes('managed')?'managed':'legacy schema 1')+' check exit 0)'
+        :'action needed or unavailable; schema-appropriate checker required'));
       await localReadiness(folder);
     }
     lines.push(routingLine(await globalRouting(folder)));
@@ -644,10 +1995,13 @@ function activateConsole(context, vscode, deps) {
     ensureSelected(folder);
     return folder;
   }
-  async function openSpec(rootPath) {
+  async function openSpec(rootPath,relative) {
     const folder=await selectedShortcutFolder(rootPath,'openSpec');
     if(!folder) return;
-    const target=safeFile(folder.uri.fsPath,'.project-forge/spec.md');
+    const selected=await chooseSpecPath(workspaceSpecs(folder.uri.fsPath),vscode,relative);
+    if(!selected) return;
+    const target=workspaceSpecs(folder.uri.fsPath).includes(selected)
+      ?safeFile(folder.uri.fsPath,selected):undefined;
     if(!target) throw Error('Workspace spec is unavailable or not contained in this Project');
     ensureSelected(folder);
     await vscode.commands.executeCommand('projectForge.openReviewArtifact',{path:target});
@@ -664,481 +2018,180 @@ function activateConsole(context, vscode, deps) {
       await vscode.commands.executeCommand('projectForge.openReviewArtifact',{path:target});
     }
   }
-  async function copyExec() {
-    await vscode.env.clipboard.writeText('/exec');
-    await vscode.window.showInformationMessage('Copied "/exec". Open + New Chat on Luna (gpt-6-luna) before pasting to keep 97% prompt-cache efficiency.');
+  async function copyImplementWorkItem(rootPath,relative) {
+    const folder=await selectedShortcutFolder(rootPath,'openSpec');
+    if(!folder) return;
+    const selected=await chooseSpecPath(workspaceSpecs(folder.uri.fsPath),vscode,relative);
+    if(!selected) return;
+    if(!workspaceSpecs(folder.uri.fsPath).includes(selected)) throw Error('Workspace spec is unavailable or changed');
+    ensureSelected(folder);
+    const slug=workItemFromSpec(selected);
+    const commandText='/implement-work-item'+(slug?' '+slug:'');
+    await vscode.env.clipboard.writeText(commandText);
+    await vscode.window.showInformationMessage('Copied "'+commandText+'". No AI was invoked.');
   }
-  async function shipPreflight(folder) {
+  async function copyUnblock(rootPath,relative) {
+    const folder=await selectedShortcutFolder(rootPath,'copyUnblock');
+    if(!folder) return;
     const root=folder.uri.fsPath;
+    if(relative===undefined) {
+      relative=(await vscode.window.showQuickPick(
+        workspaceBlockers(root).map(value=>({label:value})),{placeHolder:'Select the exact workspace blocker'}
+      ))?.label;
+      if(!relative) return;
+    }
+    ensureSelected(folder);
+    if(!workspaceBlockers(root).includes(relative)) throw Error('Workspace blocker is unavailable or changed');
+    const slug=blockerName.exec(path.posix.basename(relative))[1].toLowerCase();
+    await vscode.env.clipboard.writeText('/unblock '+slug);
+    await notify('Copied "/unblock '+slug+'". No AI was invoked.');
+  }
+  async function launchCopilotForFolder(folder,role,slug,digestPath,copyOnly=false) {
+    ensureSelected(folder);
+    const root=folder.uri.fsPath;
+    if(!/^[a-z0-9]+(?:-[a-z0-9]+)*$/i.test(slug||'')) throw Error('Invalid work-item identifier');
     const sourceRepo=isSource(root);
     const relative=sourceRepo?'tools/dev/forge.py':'tools/project-forge-core/forge_cli.py';
-    const args=sourceRepo?['preflight']:['preflight','--json'];
-    const result=await python(root,relative,args,60000);
-    if(!result.ok) throw Error('Read-only preflight unavailable');
-    try {JSON.parse(result.value);}catch {throw Error('Read-only preflight returned invalid JSON');}
+    if(!safeFile(root,relative)) throw Error('Workflow CLI helper unavailable');
+    const copilotBin=resolveCopilotCommand(deps);
+    const cliArgs=['copilot-args',role];
+    if(sourceRepo&&/^\d+$/.test(slug)) cliArgs.push('--issue',slug);
+    else cliArgs.push(slug);
+    if(typeof digestPath==='string'&&digestPath) cliArgs.push('--digest-path',digestPath);
+    if(!copyOnly&&copilotBin) cliArgs.push('--record-launch');
+    cliArgs.push('--json');
+    const res=await python(root,relative,cliArgs,15000);
     ensureSelected(folder);
-    channel.appendLine('Read-only preflight:');
-    channel.appendLine(result.value);
-    channel.show(true);
-    const choice=await vscode.window.showInformationMessage(
-      'Project Forge: Read-only preflight complete; no files were pushed and no PR was created.',
-      'Copy forge ship command'
-    );
-    if(choice==='Copy forge ship command') {
-      const cliCmd='python3 -B '+relative+' ship ';
-      await vscode.env.clipboard.writeText(cliCmd);
+    if(!res.ok) throw Error('Unable to resolve Copilot CLI arguments');
+    let spec;
+    try {spec=JSON.parse(res.value);} catch {throw Error('Invalid Copilot CLI specification');}
+    if(!spec||!Array.isArray(spec.args)||typeof spec.model!=='string') {
+      throw Error('Incomplete Copilot CLI specification');
     }
+    if(copyOnly||!copilotBin) {
+      const text=String(spec.fallbackCommand||spec.prompt||'');
+      await vscode.env.clipboard.writeText(text);
+      notify(`Copied "${text}". Install GitHub Copilot CLI for 1-click terminal execution.`);
+      return;
+    }
+    if(typeof vscode.window.createTerminal!=='function') {
+      throw Error('Terminal host unavailable for Copilot CLI');
+    }
+    const roleTitle={
+      implement:'Implement',
+      unblock:'Unblock',
+      'fix-ci':'CI Fix',
+      'fix-review':'Review Fix',
+      'fix-rebase':'Rebase Sync',
+    }[role]||role;
+    const terminal=vscode.window.createTerminal({
+      name:`Forge ${roleTitle} ${workItemLabel(slug)} (${spec.model})`,
+      cwd:root,
+      shellPath:copilotBin,
+      shellArgs:spec.args,
+    });
+    terminal.show(false);
+  }
+  async function runImplement(rootPath,relative) {
+    const folder=await selectedShortcutFolder(rootPath,'openSpec');
+    if(!folder) return;
+    const selected=await chooseSpecPath(workspaceSpecs(folder.uri.fsPath),vscode,relative);
+    if(!selected) return;
+    if(!workspaceSpecs(folder.uri.fsPath).includes(selected)) throw Error('Workspace spec is unavailable or changed');
+    const slug=workItemFromSpec(selected);
+    if(!slug) throw Error('Ticket-scoped spec-<id>.md required to launch Run Implementation');
+    await launchCopilotForFolder(folder,'implement',slug.toLowerCase());
+  }
+  async function runUnblock(rootPath,relative) {
+    const folder=await selectedShortcutFolder(rootPath,'copyUnblock');
+    if(!folder) return;
+    const root=folder.uri.fsPath;
+    if(relative===undefined) {
+      relative=(await vscode.window.showQuickPick(
+        workspaceBlockers(root).map(value=>({label:value})),{placeHolder:'Select the exact workspace blocker'}
+      ))?.label;
+      if(!relative) return;
+    }
+    ensureSelected(folder);
+    if(!workspaceBlockers(root).includes(relative)) throw Error('Workspace blocker is unavailable or changed');
+    const slug=blockerName.exec(path.posix.basename(relative))[1].toLowerCase();
+    await launchCopilotForFolder(folder,'unblock',slug);
+  }
+  async function deliver(folder,workItem,autoRunReview=false) {
+    const root=folder.uri.fsPath;
+    const relative=isSource(root)?'tools/dev/forge.py':'tools/project-forge-core/forge_cli.py';
+    const helper=safeFile(root,relative);
+    if(!helper) throw Error('Delivery helper unavailable');
+    async function verifyRoot() {
+      ensureSelected(folder);
+      await rootGit(root,command);
+      ensureSelected(folder);
+    }
+    await verifyRoot();
+    await openDeliveryCockpit({
+      vscode,
+      root,
+      helper,
+      channel,
+      verifyRoot,
+      panels:deliveryPanels,
+      deps,
+      launchCopilotTerminal:(role,slug,digestPath,copyOnly)=>
+        launchCopilotForFolder(folder,role,slug,digestPath,copyOnly),
+      initialWorkItem:workItem,
+      autoRunReview,
+    });
+  }
+  const releasePanels=new Map();
+  context.subscriptions.push({dispose(){
+    for(const panel of releasePanels.values()) panel.dispose();
+    releasePanels.clear();
+  }});
+  async function platformRelease(folder) {
+    const root=folder.uri.fsPath;
+    if(!releaseAvailable(root)) throw Error('Platform Release requires the canonical Source workspace');
+    async function verifyRoot() {
+      ensureSelected(folder);
+      if(!await releaseSource(folder)) throw Error('Platform Release requires the canonical Source origin');
+      ensureSelected(folder);
+    }
+    await verifyRoot();
+    const target=safeFile(root,releaseCockpit);
+    const helper=safeFile(root,releaseHelper);
+    if(!target||!helper) throw Error('Platform Release Cockpit unavailable in workspace');
+    const resolved=fs.realpathSync(target);
+    if(!contained(root,resolved)) throw Error('Unsafe Platform Release Cockpit path');
+    delete require.cache[resolved];
+    const mod=require(resolved);
+    if(typeof mod?.openReleaseCockpit!=='function') throw Error('Invalid Platform Release Cockpit module');
+    await mod.openReleaseCockpit({
+      vscode,
+      folder,
+      root,
+      helper,
+      channel,
+      verifyRoot,
+      ensureSelected,
+      panels:releasePanels,
+      deps,
+      createEventParser,
+      resolveCopilotCommand,
+      openDeliveryCockpitForWorkItem:workItem=>deliver(folder,workItem,false),
+    });
   }
   const stableByRoot=new Map();
-  const usageHelper=root=>isSource(root)?'packages/core/tools/copilot_usage/usage.py':'tools/project-forge-copilot-usage/usage.py';
-  async function repoFor(folder) {
+  const usageHelper=root=>isSource(root)?'tools/dev/forge.py':'tools/project-forge-core/forge_cli.py';
+  async function usageFlags(folder) {
     ensureSelected(folder);
-    const root=folder.uri.fsPath;
-    await rootGit(root,command);
-    const remote=await command('git',['remote','get-url','origin'],root);
-    const repo=remote.ok && githubOrigin?.(remote.value);
-    if(!repo) throw Error('An exact local github.com origin is required for Project-scoped usage');
-    return repo.toLowerCase();
-  }
-  async function usageCommand(folder,args,timeout=120000) {
+    const root=folder.uri.fsPath, helper=usageHelper(root);
+    if(!safeFile(root,helper)) throw Error('Local Forge usage command unavailable');
+    const result=await python(root,helper,['usage'],60000);
+    if(!result.ok) throw Error('Usage report unavailable; run the local Forge usage command to inspect its safe error');
+    const report=typeof result.value==='string'?result.value.trim():'';
+    if(!report||report.length>5000||report.includes('\0')) throw Error('Unsupported or empty Usage & Cost Flags report');
     ensureSelected(folder);
-    const root=folder.uri.fsPath;
-    const result=await python(root,usageHelper(root),args,timeout);
-    if(!result.ok) throw Error(result.error==='Another local usage operation is active'?
-      'Another local usage operation is active; retry when it finishes':
-      result.error==='Unsupported native export'? 'Unsupported native export; check Usage Setup and the reporter README before configuring':
-      ['setup-source','setup-reuse'].includes(args[0])||args.includes('--setup-identity')?
-      'Saved usage configuration or private export unavailable, changed or refused. Reopen Usage Setup; check same-host private permissions, no links, and location outside Git. Inspect native guidance if needed.':
-      'Usage operation unavailable or refused. Use Usage Setup and the reporter README for the focused diagnostic.');
-    try {return JSON.parse(result.value);}
-    catch {throw Error('Unsupported usage reporter response; update Project Forge or use the existing reporter CLI');}
-  }
-  async function usageStatus(folder,repo) {
-    return usageCommand(folder,['project-status','--repository',repo],15000);
-  }
-  async function usageReport(folder, initialPeriod, expectedRepo, setupIdentity) {
-    const repo=await repoFor(folder);
-    if(expectedRepo && repo!==expectedRepo) throw Error('Project identity changed; retry');
-    const period=initialPeriod || await vscode.window.showQuickPick(['week','day','month'],{placeHolder:'Usage period (UTC), week is default'});
-    if(!period) return;
-    if(await repoFor(folder)!==repo) throw Error('Project identity changed; retry');
-    const result=await usageCommand(folder,['report-project','--repository',repo,'--period',period,
-      ...(setupIdentity?['--setup-identity',setupIdentity]:[])]);
-    ensureSelected(folder);
-    if(result.refresh_state==='not-run') {
-      await refuse('Usage '+String(result.project_state||'unavailable')+'; use Usage Setup. No refresh was run.');
-      return;
-    }
-    if(!result.report || !Array.isArray(result.report.rows)) throw Error('No supported usage report returned');
-    const report=result.report;
-    channel.appendLine('Copilot usage — '+folder.name+' · '+report.start+' to '+report.end+' UTC (end exclusive)');
-    channel.appendLine(result.stale?'STALE — refresh failed; last successful refresh: '+(report.last_refresh||'none'):
-      'Last successful refresh: '+(report.last_refresh||'none'));
-    if(result.stale) {
-      const diagnostic=typeof result.diagnostic==='string'&&result.diagnostic.length<=180&&!/[\r\n]/.test(result.diagnostic)?result.diagnostic:'Refresh unavailable';
-      channel.appendLine(diagnostic+'; inspect Usage Setup. Cached observations are not current.');
-    }
-    channel.appendLine('Observed requests/tokens only; unknown is not zero. Not personal billing. Cache and reasoning subsets are not additive.');
-    channel.appendLine('Selected-file coverage (may include other approved personal Projects): '+JSON.stringify(report.capture_coverage||null));
-    if(!report.rows.length) channel.appendLine('No attributable observations in this period.');
-    for(const row of report.rows) channel.appendLine(row.day+' '+(row.model||'unknown-model')+' '+row.metric+' '+
-      (row.total===null?'unknown':row.total)+' (known '+row.known+'; missing '+row.missing+')');
+    for(const line of report.split(/\r?\n/)) channel.appendLine(line);
     channel.show(true);
-  }
-  const hashPattern=/^[0-9a-f]{64}$/;
-  async function diagnosticSelection(folder, epoch) {
-    const repo=await repoFor(folder);
-    const status=await usageStatus(folder,repo);
-    if(status.project_state!=='registered'||status.reporting_enabled!==true)
-      throw Error('Enable personal reporting through Usage Setup first');
-    const native=JSON.stringify(usageNativeState(vscode,folder));
-    if(!JSON.parse(native).manual) throw Error('Private diagnostics unsupported on this host; use Usage Setup guidance');
-    if(await vscode.window.showWarningMessage('Read existing consented personal local export metadata for Usage Insights/Watch? No new collection, AI calls, billing inference or sharing. Confirm effective native privacy controls separately.',{modal:true},'Inspect personal usage')!=='Inspect personal usage') return;
-    if(epoch!==undefined&&epoch!==watchEpoch) return;
-    const pre=await usageCommand(folder,['setup-reuse','--repository',repo],15000);
-    if(!hashPattern.test(status.configuration_identity||'')||
-       pre.configuration_identity!==status.configuration_identity||!hashPattern.test(pre.setup_identity||'')||
-       !Array.isArray(pre.sources)||!pre.sources.length||pre.sources.some(s=>typeof s?.path!=='string'||
-         !path.isAbsolute(s.path)||/[\x00-\x1f\x7f]/.test(s.path)||!hashPattern.test(s.identity||'')))
-      throw Error('Saved private configuration changed or unavailable; use Usage Setup');
-    if(await vscode.window.showWarningMessage('Confirm these exact saved sources are personal, local and consented. No source or settings will be changed.',
-      {modal:true,detail:pre.sources.map(s=>s.path).join('\n')},'Use these private sources')!=='Use these private sources') return;
-    if(epoch!==undefined&&epoch!==watchEpoch) return;
-    if(await repoFor(folder)!==repo||JSON.stringify(await usageStatus(folder,repo))!==JSON.stringify(status)||
-       JSON.stringify(usageNativeState(vscode,folder))!==native)
-      throw Error('Project, host or reporting configuration changed; retry');
-    return {folder,repo,identity:pre.setup_identity,configuration:status.configuration_identity,native};
-  }
-  async function diagnosticCurrent(selection, epoch) {
-    const cancelled=()=>disposed||(epoch!==undefined&&epoch!==watchEpoch);
-    if(cancelled()) return false;
-    const repo=await repoFor(selection.folder);
-    if(cancelled()) return false;
-    if(repo!==selection.repo) throw Error('Project identity changed; reopen Usage Insights/Watch');
-    // The subprocess releases the existing local operation lock before its
-    // result reaches the Console. Recheck read-only consent/configuration
-    // immediately before use, including cached Insights after a picker.
-    const status=await usageStatus(selection.folder,selection.repo);
-    if(cancelled()) return false;
-    ensureSelected(selection.folder);
-    if(status.project_state!=='registered'||status.reporting_enabled!==true||
-       status.configuration_identity!==selection.configuration||
-       JSON.stringify(usageNativeState(vscode,selection.folder))!==selection.native)
-      throw Error('Reporting disabled or approved configuration/host changed; reopen Usage Insights/Watch');
-    return true;
-  }
-  async function diagnosticRead(selection, args, epoch) {
-    if(!await diagnosticCurrent(selection,epoch)||disposed||(epoch!==undefined&&epoch!==watchEpoch)) return;
-    const result=await usageCommand(selection.folder,[args[0],'--repository',selection.repo,
-      '--setup-identity',selection.identity,...args.slice(1)],30000);
-    if(!await diagnosticCurrent(selection,epoch)||disposed||(epoch!==undefined&&epoch!==watchEpoch)) return;
-    if(result.stored!==false||!['observed','unchanged','changing'].includes(result.state))
-      throw Error('Invalid private diagnostic response');
-    if(result.state==='observed'&&(!result.diagnostics||!Array.isArray(result.diagnostics.findings)||
-       !Array.isArray(result.diagnostics.sessions)||!Number.isSafeInteger(result.diagnostics.uncertain_diagnostic_linkage)||
-       result.diagnostics.uncertain_diagnostic_linkage<0||!result.coverage||!hashPattern.test(result.fingerprint||'')))
-      throw Error('Invalid private diagnostic snapshot');
-    return result;
-  }
-  function diagnosticOutput(result, heading) {
-    const d=result.diagnostics;
-    channel.appendLine(heading+' — observed source snapshot '+result.checked_at+' UTC; native activity not verified.');
-    channel.appendLine('Observed chat requests: '+d.observed_chat_count+'; unknown session: '+d.unknown_session_chats+
-      '; observed input+output subtotal: '+(d.observed_token_subtotal??'unknown')+' (not complete usage or charges).');
-    for(const [key,m] of Object.entries(d.metrics)) channel.appendLine(key+': '+(m.total??'unknown')+
-      ' (known '+m.known+', missing '+m.missing+')');
-    channel.appendLine('Selected-file coverage, across configured Projects: '+JSON.stringify(result.coverage));
-    channel.appendLine('Tool evidence: '+d.tool_coverage+'; observed agent invocations '+d.observed_agents+
-      '; ambiguous tool metadata '+d.ambiguous_tool_metadata+'. Missing evidence is not zero activity.');
-    for(const t of d.tools) channel.appendLine(t.tool+': '+t.count+' observed calls; '+t.failures+
-      ' explicit failures; '+t.unknown_outcome+' unknown outcomes; '+t.duration_ms+' ms summed duration (not cost).');
-    for(const f of d.findings) {
-      const evidence=Object.fromEntries(Object.entries(f).filter(([k])=>!['kind','evidence','action'].includes(k)));
-      channel.appendLine(f.evidence.toUpperCase()+' '+f.kind+' '+JSON.stringify(evidence)+' — '+f.action);
-    }
-    channel.appendLine('Source-backed observed chats only; timestamp order may be ambiguous ('+d.ambiguous_order+
-      ' overlaps). '+d.uncertain_diagnostic_linkage+' chats have unverified diagnostic linkage; retained as observed chats, not eligible for Watch warnings. '+d.timeline_omitted+' earlier rows omitted. No aggregate fallback added to these chat totals.');
-    for(const row of d.timeline) channel.appendLine(row.start+' — '+row.end+' '+row.project+' '+(row.model||'unknown model')+
-      ' '+JSON.stringify(row.metrics));
-    if(result.retained) {
-      const r=result.retained;
-      channel.appendLine('Separate retained canonical report '+r.start+' to '+r.end+
-        '; last refresh '+(r.last_refresh||'none')+'; may be stale; '+r.session_coverage+
-        '; '+r.rows_omitted+' rows omitted. Never add to source chat subtotal.');
-      for(const row of r.rows) channel.appendLine(row.day+' '+row.project+' '+(row.model||'unknown model')+
-        ' '+row.metric+' '+(row.total??'unknown')+' (known '+row.known+', missing '+row.missing+')');
-    }
-    channel.appendLine('Native diagnostics (may contain private content; inspect locally only): https://code.visualstudio.com/docs/agents/guides/monitoring-agents ; https://code.visualstudio.com/docs/agents/agent-troubleshooting/cache-explorer');
-    channel.show(true);
-  }
-  let insightsActive=false;
-  async function usageInsights(folder) {
-    if(watch||watchStarting||watchReading||insightsActive) throw Error('Stop Usage Watch or finish the current Insights operation first');
-    insightsActive=true;
-    try {
-    const selection=await diagnosticSelection(folder);
-    if(!selection) return;
-    const scope=await vscode.window.showQuickPick(['Project Usage','My Usage'],{placeHolder:'Select already approved personal reporting scope'});
-    if(!scope) return;
-    const period=await vscode.window.showQuickPick(['week','day','month'],{placeHolder:'Usage period (UTC)'});
-    if(!period) return;
-    const args=['insights','--period',period,...(scope==='My Usage'?['--mine']:[])];
-    let result=await diagnosticRead(selection,args);
-    if(result?.state!=='observed') return notify('Source changing or unavailable; retry Insights after ordinary activity.');
-    const options=[{label:'All observed sessions',session:null},...result.diagnostics.sessions.map((s,i)=>({
-      label:'Session '+(i+1)+' · '+s.project+' · '+s.day+' · '+(s.model||'unknown model'),session:s.session_key,project:s.project}))];
-    const choice=await vscode.window.showQuickPick(options,{placeHolder:'Select source-backed session or period'});
-    if(!choice) return;
-    if(choice.session) result=await diagnosticRead(selection,[...args,'--session',choice.session,'--session-project',choice.project]);
-    else if(!await diagnosticCurrent(selection)||disposed) return;
-    if(result?.state==='observed'&&!disposed) diagnosticOutput(result,'Usage Insights');
-    else await notify('Source changing or unavailable; retry Insights.');
-    } finally {insightsActive=false;}
-  }
-  function watchIndicator(message, tooltip) {
-    if(!watchStatus&&vscode.window.createStatusBarItem) {
-      watchStatus=vscode.window.createStatusBarItem(vscode.StatusBarAlignment?.Left,10);
-      watchStatus.command=prefix+'usageWatchStop';
-    }
-    if(watchStatus) {watchStatus.text=message;watchStatus.tooltip=tooltip;watchStatus.show();}
-  }
-  function nextWatch(state) {
-    if(watch!==state||disposed) return;
-    state.timer=schedule(()=>tickWatch(state),30000);
-  }
-  async function tickWatch(state) {
-    if(watch!==state||disposed||watchReading) return;
-    state.timer=undefined;
-    watchReading=true;
-    try {
-      const old=state.snapshot;
-      const d=old.diagnostics;
-      const result=await diagnosticRead(state.selection,['watch-scan','--session',state.session,
-        '--previous',old.fingerprint,...(d.latest_completion?['--through',d.latest_completion]:[])],state.epoch);
-      if(watch!==state||!result) return;
-      if(result.state==='changing') {
-        state.stale=true;
-        watchIndicator('$(warning) Usage Watch stale','Source changing; last snapshot not current. Click to stop.');
-        return;
-      }
-      if(result.state==='unchanged') {
-        if(!state.stale) watchIndicator('$(eye) '+(d.observed_token_subtotal??'unknown')+' observed tokens',
-          'Source unchanged at '+result.checked_at+'; native exporter activity unverified. Click to stop.');
-        return;
-      }
-      if(!Array.isArray(result.source_sizes)||result.source_sizes.length!==old.source_sizes.length||
-         result.source_sizes.some((size,i)=>size<old.source_sizes[i])) {
-        stopWatch('Source truncated or rotated; verify selection and explicitly restart');return;
-      }
-      const b=result.diagnostics;
-      if(!b.observed_chat_count) {stopWatch('Selected session no longer observed; choose explicitly again');return;}
-      const decision=watchDecision(old,result,state.limit,state.warned,Date.now(),state.lastAdvice);
-      // Do not warn on a discontinuous or previously stale baseline. Rebase
-      // observed state explicitly; no accumulated additions across scans.
-      if(!state.stale&&decision.crossed) {
-        state.warned=true;
-        void vscode.window.showWarningMessage('Project Forge Usage Watch: observed input + output subtotal crossed your advisory limit. Review context at a safe task boundary; Copilot is not interrupted.');
-      }
-      if(!state.stale&&decision.pattern) {
-        state.lastAdvice=Date.now();
-        void vscode.window.showInformationMessage('Project Forge Usage Watch: '+decision.pattern.action);
-      }
-      if(d.latest_completion && b.prior_identity!==d.observation_identity)
-        channel.appendLine('Usage Watch — earlier observations changed or arrived late; rebased observed subtotal, no crossing inferred.');
-      state.snapshot=result;
-      state.stale=false;
-      watchIndicator('$(eye) '+(b.observed_token_subtotal??'unknown')+' observed tokens',
-        'Observed requests '+b.observed_chat_count+'; input/output subtotal only; checked '+result.checked_at+
-        '; partial coverage possible; uncertain diagnostic linkage '+b.uncertain_diagnostic_linkage+
-        '; click to stop.');
-      channel.appendLine('Usage Watch — '+result.checked_at+' · '+b.observed_chat_count+' observed requests · '+
-        (b.observed_token_subtotal??'unknown')+' observed input+output tokens; selected-file coverage '+JSON.stringify(result.coverage));
-    } catch {
-      if(watch===state) {
-        stopWatch('Source, trust, configuration or diagnostic check unavailable; use Usage Insights/Setup');
-        void notify('Usage Watch stopped; last snapshot stale. Check Usage Setup or use manual Insights.');
-      }
-    } finally {
-      watchReading=false;
-      if(watch===state) nextWatch(state);
-    }
-  }
-  async function startWatch(folder) {
-    if(watch||watchStarting||watchReading||insightsActive) throw Error('Stop the existing Watch or wait for the bounded diagnostic operation to finish');
-    watchStarting=true;
-    const epoch=++watchEpoch;
-    try {
-      const selection=await diagnosticSelection(folder,epoch);
-      if(!selection||epoch!==watchEpoch||disposed) return;
-      const initial=await diagnosticRead(selection,['insights','--period','month'],epoch);
-      if(epoch!==watchEpoch||!initial) return;
-      if(initial.state!=='observed'||!initial.diagnostics.sessions.length) {
-        await notify('No eligible observed session yet. Use ordinary Copilot activity, then explicitly start Watch again.');return;
-      }
-      const choices=initial.diagnostics.sessions.map((s,i)=>({label:'Session '+(i+1)+' · '+s.day+' · '+(s.model||'unknown model'),session:s.session_key}));
-      const chosen=await vscode.window.showQuickPick(choices,{placeHolder:'Choose one observed Project session to monitor'});
-      if(!chosen||epoch!==watchEpoch) return;
-      const raw=await vscode.window.showInputBox({prompt:'Advisory observed input+output token limit (0 = no limit)',value:'0',
-        validateInput:v=>/^\d{1,15}$/.test(v)&&Number.isSafeInteger(Number(v))?undefined:'Enter a nonnegative whole token limit'});
-      if(raw===undefined||epoch!==watchEpoch||!/^\d{1,15}$/.test(raw)||!Number.isSafeInteger(Number(raw))) return;
-      const baseline=await diagnosticRead(selection,['watch-scan','--session',chosen.session],epoch);
-      if(epoch!==watchEpoch||disposed||!baseline) return;
-      if(baseline.state!=='observed'||!baseline.diagnostics.observed_chat_count) {
-        await notify('Selected session unavailable; explicitly start again.');return;
-      }
-      const limit=Number(raw), subtotal=baseline.diagnostics.observed_token_subtotal;
-      watch={selection,session:chosen.session,epoch,limit,snapshot:baseline,
-        warned:limit>0&&subtotal!==null&&subtotal>=limit,lastAdvice:Date.now(),stale:false};
-      watchIndicator('$(eye) '+(subtotal??'unknown')+' observed tokens','Usage Watch · partial evidence; click to stop.');
-      diagnosticOutput(baseline,'Usage Watch baseline');
-      if(watch.warned) await notify('Observed subtotal is already at/above your advisory limit; no retrospective crossing warning.');
-      if(watch&&watch.epoch===epoch) nextWatch(watch);
-    } finally {watchStarting=false;}
-  }
-  function aliasInput(prompt,value) {
-    return vscode.window.showInputBox({prompt,value,ignoreFocusOut:true,
-      validateInput:v=>/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(v)?undefined:'Use a non-secret alias (letters, digits, dot, underscore, hyphen)'});
-  }
-  async function usageDocs(folder) {
-    const target=safeFile(folder.uri.fsPath,path.join(path.dirname(usageHelper(folder.uri.fsPath)),'README.md'));
-    if(!target) throw Error('Reporter README unavailable');
-    await vscode.commands.executeCommand('projectForge.openReviewArtifact',{path:target});
-  }
-  async function sourceCheck(folder, trace) {
-    const result=await usageCommand(folder,['setup-source','--trace',trace],15000);
-    if(!['present','empty','waiting-for-file'].includes(result.state) || result.path!==trace ||
-       (result.state!=='waiting-for-file' && !/^[0-9a-f]{64}$/.test(result.identity||'')))
-      throw Error('Private export identity unavailable; check Usage Setup guidance');
-    return result;
-  }
-  async function usageSetup(folder) {
-    const repo=await repoFor(folder);
-    const status=await usageStatus(folder,repo);
-    const choices=[];
-    if(status.project_state==='registered') {
-      choices.push({label:'Usage Report',id:'report'},
-        {label:'Disable Usage Reporting (all configured Projects)',id:'disable'});
-    } else {
-      choices.push({label:status.host_configured?(status.reporting_enabled?
-        'Enable Usage Reporting — reuse personal configuration':'Enable Usage Reporting — resume explicitly'):
-        'Enable Usage Reporting (local only)',id:'enable'});
-      if(!status.host_configured) choices.push({label:'Advanced: import an existing private export',id:'manual'});
-      choices.push({label:'Later',id:'later'},{label:'Skip',id:'skip'});
-    }
-    choices.push({label:'Native settings and disablement guidance',id:'docs'});
-    const selected=await vscode.window.showQuickPick(choices,
-      {placeHolder:'Optional personal usage · '+String(status.project_state||'unknown')+' · exporter not verified'});
-    if(!selected) return;
-    if(await repoFor(folder)!==repo) throw Error('Project identity changed; retry');
-    if(selected.id==='report') return usageReport(folder);
-    if(selected.id==='docs') return usageDocs(folder);
-    if(selected.id==='skip'||selected.id==='later') {
-      await usageCommand(folder,[selected.id==='later'?'defer-project':'skip-project','--repository',repo],15000);
-      await notify('Optional usage '+(selected.id==='later'?'deferred':'skipped')+'; no exporter or reporting database enabled.');
-      return;
-    }
-    if(selected.id==='disable') {
-      if(await vscode.window.showWarningMessage('Disable local reporter refresh for all configured personal Projects? Raw files and history are retained. Native collection must also be disabled separately.',{modal:true},'Disable reporting')!=='Disable reporting') return;
-      if(await repoFor(folder)!==repo) throw Error('Project identity changed; retry');
-      stopWatch('Reporting disabled by Developer');
-      await usageCommand(folder,['disable'],15000);
-      const after=await usageStatus(folder,repo);
-      if(after.reporting_enabled!==false) throw Error('Reporter disablement not verified');
-      const next=await vscode.window.showInformationMessage('Reporter disabled; native collection is NOT verified stopped. Disable the native exporter, remove its file destination and enabling overrides, restart the relevant host after saving work, and verify the file stops growing.','Open native guidance');
-      if(next==='Open native guidance') await usageDocs(folder);
-      return;
-    }
-    if(!['enable','manual'].includes(selected.id)) return;
-    const consent='Personal, local only: raw metadata may include other personal Projects and a provider pseudonymous identifier. Never use for employer/shared-device activity. Keep prompt/response/tool content and named identity capture OFF, no network exporter, sharing or billing import. If reusing an exporter, confirm its actual personal host, private destination and effective settings (including inherited environment or managed overrides); if not verified, use native guidance instead. Forge will not change editor settings. Continue only within these boundaries.';
-    if(await vscode.window.showWarningMessage(consent,{modal:true},'Enable personal reporting')!=='Enable personal reporting') return;
-    if(await repoFor(folder)!==repo) throw Error('Project identity changed; retry');
-    if(JSON.stringify(await usageStatus(folder,repo))!==JSON.stringify(status))
-      throw Error('Usage configuration changed; reopen Usage Setup');
-    async function chooseAlias() {
-      const alias=status.project_alias || await aliasInput('Private non-secret Project alias',repo.split('/').pop().slice(0,64));
-      return alias;
-    }
-    if(status.host_configured) {
-      const native=usageNativeState(vscode,folder);
-      if(!native.manual) {
-        await notify('Saved export custody cannot be verified on this editor host. No configuration changed; inspect native guidance.');
-        return usageDocs(folder);
-      }
-      const preflight=await usageCommand(folder,['setup-reuse','--repository',repo],15000);
-      const fingerprint=/^[0-9a-f]{64}$/;
-      if(!fingerprint.test(status.configuration_identity||'') ||
-         preflight.configuration_identity!==status.configuration_identity ||
-         !fingerprint.test(preflight.setup_identity||'') ||
-         !Array.isArray(preflight.sources)||!preflight.sources.length ||
-         preflight.sources.some(s=>typeof s?.path!=='string'||!path.isAbsolute(s.path)||
-           /[\x00-\x1f\x7f]/.test(s.path)||!fingerprint.test(s.identity||'')))
-        throw Error('Saved usage configuration or private export changed; reopen Usage Setup');
-      // Only this local consent dialog displays the saved paths. No paths or
-      // fingerprints in general output. Offline imports are legitimate even
-      // when there is no currently configured exporter.
-      const confirm='Confirm these exact saved private sources on this editor host are personal and consented (including any offline imports). For live exports verify effective content/identity off and no network/managed/inherited override. No settings or saved paths will be replaced.';
-      if(await vscode.window.showWarningMessage(confirm,{modal:true,detail:preflight.sources.map(s=>s.path).join('\n')},
-          'Reuse these private sources')!=='Reuse these private sources') return;
-      const alias=await chooseAlias();
-      if(!alias) return;
-      if(await repoFor(folder)!==repo || JSON.stringify(await usageStatus(folder,repo))!==JSON.stringify(status) ||
-         JSON.stringify(usageNativeState(vscode,folder))!==JSON.stringify(native))
-        throw Error('Project, editor host or usage configuration changed; retry');
-      const result=await usageCommand(folder,['register-project','--repository',repo,'--alias',alias,
-        ...(status.reporting_enabled?[]:['--resume']),'--setup-identity',preflight.setup_identity]);
-      if(result.project_state!=='registered'||result.project_alias!==alias||result.reporting_enabled!==true||
-         !fingerprint.test(result.setup_identity||'')) throw Error('Project registration not verified');
-      await notify('Project registered using the existing personal configuration. Native exporter activity remains unverified.');
-      if(JSON.stringify(usageNativeState(vscode,folder))!==JSON.stringify(native))
-        throw Error('Editor host or native settings changed; reopen Usage Setup before reporting');
-      return usageReport(folder,'week',repo,result.setup_identity);
-    }
-    const native=usageNativeState(vscode,folder);
-    const checkNative=async()=>{
-      if(await repoFor(folder)!==repo || JSON.stringify(usageNativeState(vscode,folder))!==JSON.stringify(native))
-        throw Error('Project, editor host or native settings changed; reopen Usage Setup');
-    };
-    if(selected.id==='enable' && native.state==='unconfigured') {
-      await checkNative();
-      const prepared=await usageCommand(folder,['setup-source','--prepare','--host-key',native.hostKey],15000);
-      if(!['empty','present'].includes(prepared.state) || typeof prepared.path!=='string' ||
-         !path.posix.isAbsolute(prepared.path) || !/^[0-9a-f]{64}$/.test(prepared.identity||''))
-        throw Error('Private export preparation not verified');
-      await checkNative();
-      const guidance=await vscode.window.showInformationMessage(
-        'Private destination prepared; no collection enabled. Apply the copied keys only in the verified Remote-WSL Machine settings, preserving other settings. Confirm content and named identity capture off and no inherited/managed network or identity override. If unsure, do not enable. Save work and fully restart VS Code if needed; return to Usage Setup after ordinary usage.',
-        'Copy native settings','Open native guidance');
-      if(guidance==='Copy native settings') {
-        await checkNative();
-        const settings={'chat.agentHost.otel.enabled':true,'chat.agentHost.otel.exporterType':'file',
-          'chat.agentHost.otel.outfile':prepared.path,'chat.agentHost.otel.captureContent':false};
-        if(native.identitySetting) settings['chat.agentHost.otel.captureIdentity']=false;
-        try {await vscode.env.clipboard.writeText(JSON.stringify(settings,null,2));}
-        catch {throw Error('Unable to copy native settings; use native guidance');}
-        await notify('Settings copied, not applied. Merge these keys in Preferences: Open Remote Settings (JSON), not Workspace settings. Verify effective privacy/host controls separately before enabling, then save and restart if required. Reopen Usage Setup after ordinary usage.');
-      } else if(guidance==='Open native guidance') await usageDocs(folder);
-      return;
-    }
-    let traces;
-    if(selected.id==='manual') {
-      if(!native.manual) {
-        await notify('This editor host cannot verify a private local file automatically. Use the native guidance and explicit reporter CLI.');
-        return usageDocs(folder);
-      }
-      const files=await vscode.window.showOpenDialog({canSelectMany:true,canSelectFiles:true,canSelectFolders:false,
-        openLabel:'Select existing personal private export(s) — advanced'});
-      if(!files?.length) return;
-      if(files.some(file=>file.scheme!==folder.uri.scheme ||
-          (file.scheme==='vscode-remote' && file.authority!==folder.uri.authority) ||
-          !path.isAbsolute(file.fsPath))) throw Error('Select files on the same verified editor host');
-      traces=[...new Set(files.map(file=>file.fsPath))];
-    } else if(native.state==='configured') traces=[native.path];
-    else {
-      await notify(native.state==='conflict'?'Native exporter settings conflict or are not safe for automatic discovery. No configuration was replaced. Inspect native settings and overrides.':
-        'Automatic discovery is not verified for this editor host/version. Use native guidance or advanced manual import on a supported private host.');
-      return usageDocs(folder);
-    }
-    await checkNative();
-    const sources=[];
-    for(const trace of traces) sources.push(await sourceCheck(folder,trace));
-    if(sources.some(s=>s.state!=='present')) {
-      await notify('Waiting for ordinary Copilot activity in the selected private export. No reporting store configured; no extra AI request needed. Return to Usage Setup when the file contains data.');
-      return;
-    }
-    const alias=await chooseAlias();
-    if(!alias) return;
-    const developer=await aliasInput('Private non-secret Developer alias','developer');
-    if(!developer) return;
-    const selection=['--project',alias+'='+repo,...traces.flatMap(trace=>['--trace',trace])];
-    await checkNative();
-    const probe=await usageCommand(folder,['probe',...selection]);
-    if(probe.stored!==false || !probe.coverage || !Number.isSafeInteger(probe.normalized_observations) ||
-       probe.normalized_observations<0) throw Error('Non-storing compatibility probe not established');
-    await checkNative();
-    for(let i=0;i<traces.length;i++) {
-      const current=await sourceCheck(folder,traces[i]);
-      if(current.state!=='present'||current.identity!==sources[i].identity)
-        throw Error('Private export identity changed; reopen Usage Setup');
-    }
-    if(JSON.stringify(await usageStatus(folder,repo))!==JSON.stringify(status))
-      throw Error('Usage configuration changed; reopen Usage Setup');
-    await checkNative();
-    await usageCommand(folder,['configure','--initial-only','--developer',developer,...selection]);
-    const registered=await usageStatus(folder,repo);
-    if(registered.project_state!=='registered'||registered.project_alias!==alias||registered.reporting_enabled!==true)
-      throw Error('Reporting configuration not verified; reopen Usage Setup');
-    await notify('Local reporting configured. Probe observed '+probe.normalized_observations+
-      ' normalized observations (including aggregates or AIU records where present); not a request count. Zero or partial observations are not complete capture or billing. Native activity remains separately unverified.');
-    return usageReport(folder,'week',repo);
-  }
-  async function offerUsage(folder,report) {
-    if(!safeFile(folder.uri.fsPath,usageHelper(folder.uri.fsPath))) return;
-    try {
-      if(readinessAvailable(folder.uri.fsPath)&&report?.actions?.usage?.offer!==true) return;
-      const repo=await repoFor(folder), status=await usageStatus(folder,repo);
-      if(!['not-configured','not-registered'].includes(status.project_state)) return;
-      await usageSetup(folder);
-    } catch {await notify('Optional usage setup is unavailable; normal Project setup is unaffected.');}
   }
   async function updateForge(folder) {
     const root=folder.uri.fsPath;
@@ -1178,20 +2231,38 @@ function activateConsole(context, vscode, deps) {
     }
     refresh();
   }
-  async function dispatch(action) {
-    if(action==='usageWatchStop') {stopWatch();return;}
+  async function dispatch(action,rootPath,expectedSubject) {
     let key;
     try {
-      const folder = await chooseFolder(action);
+      const folder = rootPath
+        ?folders().find(candidate=>candidate.uri.fsPath===rootPath)
+        :await chooseFolder(action);
       if (!folder) return;
       ensureSelected(folder);
       const root = folder.uri.fsPath;
       await rootGit(root,command);
       ensureSelected(folder);
-      key = folder.uri.toString()+'|'+action;
+      key = folder.uri.toString()+'|'+(LOCAL_DEPLOY_ACTIONS.has(action)?'local-deployment':action);
       if (busy.has(key)) {key=undefined; throw Error('This operation is already running');}
       busy.add(key);
-      if (taskActions.has(action)) {
+      if(action==='copyReview') {
+        const receipt=await localDeliveryReceipt(root,command);
+        if(!receipt||receipt.risk!=='elevated'||
+           (expectedSubject!==undefined&&receipt.subject!==expectedSubject))
+          throw Error('Review subject changed; refresh the Console');
+        ensureSelected(folder);
+        await vscode.env.clipboard.writeText('/review-work-item '+receipt.subject);
+        await notify('Copied /review-work-item '+receipt.subject+'; no chat was opened.');
+      } else if(action==='runReview') {
+        const receipt=await localDeliveryReceipt(root,command);
+        const targetSubject=expectedSubject||receipt?.subject;
+        if(!targetSubject||(receipt&&expectedSubject!==undefined&&receipt.subject!==expectedSubject)) {
+          throw Error('Review subject changed; refresh the Console');
+        }
+        await deliver(folder,targetSubject,true);
+      } else if (LOCAL_DEPLOY_ACTIONS.has(action)) {
+        await localDeploy(folder,action==='stopLocal');
+      } else if (taskActions.has(action)) {
         const task = await chooseTask(folder,action);
         if (!task) return;
         if (action==='setup' && await vscode.window.showWarningMessage('Run '+task.name+' in '+folder.name+'? Use only the declared setup operation and applicable managed Console refresh; optional reporting remains a separate choice.',{modal:true},'Run Setup')!=='Run Setup') return;
@@ -1199,9 +2270,8 @@ function activateConsole(context, vscode, deps) {
         if (code===0) {
           await notify(task.name+' completed');
           if(action==='setup') {
-            const report=await localReadiness(folder,true);
+            await localReadiness(folder,true);
             await configureGlobalRouting(folder);
-            await offerUsage(folder,report);
           }
         }
         else await refuse(task.name+(code===undefined?' ended; exit unknown or cancelled':' failed (exit '+code+')')+'; inspect the task terminal.');
@@ -1221,14 +2291,8 @@ function activateConsole(context, vscode, deps) {
         await notify(started?'Debugger launch accepted; verify actual breakpoint behavior':'Debugger launch not started');
       } else if (action==='docs' || action==='learning') {
         await openDocs(folder,action==='learning');
-      } else if(action==='usageReport') {
-        await usageReport(folder);
-      } else if(action==='usageSetup') {
-        await usageSetup(folder);
-      } else if(action==='usageInsights') {
-        await usageInsights(folder);
-      } else if(action==='usageWatchStart') {
-        await startWatch(folder);
+      } else if(action==='usageFlags') {
+        await usageFlags(folder);
       } else if(action==='update') {
         await updateForge(folder);
       } else if(action==='doctor') {
@@ -1242,8 +2306,10 @@ function activateConsole(context, vscode, deps) {
         channel.show(true);
       } else if (action==='ciStatus') {
         await ciStatus(root);
-      } else if (action==='shipPr') {
-        await shipPreflight(folder);
+      } else if (action==='deliver') {
+        await deliver(folder,expectedSubject);
+      } else if (action==='platformRelease') {
+        await platformRelease(folder);
       } else if (action==='backlog') {
         const source = await workspaceSource(root);
         if (source.error) throw Error('Workspace work-item authority unavailable');
@@ -1280,19 +2346,103 @@ function activateConsole(context, vscode, deps) {
       }
       const hasTesting=id=>roots.some(f=>matchingTasks(testingTasks,f,id).length>0);
       if (!node) {
+        await updateReceiptWatchers(roots);
         const hidden=hiddenGroups(context.globalState?.get(GROUP_STATE));
         const shortcuts=[];
         if(roots.some(folder=>safeFile(folder.uri.fsPath,'WORKFLOW.md')))
           shortcuts.push({action:['workflowCheatSheet','Workflow Cheat Sheet','book'],available:true});
-        for(const folder of roots) if(safeFile(folder.uri.fsPath,'.project-forge/spec.md'))
-          shortcuts.push({group:'Spec Ready (.project-forge/spec.md)',description:roots.length>1?folder.name:undefined,specRoot:folder.uri.fsPath});
-        return [...shortcuts,...GROUPS.filter(g=>!hidden.includes(g.name) && (g.name!=='Testing' || g.actions.some(hasTesting))).map(g=>({group:g.name,
+        for(const folder of roots) for(const blockerPath of workspaceBlockers(folder.uri.fsPath)) {
+          const name=path.posix.basename(blockerPath);
+          const slug=blockerName.exec(name)[1].toLowerCase();
+          shortcuts.push({group:'Blocker ('+workItemLabel(slug)+' · '+name+')',
+            description:roots.length>1?folder.name:undefined,blockerRoot:folder.uri.fsPath,blockerPath,slug});
+        }
+        for(const folder of roots) for(const specPath of workspaceSpecs(folder.uri.fsPath))
+          shortcuts.push({group:'Spec Ready ('+specPath+')',description:roots.length>1?folder.name:undefined,
+            specRoot:folder.uri.fsPath,specPath});
+        const receiptRows=[];
+        for(const folder of roots) {
+          try {
+            const receipt=await localDeliveryReceipt(folder.uri.fsPath,command);
+            if(receipt) receiptRows.push({folder,receipt});
+          } catch {
+            channel.appendLine('Local delivery shortcut evidence unavailable for a workspace; refresh to retry.');
+          }
+        }
+        const receiptCounts=new Map();
+        for(const {receipt} of receiptRows) {
+          const key=JSON.stringify([receipt.repo.toLowerCase(),receipt.branch,receipt.head]);
+          receiptCounts.set(key,(receiptCounts.get(key)||0)+1);
+        }
+        for(const {folder,receipt} of receiptRows) {
+          const key=JSON.stringify([receipt.repo.toLowerCase(),receipt.branch,receipt.head]);
+          if(receiptCounts.get(key)!==1) continue;
+          const review=localReviewState(folder.uri.fsPath,receipt);
+          const needsReview=receipt.risk==='elevated'&&!review.ready;
+          const title=needsReview?'Needs Review':'Ready to Deliver';
+          shortcuts.push({
+            group:title+' ('+workItemLabel(receipt.subject)+' · '+receipt.branch+')',
+            description:roots.length>1?folder.name:undefined,
+            deliveryShortcut:true,deliveryRoot:folder.uri.fsPath,
+            deliverySubject:receipt.subject,deliveryRisk:receipt.risk,
+            needsReview,
+          });
+        }
+        return [...shortcuts,...GROUPS.filter(g=>!hidden.includes(g.name) &&
+          (g.name!=='Testing'||g.actions.some(hasTesting)) &&
+          (g.name!=='Deployment'||roots.some(f=>rolloutAvailable(f.uri.fsPath)))).map(g=>({group:g.name,
           description:g.name==='Project Forge'&&single?installedVersion(single.uri.fsPath)+(stableByRoot.has(single.uri.toString())?' · stable observed '+stableByRoot.get(single.uri.toString()):''):undefined}))];
       }
-      if(node.specRoot) return [
-        {action:['openSpec','Open Spec','file'],available:true,arguments:[node.specRoot]},
-        {action:['copyExec','Copy "/exec" (+ New Chat -> Luna)','clippy'],available:true},
-      ];
+      const copilotAvailable=Boolean(resolveCopilotCommand(deps));
+      if(node.deliveryShortcut) {
+        const actions=[];
+        if(node.needsReview) {
+          if(copilotAvailable) actions.push({
+            action:['runReview','Run Independent Review (Terra)','eye'],
+            available:true,arguments:[node.deliveryRoot,node.deliverySubject],
+          });
+          actions.push({
+            action:['copyReview','Copy "/review-work-item '+node.deliverySubject+'" (+ New Chat -> Terra)','clippy'],
+            available:true,arguments:[node.deliveryRoot,node.deliverySubject],
+          });
+        }
+        actions.push({
+          action:['deliver','Deliver','git-pull-request'],
+          available:true,arguments:[node.deliveryRoot,node.deliverySubject],
+        });
+        return actions;
+      }
+      if(node.blockerRoot) {
+        const actions=[
+          {action:['openReviewArtifact','Open Blocker','file'],available:true,command:'projectForge.openReviewArtifact',
+            arguments:[{path:path.join(node.blockerRoot,node.blockerPath)}]},
+        ];
+        if(copilotAvailable) actions.push({
+          action:['runUnblock','Run Unblock (Sol)','terminal'],
+          available:true,arguments:[node.blockerRoot,node.blockerPath],
+        });
+        actions.push({
+          action:['copyUnblock','Copy "/unblock '+node.slug+'" (+ New Chat -> Sol)','clippy'],
+          available:true,arguments:[node.blockerRoot,node.blockerPath],
+        });
+        return actions;
+      }
+      if(node.specRoot) {
+        const specWorkItem=workItemFromSpec(node.specPath);
+        const actions=[
+          {action:['openSpec','Open Spec','file'],available:true,arguments:[node.specRoot,node.specPath]},
+        ];
+        if(copilotAvailable&&specWorkItem) actions.push({
+          action:['runImplement','Run Implementation (Luna)','play'],
+          available:true,arguments:[node.specRoot,node.specPath],
+        });
+        actions.push({
+          action:['copyImplementWorkItem','Copy "/implement-work-item'+
+            (specWorkItem?' '+specWorkItem:'')+'"','clippy'],
+          available:true,arguments:[node.specRoot,node.specPath],
+        });
+        return actions;
+      }
       const group=GROUPS.find(g=>g.name===node.group);
       if(!group) return [];
       if(group.name==='Testing') return group.actions.filter(hasTesting).map(id=>({
@@ -1301,49 +2451,52 @@ function activateConsole(context, vscode, deps) {
       let tasks=[],configs=[];
       if(single) {try {tasks=await getTasks();configs=launchConfigs(single);} catch {}}
       function available(id) {
-        if(id==='shipPr') return roots.some(folder=>Boolean(safeFile(folder.uri.fsPath,
+        if(LOCAL_DEPLOY_ACTIONS.has(id)) return roots.some(f=>rolloutAvailable(f.uri.fsPath));
+        if(id==='deliver') return roots.some(folder=>Boolean(safeFile(folder.uri.fsPath,
           isSource(folder.uri.fsPath)?'tools/dev/forge.py':'tools/project-forge-core/forge_cli.py')));
         if(!single) return true;
         const root=single.uri.fsPath;
-        if(id==='usageWatchStop') return Boolean(watch||watchStarting);
-        if(['usageReport','usageSetup','usageInsights','usageWatchStart'].includes(id)) return Boolean(safeFile(root,usageHelper(root)));
+        if(id==='usageFlags') return Boolean(safeFile(root,usageHelper(root)));
         if(id==='docs'||id==='learning') return documentationChoices(root,id==='learning').length>0;
         if(id==='update') return isSource(root)||installedVersion(root)!=='Installed package unknown';
         if(id==='debug') return configs.length>0;
         if(taskActions.has(id)) return matchingTasks(tasks,single,id).length>0;
         return true;
       }
-      return group.actions.map(id=>ACTIONS.find(a=>a[0]===id)).filter(Boolean).map(a=>({
+      const hasRelease=group.name==='Project Forge'&&(await Promise.all(roots.map(releaseSource))).some(Boolean);
+      return group.actions.filter(id=>id!=='platformRelease'||hasRelease)
+        .map(id=>ACTIONS.find(a=>a[0]===id)).filter(Boolean).map(a=>({
         action:a, available:available(a[0]),
       }));
     },
     getTreeItem(node) {
-      if (node.group) {
-        const item=new vscode.TreeItem(node.group,node.specRoot||node.group==='Development'?vscode.TreeItemCollapsibleState.Expanded:vscode.TreeItemCollapsibleState.Collapsed);
-        item.id='projectForge.console.group.'+node.group;
+      if(node.group) {
+        const item=new vscode.TreeItem(node.group,node.blockerRoot||node.specRoot||node.deliveryShortcut||node.group==='Development'?vscode.TreeItemCollapsibleState.Expanded:vscode.TreeItemCollapsibleState.Collapsed);
+        item.id=node.blockerRoot
+          ?'projectForge.console.blocker.'+node.blockerRoot+'|'+node.blockerPath
+          :node.specRoot
+          ?'projectForge.console.spec.'+node.specRoot+'|'+node.specPath
+          :node.deliveryShortcut
+            ?'projectForge.console.delivery.'+node.deliveryRoot+'|'+node.deliverySubject
+            :'projectForge.console.group.'+node.group;
         if(node.description) item.description=node.description;
         return item;
       }
       const [id,label,icon]=node.action;
       const item=new vscode.TreeItem(label,vscode.TreeItemCollapsibleState.None);
       item.iconPath=new vscode.ThemeIcon(icon);
-      if(node.available) item.command={command:prefix+id,title:label,...(node.arguments?{arguments:node.arguments}:{})};
+      if(node.available) item.command={command:node.command||prefix+id,title:label,...(node.arguments?{arguments:node.arguments}:{})};
       else {item.description='Unavailable';item.tooltip='No applicable declared task, helper or documentation is available in this Project.';}
-      if(id==='shipPr') item.tooltip='Runs read-only preflight only; it does not push changes or create a PR.';
+      if(id==='deliver') item.tooltip='Opens the Delivery Cockpit for streaming PR creation, live CI watch, and guarded merge/cleanup (0 AI tokens).';
       return item;
     }
   };
   context.subscriptions.push(channel,emitter,vscode.window.registerTreeDataProvider('projectForge.console',tree),
     vscode.workspace.onDidChangeWorkspaceFolders(()=>{
-      if(watch&&!allowed(watch.selection.folder)) stopWatch('Workspace changed');
-      if(watchStarting) stopWatch('Workspace changed during setup');
       updateSpecWatchers();
+      void updateReceiptWatchers();
       refresh();
-    }),vscode.workspace.onDidChangeConfiguration(()=>{
-      if(watch&&(!allowed(watch.selection.folder)||JSON.stringify(usageNativeState(vscode,watch.selection.folder))!==watch.selection.native))
-        stopWatch('Trust or native settings changed');
-      refresh();
-    }),
+    }),vscode.workspace.onDidChangeConfiguration(()=>refresh()),
     vscode.commands.registerCommand(prefix+'refresh',refresh),
     vscode.commands.registerCommand(prefix+'configureGroups',()=>configureGroups()),
     vscode.commands.registerCommand(prefix+'restoreGroups',()=>configureGroups(true)),
@@ -1351,13 +2504,25 @@ function activateConsole(context, vscode, deps) {
       try {await openWorkflow(rootPath);}
       catch(error) {await refuse(error instanceof Error&&!error.code?error.message:'Workflow guide unavailable');}
     }),
-    vscode.commands.registerCommand(prefix+'openSpec',async rootPath=>{
-      try {await openSpec(rootPath);}
+    vscode.commands.registerCommand(prefix+'openSpec',async (rootPath,relative)=>{
+      try {await openSpec(rootPath,relative);}
       catch(error) {await refuse(error instanceof Error&&!error.code?error.message:'Workspace spec unavailable');}
     }),
-    vscode.commands.registerCommand(prefix+'copyExec',async ()=>{
-      try {await copyExec();}
+    vscode.commands.registerCommand(prefix+'copyImplementWorkItem',async (rootPath,relative)=>{
+      try {await copyImplementWorkItem(rootPath,relative);}
       catch {await refuse('Clipboard unavailable; no AI was invoked.');}
+    }),
+    vscode.commands.registerCommand(prefix+'copyUnblock',async (rootPath,relative)=>{
+      try {await copyUnblock(rootPath,relative);}
+      catch(error) {await refuse(error instanceof Error&&!error.code?error.message:'Blocker or clipboard unavailable; no AI was invoked.');}
+    }),
+    vscode.commands.registerCommand(prefix+'runImplement',async (rootPath,relative)=>{
+      try {await runImplement(rootPath,relative);}
+      catch(error) {await refuse(error instanceof Error&&!error.code?error.message:'Unable to launch Copilot CLI implementation');}
+    }),
+    vscode.commands.registerCommand(prefix+'runUnblock',async (rootPath,relative)=>{
+      try {await runUnblock(rootPath,relative);}
+      catch(error) {await refuse(error instanceof Error&&!error.code?error.message:'Unable to launch Copilot CLI unblock');}
     }),
     vscode.commands.registerCommand(prefix+'open',async () => {
       if (vscode.workspace.isTrusted !== true || !folders().length) {
@@ -1367,7 +2532,22 @@ function activateConsole(context, vscode, deps) {
       try { await vscode.commands.executeCommand('projectForge.console.focus'); }
       catch { await refuse('Developer Commands view unavailable; inspect extension activation'); }
     }));
-  for (const [id] of ACTIONS) context.subscriptions.push(vscode.commands.registerCommand(prefix+id,()=>dispatch(id)));
+  const customShortcutCommands=new Set(['runImplement','runUnblock']);
+  for (const [id] of ACTIONS) {
+    if(customShortcutCommands.has(id)) continue;
+    const handler=id==='deliver'||id==='copyReview'||id==='runReview'
+      ?(rootPath,subject)=>dispatch(id,rootPath,subject)
+      :()=>dispatch(id);
+    context.subscriptions.push(vscode.commands.registerCommand(prefix+id,handler));
+  }
 }
 
-module.exports={activateConsole,watchDecision,usageNativeState,matchingTasks,pullLatest,runTask,hiddenGroups,documentationChoices,installedVersion,toolCompatibility,stableEvidence,compareVersions,observedConsoleActivation};
+module.exports={
+  activateConsole,matchingTasks,pullLatest,runTask,hiddenGroups,documentationChoices,
+  installedVersion,toolCompatibility,stableEvidence,compareVersions,observedConsoleActivation,
+  coreBaselineStatus,chooseSpecPath,workItemFromSpec,workItemFromBranch,workItemLabel,
+  repositoryFromOrigin,validDeliveryReceipt,localDeliveryReceipt,localReviewState,
+  workspaceSpecs,rolloutConfirmation,releaseGateUrl,isSourceOrigin,
+  resolveCopilotCommand,createEventParser,computeDeliverySteps,
+  sanitizeDeliveryViewReport,openDeliveryCockpit,
+};

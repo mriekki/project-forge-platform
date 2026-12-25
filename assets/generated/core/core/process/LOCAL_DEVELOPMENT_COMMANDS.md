@@ -20,7 +20,7 @@ Do not create a parallel tracker or infer completion from a branch, commit, or m
 
 ## Review and merge
 
-Use risk-appropriate review and the declared project checks. LIGHT/STANDARD may combine exact-PR acceptance and merge after scoped preparation, self-review, and green CI when policy permits. ELEVATED requires explicit plan approval, fresh-context `/review`, and pre-PR acceptance. Every merge is a separate explicit decision against the exact head and current base. Merge does not authorize release or Production.
+Use risk-appropriate review and the declared project checks. LIGHT/STANDARD may combine exact-PR acceptance and merge after scoped preparation, self-review, and green CI when policy permits. ELEVATED requires explicit plan approval, fresh-context `/review-work-item`, and pre-PR acceptance. Every merge is a separate explicit decision against the exact head and current base. Merge does not authorize release or Production.
 
 ## Local terminal prompts
 

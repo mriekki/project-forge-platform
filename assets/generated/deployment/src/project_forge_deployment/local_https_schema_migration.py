@@ -4,6 +4,10 @@ This internal contract is intentionally not a CLI entry point. Application
 schema digests are opaque to Deployment; Auth's enrolled policy binding,
 version, and runtime configuration remain unchanged.
 """
+# High-coupling enrolled schema-migration boundary; isolate edits.
+# Budget for P0 Deployment CI.
+# Keep changes minimal; avoid speculative local-only ceremony.
+
 from __future__ import annotations
 
 import hashlib
@@ -130,7 +134,11 @@ def command_access(command: str) -> dict[str, bool]:
 # The inspection runs only on the already pinned volume-preparation image.
 # No Project-controlled shell/argv/environment. The fixed script emits only
 # digests, never database rows, keys, control files or provider material.
-INSPECTIONS = {"schema-inspect-empty": "empty", "schema-inspect-complete": "complete"}
+INSPECTIONS = {
+    "schema-inspect-empty": "empty",
+    "schema-inspect-complete": "complete",
+    "schema-inspect-protected": "protected",
+}
 _INSPECT = r"""
 set -eu
 umask 077
@@ -158,6 +166,10 @@ record_dir() {
 } > /tmp/protected-inventory
 protected="$(sha256sum /tmp/protected-inventory)"
 printf 'PROTECTED=%s\n' "${protected%% *}"
+if [ "$mode" = protected ]; then
+    printf 'BACKUP=empty\n'
+    exit 0
+fi
 test -d /auth-backup && test ! -L /auth-backup || exit 3
 count=0
 backup=
@@ -302,31 +314,7 @@ def apply_under_lock(
     auth._safe_state_write(spec, state)
 
     if capability["successorImage"] != capability["image"]:
-        # Verify the exact prior runtime again before replacing only its
-        # stopped container; retain both images and all persistent volumes.
-        auth._verify_enrolled_custody(docker, spec, state, running=False, backup=backup)
-        record["phase"] = "container-replacement-intent"
-        auth._safe_state_write(spec, state)
-        auth._maintenance_run(docker, ["rm", cid])
-        if auth._maintenance_inspect(docker, "container", cid) is not None:
-            raise DeploymentKitError("Exact prior stopped container removal could not be verified.")
-        state["resourceIds"].pop("appContainer")
-        state["appImage"] = successor["image"]
-        state["specSha256"] = successor["specSha256"]
-        state["persistence"]["imageId"] = successor["image"]
-        state["enrollmentRuntimeScope"] = auth._enrollment_runtime_scope(successor)
-        state.pop("custodyFingerprint", None)
-        state.pop("custodyStoppedWindow", None)
-        state["custodyCreated"] = True
-        record["phase"] = "successor-create-intent"
-        auth._safe_state_write(spec, state)
-        app = auth._create_enrollment_app(docker, successor, state)
-        cid = app["Id"]
-        if app["State"].get("Status") != "created" or app["State"].get("Running") is not False:
-            raise DeploymentKitError("The successor was not admitted without execution.")
-        state["custodyStoppedWindow"] = [app["State"].get("StartedAt"), app["State"].get("FinishedAt")]
-        record["successorContainerId"] = cid
-        auth._safe_state_write(spec, state)
+        cid = auth._replace_stopped_enrollment_app(docker, spec, state, successor, record, backup=backup)
     # Creating the successor does not execute application code. Recheck
     # protected contents and the exact stopped inventory before releasing hold.
     allowed = {cid: auth._enrollment_access("serve")}

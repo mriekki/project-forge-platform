@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import argparse
+from datetime import datetime, timezone
 import difflib
+import fnmatch
 import hashlib
+import importlib.util
 import json
 import os
 import platform
@@ -16,8 +19,11 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.parse
-from pathlib import Path
+import uuid
+from pathlib import Path, PurePosixPath
+from typing import NoReturn
 
 SOURCE_ROOT = Path(__file__).resolve().parents[2]
 REGISTRY_RELATIVE = ".github/ai-model-tiers.json"
@@ -30,12 +36,48 @@ SECRET_PATTERNS = (
     ("OpenAI-style API key", re.compile(r"sk-[A-Za-z0-9]{20,}")),
 )
 SHA_RE = re.compile(r"[0-9a-f]{40}\Z")
+SHA256_RE = re.compile(r"[0-9a-f]{64}\Z")
 VERSION_RE = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+\Z")
-WORK_ITEM_RE = re.compile(r"(?:FB|EN)-[A-Za-z0-9][A-Za-z0-9-]*\Z", re.I)
+WORK_ITEM_PATTERN = r"(?:FB|EN)-[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*"
+WORK_ITEM_RE = re.compile(WORK_ITEM_PATTERN + r"\Z", re.I)
+RULESET_RULE_TYPES = {
+    "branch_name_pattern", "code_quality", "commit_author_email_pattern",
+    "commit_message_pattern", "committer_email_pattern", "copilot_code_review",
+    "creation", "deletion", "file_path_restriction", "max_file_path_length",
+    "max_file_size", "merge_queue", "non_fast_forward", "pull_request",
+    "required_code_scanning", "required_deployments", "required_linear_history",
+    "required_signatures", "required_status_checks", "update", "workflows",
+}
 
 
 def fail(message: str) -> None:
     raise ValueError(message)
+
+
+class DocImpactError(ValueError):
+    def __init__(self, code: str, message: str, **details) -> None:
+        super().__init__(message)
+        self.payload = {"code": code, "message": message, **details}
+
+
+class ActiveBlockerError(ValueError):
+    def __init__(self, blockers: dict[str, str]) -> None:
+        paths = ", ".join(f".project-forge/{name}" for name in blockers.values())
+        message = ("Resolve the active blocker before shipping: " if len(blockers) == 1 else
+                   "Multiple blockers match this work item; resolve the ambiguity before shipping: ")
+        super().__init__(message + paths)
+        self.payload = {
+            "code": "ACTIVE_BLOCKER_PRESENT",
+            "message": str(self),
+            "nextSteps": [
+                f"Open + New Chat -> Sol (gpt-6.2-sol) and paste: /unblock {slug}"
+                for slug in blockers
+            ],
+        }
+
+
+class MissingSpecEvidenceError(ValueError):
+    pass
 
 
 def run(argv: list[str], root: Path, *, timeout: float = 30,
@@ -73,11 +115,12 @@ def sha256_file(path: Path) -> str:
 
 
 def registry_path(root: Path) -> Path:
-    distributed = root / REGISTRY_RELATIVE
-    if distributed.is_symlink():
-        fail("Model-routing registry symlink refused")
-    if distributed.is_file() and not distributed.is_symlink():
-        return distributed
+    for rel in (REGISTRY_RELATIVE, "config/ai-model-tiers.json"):
+        candidate = root / rel
+        if candidate.is_symlink():
+            fail("Model-routing registry symlink refused")
+        if candidate.is_file() and not candidate.is_symlink():
+            return candidate
     source = SOURCE_ROOT / "core/config/ai-model-tiers.json"
     if source.is_file() and not source.is_symlink():
         return source
@@ -555,39 +598,6 @@ def setup(root: Path, *, apply: bool = False) -> dict:
             "modelRouting": models}
 
 
-def session_warning(root: Path) -> dict:
-    database = Path.home() / ".copilot/session-store.db"
-    if not database.is_file():
-        return {"status": "unavailable"}
-    try:
-        connection = sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True, timeout=0.05)
-        try:
-            connection.execute("PRAGMA query_only=ON")
-            tables = {row[0] for row in connection.execute(
-                "SELECT name FROM sqlite_master WHERE type='table'"
-            )}
-            if "assistant_usage_events" not in tables or "sessions" not in tables:
-                return {"status": "unavailable"}
-            values = connection.execute(
-                "SELECT MAX(e.input_tokens), COUNT(*) FROM assistant_usage_events e "
-                "JOIN sessions s ON s.id=e.session_id WHERE s.cwd=?",
-                (str(root.resolve()),),
-            ).fetchone()
-        finally:
-            connection.close()
-    except (OSError, sqlite3.Error):
-        return {"status": "unavailable"}
-    maximum, turns = int(values[0] or 0), int(values[1] or 0)
-    warning = maximum > 90000 or turns > 25
-    return {
-        "status": "warn" if warning else "ok",
-        "scope": "workspace-aggregate",
-        "maxInputTokensPerCall": maximum,
-        "observedTurns": turns,
-        "thresholds": {"maxInputTokensPerCall": 90000, "maxHeavyModelTurns": 25},
-    }
-
-
 def git_state(root: Path) -> dict:
     top = Path(git(root, "rev-parse", "--show-toplevel")).resolve()
     if top != root.resolve():
@@ -659,49 +669,254 @@ def local_work_items(root: Path, identifier: str) -> list[dict]:
     return found
 
 
+_NON_IDENTITY_SECTION_HEADING_RE = re.compile(
+    r"^#+\s*(?:Dependencies|Out\s+of\s+Scope|Non-scope|Related(?:\s+Work)?|See\s+Also)\b",
+    re.I,
+)
+_NON_IDENTITY_LINE_RE = re.compile(
+    r"^\s*(?:[-*]\s*)?(?:depends\s+on|dependency|dependencies|blocked\s+by|blocks|"
+    r"related\s+to|see\s+also|prerequisite(?:s)?|after|requires)\b",
+    re.I,
+)
+
+
+def _extract_identity_link_body(body: str) -> str:
+    kept: list[str] = []
+    skip_section = False
+    for line in body.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("#"):
+            skip_section = bool(_NON_IDENTITY_SECTION_HEADING_RE.match(stripped))
+            continue
+        if skip_section or _NON_IDENTITY_LINE_RE.match(stripped):
+            continue
+        kept.append(line)
+    return "\n".join(kept)
+
+
 def verified_spec_link(body: str, repo: str, identifier: str, root: Path) -> bool:
+    resolved_root = root.resolve()
     for raw_url in re.findall(r"https?://github\.com/[^\s)>]+", body or ""):
         url = urllib.parse.urlparse(raw_url.rstrip(".,;"))
         parts = url.path.strip("/").split("/")
-        if len(parts) < 5 or "/".join(parts[:2]).lower() != repo.lower():
+        if (url.netloc.lower() != "github.com" or url.query or url.fragment
+                or len(parts) < 5 or "/".join(parts[:2]).lower() != repo.lower()):
             continue
         if parts[2] != "blob":
             continue
         relative = "/".join(parts[4:])
         if relative.startswith("docs/work-items/"):
-            candidate = root / relative
-            parts = relative.split("/")
-            if (len(parts) == 4
-                    and re.match(rf"^{re.escape(identifier)}(?:-|$)", parts[2], re.I)
-                    and candidate.is_file()
-                    and candidate.name in {"brief.md", "README.md"}):
+            rel_parts = relative.split("/")
+            if (len(rel_parts) != 4
+                    or not re.match(rf"^{re.escape(identifier)}(?:-|$)", rel_parts[2], re.I)
+                    or rel_parts[3] not in {"brief.md", "README.md"}):
+                continue
+            try:
+                safe_rel = safe_relative(relative)
+                candidate = resolved_root / safe_rel
+                refuse_symlink_components(resolved_root, candidate)
+            except ValueError:
+                continue
+            if candidate.is_file() and candidate.resolve().is_relative_to(resolved_root):
                 return True
     return False
 
 
+def has_explicit_issue_association(
+    root: Path, repo: str, issue: dict, identifier: str,
+) -> bool:
+    if not WORK_ITEM_RE.fullmatch(identifier):
+        return False
+    target = identifier.upper()
+    body = issue.get("body")
+    title = issue.get("title")
+    if (body is not None and not isinstance(body, str)) or (
+        title is not None and not isinstance(title, str)
+    ):
+        return False
+    body_text = body or ""
+    title_text = title or ""
+    raw_markers = [
+        match.group(1).strip()
+        for match in re.finditer(
+            r"<!--\s*project-forge-work-item:\s*(.*?)\s*-->", body_text, re.I,
+        )
+    ]
+    if any(not WORK_ITEM_RE.fullmatch(token) for token in raw_markers):
+        return False
+    marker_ids = {token.upper() for token in raw_markers}
+    if len(marker_ids) > 1 or (marker_ids and marker_ids != {target}):
+        return False
+    prefix = re.match(rf"^\s*\[({WORK_ITEM_PATTERN})\](?:\s|$)", title_text, re.I)
+    if prefix and prefix.group(1).upper() != target:
+        return False
+    identity_body = _extract_identity_link_body(body_text)
+    has_verified_link = False
+    for raw_url in re.findall(r"https?://github\.com/[^\s)>]+", identity_body, re.I):
+        parsed = urllib.parse.urlparse(raw_url.rstrip(".,;"))
+        parts = parsed.path.strip("/").split("/")
+        if (parsed.netloc.lower() != "github.com" or len(parts) < 5
+                or "/".join(parts[:2]).lower() != repo.lower()
+                or parts[2] != "blob"):
+            continue
+        relative = "/".join(parts[4:])
+        spec_match = re.fullmatch(
+            r"\.project-forge/spec-([A-Za-z0-9]+(?:-[A-Za-z0-9]+)*)\.md",
+            relative,
+            re.I,
+        )
+        if spec_match:
+            if spec_match.group(1).lower() not in {target.lower(), str(issue.get("number"))}:
+                return False
+            continue
+        rel_parts = relative.split("/")
+        if (len(rel_parts) == 4 and rel_parts[0] == "docs"
+                and rel_parts[1] == "work-items"
+                and rel_parts[3] in {"brief.md", "README.md"}):
+            if not re.match(rf"^{re.escape(target)}(?:-|$)", rel_parts[2], re.I):
+                return False
+            if verified_spec_link(raw_url, repo, target, root):
+                has_verified_link = True
+    return bool(marker_ids == {target} or has_verified_link)
+
+
 def matching_issues(root: Path, identifier: str | None,
-                    issue_number: int | None, *, open_only: bool = False) -> list[dict]:
+                    issue_number: int | None, *, open_only: bool = False,
+                    strict: bool = False) -> list[dict]:
     repo = origin_repository(root)
-    if not repo or shutil.which("gh") is None:
+    if not repo or not GITHUB_REPO_RE.fullmatch(repo) or shutil.which("gh") is None:
+        if strict:
+            fail("GitHub Issue lookup is unavailable")
         return []
-    state = "open" if open_only else "all"
-    result = run(
-        ["gh", "issue", "list", "--repo", repo, "--state", state,
-         "--json", "number,title,body,state,url", "--limit", "1000"],
-        root, timeout=30, check=False,
-    )
-    if result.returncode:
+    if identifier is None and issue_number is None:
         return []
-    try:
-        issues = json.loads(result.stdout)
-    except json.JSONDecodeError:
+    owner, name = repo.split("/", 1)
+    if identifier is None:
+        if type(issue_number) is not int or issue_number < 1:
+            if strict:
+                fail("GitHub Issue lookup is incomplete or invalid")
+            return []
+        query = (
+            "query IssueByNumber($owner: String!, $name: String!, $number: Int!) { "
+            "repository(owner: $owner, name: $name) { "
+            "issue(number: $number) { number title body state url } } }"
+        )
+        result = run(
+            ["gh", "api", "graphql", "--hostname", "github.com",
+             "-f", "query=" + query, "-F", "owner=" + owner,
+             "-F", "name=" + name, "-F", "number=" + str(issue_number)],
+            root, timeout=30, check=False,
+        )
+        payload = None
+        if (result.stdout or "").strip():
+            try:
+                payload = json.loads(result.stdout)
+            except json.JSONDecodeError as exc:
+                if strict and not result.returncode:
+                    raise ValueError("GitHub Issue lookup returned invalid data") from exc
+                payload = None
+        if isinstance(payload, dict):
+            data = payload.get("data")
+            repository = data.get("repository") if isinstance(data, dict) else None
+            errors = payload.get("errors")
+            if (isinstance(repository, dict) and repository.get("issue") is None
+                    and isinstance(errors, list) and errors
+                    and all(
+                        isinstance(err, dict)
+                        and err.get("type") == "NOT_FOUND"
+                        and err.get("path") == ["repository", "issue"]
+                        for err in errors
+                    )):
+                return []
+            if not result.returncode and not errors and isinstance(repository, dict):
+                issue = repository.get("issue")
+                if issue is None:
+                    return []
+                if (not isinstance(issue, dict)
+                        or issue.get("number") != issue_number
+                        or issue.get("state") not in {"OPEN", "CLOSED", "open", "closed"}
+                        or not isinstance(issue.get("url"), str)):
+                    if strict:
+                        fail("GitHub Issue lookup is incomplete or invalid")
+                    return []
+                if open_only and issue.get("state") not in {"OPEN", "open"}:
+                    return []
+                return [issue]
+        if strict:
+            fail("GitHub Issue lookup failed")
         return []
+
+    states_literal = "[OPEN]" if open_only else "[OPEN, CLOSED]"
+    issues: list[dict] = []
+    cursor: str | None = None
+    seen_cursors: set[str] = set()
+    for _ in range(10000):
+        cursor_var = ", $cursor: String!" if cursor is not None else ""
+        after_arg = ", after: $cursor" if cursor is not None else ""
+        query = (
+            "query IssuesPage($owner: String!, $name: String!" + cursor_var + ") { "
+            "repository(owner: $owner, name: $name) { "
+            "issues(first: 100, states: " + states_literal + after_arg + ") { "
+            "nodes { number title body state url } "
+            "pageInfo { hasNextPage endCursor } } } }"
+        )
+        argv = [
+            "gh", "api", "graphql", "--hostname", "github.com",
+            "-f", "query=" + query, "-F", "owner=" + owner, "-F", "name=" + name,
+        ]
+        if cursor is not None:
+            argv.extend(["-F", "cursor=" + cursor])
+        result = run(argv, root, timeout=30, check=False)
+        if result.returncode:
+            if strict:
+                fail("GitHub Issue lookup failed")
+            return []
+        try:
+            payload = json.loads(result.stdout)
+        except json.JSONDecodeError as exc:
+            if strict:
+                raise ValueError("GitHub Issue lookup returned invalid data") from exc
+            return []
+        if not isinstance(payload, dict) or payload.get("errors"):
+            if strict:
+                fail("GitHub Issue lookup failed")
+            return []
+        data = payload.get("data")
+        repository = data.get("repository") if isinstance(data, dict) else None
+        connection = repository.get("issues") if isinstance(repository, dict) else None
+        nodes = connection.get("nodes") if isinstance(connection, dict) else None
+        page_info = connection.get("pageInfo") if isinstance(connection, dict) else None
+        if (not isinstance(nodes, list) or not isinstance(page_info, dict)
+                or type(page_info.get("hasNextPage")) is not bool
+                or any(
+                    not isinstance(item, dict)
+                    or type(item.get("number")) is not int
+                    or item["number"] < 1
+                    for item in nodes
+                )):
+            if strict:
+                fail("GitHub Issue lookup is incomplete or invalid")
+            return []
+        issues.extend(nodes)
+        if not page_info["hasNextPage"]:
+            break
+        next_cursor = page_info.get("endCursor")
+        if (not isinstance(next_cursor, str) or not next_cursor
+                or next_cursor in seen_cursors):
+            if strict:
+                fail("GitHub Issue lookup pagination did not advance")
+            return []
+        seen_cursors.add(next_cursor)
+        cursor = next_cursor
+    else:
+        if strict:
+            fail("GitHub Issue lookup pagination exceeded its safety limit")
+        return []
+
     matches = []
-    for issue in issues if isinstance(issues, list) else []:
+    for issue in issues:
         if issue_number is not None and issue.get("number") == issue_number:
             matches.append(issue)
-            continue
-        if identifier is None:
             continue
         body = issue.get("body") or ""
         marker = bool(re.search(
@@ -710,7 +925,7 @@ def matching_issues(root: Path, identifier: str | None,
         ))
         title_prefix = bool(re.match(r"^\[" + re.escape(identifier) + r"\](?:\s|$)",
                                      issue.get("title") or "", re.I))
-        link = verified_spec_link(body, repo, identifier, root)
+        link = verified_spec_link(_extract_identity_link_body(body), repo, identifier, root)
         if marker or title_prefix or link:
             matches.append(issue)
     return matches
@@ -719,12 +934,46 @@ def matching_issues(root: Path, identifier: str | None,
 def declared_commands(root: Path) -> list[dict]:
     commands = []
     for script in ("scripts/local.py", "scripts/project.py"):
-        if (root / script).is_file():
+        script_path = root / script
+        if script_path.is_symlink():
+            fail("Declared command script symlink refused: " + script)
+        if script_path.is_file():
             for action in ("build", "test"):
                 commands.append({"source": script, "kind": action,
                                  "argv": [sys.executable, script, action]})
+            try:
+                script_text = script_path.read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError):
+                script_text = ""
+            if re.search(r"""['"]dev-loopback['"]""", script_text):
+                commands.append({"source": script, "kind": "loopback",
+                                 "argv": [sys.executable, script, "dev-loopback"]})
+    for pkg_rel in ("tests/browser/package.json", "web/app/package.json",
+                    "web/package.json", "package.json"):
+        pkg_path = root / pkg_rel
+        if pkg_path.is_symlink():
+            fail("Declared package manifest symlink refused: " + pkg_rel)
+        if not pkg_path.is_file():
+            continue
+        try:
+            pkg_data = json.loads(pkg_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            continue
+        scripts_map = pkg_data.get("scripts") if isinstance(pkg_data, dict) else None
+        if not isinstance(scripts_map, dict):
+            continue
+        parent = Path(pkg_rel).parent.as_posix()
+        prefix_args = ["--prefix", parent] if parent != "." else []
+        for script_name in ("test:browser", "test:e2e", "e2e"):
+            if isinstance(scripts_map.get(script_name), str) and scripts_map[script_name].strip():
+                commands.append({
+                    "source": pkg_rel, "kind": "browser",
+                    "argv": ["npm", "run", script_name, *prefix_args],
+                })
     task_path = root / ".vscode/tasks.json"
-    if task_path.is_file() and not task_path.is_symlink():
+    if task_path.is_symlink():
+        fail("Declared tasks configuration symlink refused: .vscode/tasks.json")
+    if task_path.is_file():
         try:
             data = parse_jsonc(task_path.read_text(encoding="utf-8"))["value"]
         except (OSError, ValueError):
@@ -735,22 +984,50 @@ def declared_commands(root: Path) -> list[dict]:
             group = task.get("group")
             group_name = group.get("kind") if isinstance(group, dict) else group
             label = str(task.get("label", ""))
-            kind = "test" if group_name == "test" or "test" in label.lower() else (
-                "build" if group_name == "build" or "build" in label.lower() else None
-            )
+            lowered = label.lower()
+            raw_args = task.get("args", [])
+            args_text = " ".join(str(item) for item in raw_args) if isinstance(raw_args, list) else ""
+            combined = f"{lowered} {args_text.lower()}"
+            if "dev-loopback" in combined and group_name != "build" and "build" not in lowered and task.get("command"):
+                kind = "loopback"
+            elif any(token in combined for token in ("playwright", "test:browser", "test:e2e")):
+                kind = "browser"
+            elif group_name == "test" or "test" in lowered:
+                kind = "test"
+            elif group_name == "build" or "build" in lowered:
+                kind = "build"
+            else:
+                kind = None
             if kind:
                 commands.append({"source": ".vscode/tasks.json", "kind": kind,
                                  "label": label, "command": task.get("command"),
-                                 "args": task.get("args", [])})
+                                 "args": raw_args if isinstance(raw_args, list) else []})
     return commands
 
 
 def baseline_checks(root: Path) -> list[dict]:
     checks = []
-    for relative in (
-        "tools/project-forge-package/check-managed-baselines.py",
-        "tools/project-forge-core/check-core-baseline.py",
-    ):
+    managed_relative = "tools/project-forge-package/check-managed-baselines.py"
+    core_relative = "tools/project-forge-core/check-core-baseline.py"
+    managed_helper = root / managed_relative
+    baseline = root / "CORE_BASELINE.json"
+    skip_legacy_core = False
+    if managed_helper.is_file() and not managed_helper.is_symlink() and baseline.is_file() and not baseline.is_symlink():
+        try:
+            data = json.loads(baseline.read_text(encoding="utf-8"))
+            schema_version = data.get("schemaVersion") if isinstance(data, dict) else None
+            skip_legacy_core = (
+                isinstance(schema_version, int) and not isinstance(schema_version, bool)
+                and schema_version >= 2
+            )
+        except (OSError, ValueError):
+            pass
+    relatives = [managed_relative]
+    if not skip_legacy_core:
+        relatives.append(core_relative)
+    for relative in relatives:
+        root = root.resolve()
+        relative = safe_relative(relative)
         path = root / relative
         if path.is_symlink():
             fail("Managed-baseline helper symlink refused: " + relative)
@@ -764,18 +1041,2142 @@ def baseline_checks(root: Path) -> list[dict]:
     return checks
 
 
-def spec_status(root: Path, relative: str) -> dict:
+def is_spec_filename(name: str) -> bool:
+    return re.fullmatch(
+        r"spec(?:\.md|[-_][a-z0-9][a-z0-9_-]*\.md|\.?[0-9]+\.md)",
+        name,
+        re.IGNORECASE | re.ASCII,
+    ) is not None
+
+
+def active_spec_paths(root: Path) -> list[str]:
+    directory = root / ".project-forge"
+    if directory.is_symlink():
+        fail("Spec directory symlink refused")
+    if not directory.is_dir():
+        return []
+    paths = []
+    for path in directory.iterdir():
+        if not is_spec_filename(path.name):
+            continue
+        if path.is_symlink() or not path.is_file():
+            fail("Spec must be a regular file: " + path.name)
+        relative = safe_relative(path.relative_to(root).as_posix())
+        if not path.resolve().is_relative_to(root.resolve()):
+            fail("Spec must be contained in the selected workspace")
+        paths.append(relative)
+    return sorted(paths)
+
+
+def refuse_symlink_components(root: Path, path: Path) -> None:
+    try:
+        relative = path.relative_to(root)
+    except ValueError:
+        fail("Path must be inside the selected workspace")
+    current = root
+    for part in relative.parts:
+        current = current / part
+        if current.is_symlink():
+            fail("Workspace path symlink refused")
+
+
+def spec_slug(value: str) -> str:
+    identifier, number = normalize_work_item(value)
+    return str(number) if number is not None else identifier.lower()
+
+
+def spec_path_for_slug(active: list[str], slug: str) -> str | None:
+    expected = f".project-forge/spec-{slug}.md".casefold()
+    matches = [path for path in active if path.casefold() == expected]
+    if len(matches) > 1:
+        fail(f"Multiple active specs match work-item selector {slug}")
+    return matches[0] if matches else None
+
+
+def verified_issue_spec_claims(issue: dict, repo: str | None) -> tuple[str | None, str | None] | None:
+    body = issue.get("body") or ""
+    claimed = {
+        value.upper()
+        for value in re.findall(
+            rf"<!--\s*project-forge-work-item:\s*({WORK_ITEM_PATTERN})\s*-->",
+            body, re.I,
+        )
+    }
+    prefix = re.match(rf"^\s*\[({WORK_ITEM_PATTERN})\](?:\s|$)",
+                      issue.get("title") or "", re.I)
+    if prefix:
+        claimed.add(prefix.group(1).upper())
+    linked_slugs = set()
+    if repo:
+        for raw_url in re.findall(r"https?://github\.com/[^\s)>]+", body, re.I):
+            parsed = urllib.parse.urlparse(raw_url.rstrip(".,;"))
+            parts = parsed.path.strip("/").split("/")
+            if (parsed.netloc.lower() != "github.com" or len(parts) < 5
+                    or "/".join(parts[:2]).lower() != repo.lower()
+                    or parts[2] != "blob"):
+                continue
+            relative = "/".join(parts[4:])
+            match = re.fullmatch(
+                r"\.project-forge/spec-([A-Za-z0-9]+(?:-[A-Za-z0-9]+)*)\.md",
+                relative,
+                re.I,
+            )
+            if match:
+                linked_slugs.add(match.group(1).lower())
+    if len(claimed) > 1 or len(linked_slugs) > 1:
+        return None
+    named = next(iter(claimed)).lower() if claimed else None
+    linked = next(iter(linked_slugs), None)
+    if named and linked and linked not in {named, str(issue.get("number"))}:
+        return None
+    return named, linked
+
+
+def verified_spec_aliases(issue: dict, repo: str | None,
+                          active: set[str]) -> set[str]:
+    claims = verified_issue_spec_claims(issue, repo)
+    if claims is None:
+        return set()
+    named, linked = claims
+    slug = linked or named
+    return ({slug} if slug and f".project-forge/spec-{slug}.md"
+            in {path.casefold() for path in active} else set())
+
+
+def select_spec(root: Path, selector: str | None = None,
+                explicit_path: str | None = None) -> tuple[str | None, list[str]]:
+    root = root.resolve()
+    active = active_spec_paths(root)
+    active_set = set(active)
+    selected = None
+    if explicit_path is not None:
+        relative = safe_relative(explicit_path)
+        if relative.startswith(".project-forge/archive/"):
+            fail("Archived specs cannot be selected")
+        path = root / relative
+        refuse_symlink_components(root, path)
+        if not path.is_file() or not path.resolve().is_relative_to(root):
+            fail("Spec must be a contained regular file")
+        return relative, active
+    if selector is not None:
+        requested = spec_slug(selector)
+        direct = spec_path_for_slug(active, requested)
+        if direct is not None:
+            return direct, active
+        identifier, issue_number = normalize_work_item(selector)
+        issues = matching_issues(root, identifier, issue_number)
+        if len(issues) == 1:
+            aliases = verified_spec_aliases(issues[0], origin_repository(root), active_set)
+            if len(aliases) == 1:
+                selected = spec_path_for_slug(active, next(iter(aliases)))
+    if selected is None and len(active) == 1 and (
+        selector is None or Path(active[0]).name.casefold() == "spec.md"
+    ):
+        selected = active[0]
+    return selected, active
+
+
+def require_no_active_blocker(root: Path, selector: str | None) -> None:
+    directory = root / ".project-forge"
+    refuse_symlink_components(root, directory)
+    if not directory.is_dir():
+        return
+    blockers = {}
+    for path in sorted(directory.iterdir()):
+        match = re.fullmatch(r"blocker-([a-z0-9]+(?:-[a-z0-9]+)*)\.md", path.name.casefold())
+        if match:
+            blockers[match[1]] = path.name
+    if not blockers:
+        return
+    if selector is not None:
+        slugs = {spec_slug(selector)}
+    else:
+        branch = git(root, "branch", "--show-current")
+        legacy = work_item_from_branch(branch)
+        slugs = {legacy} if legacy else set()
+        if branch.startswith("work/") and WORK_ITEM_RE.fullmatch(branch[5:]):
+            slugs.add(spec_slug(branch[5:]))
+    matches = {slug: name for slug, name in blockers.items() if slug in slugs}
+    if matches:
+        raise ActiveBlockerError(matches)
+    for slug in sorted(slugs):
+        if not (re.fullmatch(r"[1-9][0-9]*", slug) or WORK_ITEM_RE.fullmatch(slug)):
+            continue
+        identifier, number = normalize_work_item(slug)
+        issues = matching_issues(root, identifier, number)
+        if issues:
+            repo = origin_repository(root)
+            for issue in issues:
+                claims = verified_issue_spec_claims(issue, repo)
+                issue_number = issue.get("number")
+                if claims is not None and type(issue_number) is int and issue_number > 0:
+                    named, linked = claims
+                    for alias in (str(issue_number), named, linked):
+                        if alias in blockers:
+                            matches[alias] = blockers[alias]
+    if matches:
+        raise ActiveBlockerError(matches)
+
+
+def refuse_local_handoff_paths(paths) -> None:
+    if any(re.fullmatch(r"\.project-forge/blocker[^/]*\.md", path, re.I) for path in paths):
+        fail("Blocker artifacts cannot be included in delivery")
+    if any(re.fullmatch(r"\.project-forge/review-[^/]+\.md", path, re.I) for path in paths):
+        fail("Review artifacts cannot be included in delivery")
+
+
+MAX_SPEC_LINES = 120
+
+
+def spec_status(root: Path, relative: str | None,
+                max_lines: int = MAX_SPEC_LINES) -> dict:
+    if relative is None:
+        return {"exists": False, "path": None, "lineCount": 0,
+                "maxLines": max_lines, "withinLimit": False, "sha256": None}
+    root = root.resolve()
+    relative = safe_relative(relative)
     path = root / relative
+    refuse_symlink_components(root, path)
     if not path.exists():
         return {"exists": False, "path": relative, "lineCount": 0,
-                "maxLines": 80, "withinLimit": False}
-    if path.is_symlink() or not path.is_file() or not path.resolve().is_relative_to(root.resolve()):
+                "maxLines": max_lines, "withinLimit": False, "sha256": None}
+    if not path.is_file() or not path.resolve().is_relative_to(root.resolve()):
         fail("Spec must be a regular repository file")
-    content = path.read_text(encoding="utf-8")
-    count = len(content.splitlines())
+    content = path.read_bytes()
+    text = content.decode("utf-8")
+    count = len(text.splitlines())
     return {"exists": True, "path": relative, "lineCount": count,
-            "maxLines": 80, "withinLimit": count <= 80,
-            "sha256": sha256(content.encode("utf-8"))}
+            "maxLines": max_lines, "withinLimit": count <= max_lines,
+            "sha256": sha256(content)}
+
+
+def verify_spec_selection(root: Path, selector: str | None,
+                          selected_spec: str | None, active_specs: list[str],
+                          spec_sha256: str | None,
+                          max_lines: int = MAX_SPEC_LINES) -> None:
+    current_spec, current_active = select_spec(root, selector)
+    if current_spec != selected_spec or current_active != active_specs:
+        fail("Spec selection changed during validation")
+    if selected_spec is None:
+        return
+    metadata = spec_status(root, selected_spec, max_lines)
+    if not metadata["withinLimit"] or metadata["sha256"] != spec_sha256:
+        fail("Selected spec changed during validation")
+
+
+def parse_permanent_docs_impact(spec_text: str,
+                                candidate_docs: list[str]) -> list[str] | None:
+    declarations = [
+        line for line in spec_text.splitlines()
+        if re.match(r"^\s*Permanent Docs Impact\b", line, re.I)
+    ]
+
+    def invalid() -> NoReturn:
+        raise DocImpactError(
+            "DOC_IMPACT_UNVERIFIED",
+            "Bound spec must include exactly one valid Permanent Docs Impact line.",
+            paths=[],
+            candidateDocs=candidate_docs,
+        )
+
+    if len(declarations) != 1:
+        invalid()
+    match = re.fullmatch(
+        r"\s*Permanent Docs Impact:\s*(.*?)\s*", declarations[0],
+    )
+    if match is None:
+        invalid()
+    value = match.group(1)
+    none_match = re.fullmatch(r"none\s*\(\s*([^()]*)\s*\)", value)
+    if none_match is not None and none_match.group(1).strip():
+        return None
+
+    paths = [item.strip() for item in value.split(",")]
+    if not paths or any(not item for item in paths) or len(paths) != len(set(paths)):
+        invalid()
+    for path in paths:
+        if (path != "README.md" and not path.startswith("docs/")
+                or any(char in path for char in "*?[]")):
+            invalid()
+        try:
+            if safe_relative(path) != path:
+                invalid()
+        except ValueError:
+            invalid()
+    return paths
+
+
+def is_high_signal_contract_path(path: str) -> bool:
+    name = Path(path).name.casefold()
+    parts = {part.casefold() for part in Path(path).parts}
+    return bool(
+        "schema" in name and name.endswith(".cs")
+        or name.endswith(".sql")
+        or ("dbcontext" in name or "store" in name) and name.endswith(".cs")
+        or parts.intersection({"migration", "migrations"})
+        or name.startswith("dockerfile")
+        or re.fullmatch(r"(?:docker-)?compose.*\.ya?ml", name)
+        or name in {"deployment_topology.json", "household_auth_setup.json"}
+        or path.casefold() == "config/npm-assembly.json"
+        or re.fullmatch(
+            r"packages/[^/]+/distributions/[^/]+\.json", path, re.I,
+        )
+    )
+
+
+def is_permanent_contract_doc(path: str) -> bool:
+    return path == "README.md" or any(
+        path.startswith(f"docs/{section}/")
+        for section in ("product", "architecture", "operations", "adrs", "development")
+    )
+
+
+def is_changed_permanent_contract_doc(
+    root: Path, base_sha: str, path: str, candidate_digest: str | None,
+) -> bool:
+    if not is_permanent_contract_doc(path) or candidate_digest is None:
+        return False
+
+    content = (root / path).read_bytes()
+    if sha256(content) != candidate_digest:
+        return False
+
+    entries = subprocess_bytes(
+        root, "ls-tree", "-z", "--full-tree", base_sha, "--", f":(literal){path}",
+    ).split(b"\0")
+    entries = [entry for entry in entries if entry]
+    if not entries:
+        return True
+    if len(entries) != 1:
+        fail("Unable to inspect base permanent documentation")
+    metadata, separator, _ = entries[0].partition(b"\t")
+    fields = metadata.split()
+    if not separator or len(fields) != 3 or fields[1] != b"blob":
+        fail("Unable to inspect base permanent documentation")
+    candidate_oid = subprocess_bytes(
+        root, "hash-object", f"--path={path}", "--stdin", input_bytes=content,
+    )
+    return candidate_oid.strip() != fields[2]
+
+
+def final_candidate_paths(root: Path, base_sha: str,
+                          allow_paths: list[str]) -> list[str]:
+    modified = set(nul_paths(git(
+        root, "diff", "--no-renames", "--name-only", "-z", base_sha, "--",
+    )))
+    untracked = set(nul_paths(git(
+        root, "ls-files", "--others", "--exclude-standard", "-z",
+    )))
+    return sorted(modified | (untracked & set(allow_paths)))
+
+
+def validate_permanent_docs_impact(
+    root: Path, *, base_sha: str, selector: str | None, selected_spec: str | None,
+    active_specs: list[str], spec_sha256: str | None,
+    allow_paths: list[str],
+    candidate_digests: dict[str, str | None] | None = None,
+    doc_impact: str | None = None, source: bool = False,
+    max_lines: int = MAX_SPEC_LINES,
+) -> None:
+    if candidate_digests is None:
+        candidate_digests = working_tree_digests(root, allow_paths)
+    candidate_docs = (
+        ["README.md", "docs/adrs/0002-native-npm-source-authority.md"]
+        if source else
+        ["docs/product/PRODUCT_BRIEF.md", "docs/architecture/DATA.md"]
+    )
+    declared_paths = None
+    if selected_spec is not None:
+        verify_spec_selection(
+            root, selector, selected_spec, active_specs, spec_sha256, max_lines,
+        )
+        try:
+            content = (root / safe_relative(selected_spec)).read_bytes()
+            spec_text = content.decode("utf-8")
+        except (OSError, UnicodeError) as exc:
+            raise DocImpactError(
+                "DOC_IMPACT_UNVERIFIED",
+                "Bound spec could not be read for Permanent Docs Impact validation.",
+                paths=[],
+                candidateDocs=candidate_docs,
+            ) from exc
+        if (spec_sha256 is None or sha256(content) != spec_sha256
+                or len(spec_text.splitlines()) > max_lines):
+            raise DocImpactError(
+                "DOC_IMPACT_UNVERIFIED",
+                "Bound spec failed its digest or line-limit check for Permanent Docs Impact.",
+                paths=[],
+                candidateDocs=candidate_docs,
+            )
+        declared_paths = parse_permanent_docs_impact(spec_text, candidate_docs)
+        if declared_paths is not None:
+            missing = sorted(set(declared_paths) - set(allow_paths))
+            if missing:
+                raise DocImpactError(
+                    "DOC_IMPACT_MISSING_FROM_SCOPE",
+                    "Add every declared Permanent Docs Impact path to --allow-path.",
+                    paths=missing,
+                    candidateDocs=candidate_docs,
+                )
+    elif doc_impact not in (None, "none"):
+        raise DocImpactError(
+            "DOC_IMPACT_UNVERIFIED",
+            "For specless delivery, --doc-impact only accepts none.",
+            paths=[],
+            candidateDocs=candidate_docs,
+        )
+
+    changed_paths = final_candidate_paths(root, base_sha, allow_paths)
+    changed_contracts = sorted(
+        path for path in set(changed_paths) if is_high_signal_contract_path(path)
+    )
+    if not changed_contracts:
+        return
+    if any(
+        is_changed_permanent_contract_doc(
+            root, base_sha, path, candidate_digests.get(path),
+        )
+        for path in set(allow_paths).intersection(changed_paths)
+    ):
+        return
+    if selected_spec is not None and declared_paths is None:
+        return
+    if selected_spec is None and doc_impact == "none":
+        return
+    raise DocImpactError(
+        "DOC_IMPACT_UNVERIFIED",
+        "High-signal contract changes need a changed permanent doc or an explicit none acknowledgment.",
+        paths=changed_contracts,
+        candidateDocs=candidate_docs,
+    )
+
+
+def require_untracked_spec(root: Path, selected_spec: str | None,
+                           allow_paths: list[str] | tuple[str, ...] = ()) -> None:
+    if selected_spec is None:
+        return
+    if selected_spec in allow_paths:
+        fail("Receipt-bound specs cannot be included in the commit allow-list")
+    indexed = run(
+        ["git", "ls-files", "--error-unmatch", "--", selected_spec],
+        root, check=False,
+    )
+    if indexed.returncode == 0:
+        fail("Receipt-bound specs must remain untracked")
+    if indexed.returncode != 1:
+        fail("Unable to verify selected spec tracking state")
+
+
+def work_item_from_branch(branch: str) -> str | None:
+    if not branch.startswith("work/"):
+        return None
+    suffix = branch[5:]
+    match = re.fullmatch(
+        r"(?:issue-)?([1-9][0-9]*)(?:-[a-z0-9]+(?:-[a-z0-9]+)*)?",
+        suffix, re.I,
+    )
+    if match:
+        return match.group(1).lower()
+    match = re.fullmatch(
+        r"((?:FB|EN)-\d+)(?:-[a-z0-9]+(?:-[a-z0-9]+)*)?",
+        suffix, re.I,
+    )
+    if match:
+        return match.group(1).lower()
+    if re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", suffix, re.I):
+        return suffix.lower()
+    return None
+
+
+def receipt_directory(root: Path) -> Path:
+    common = Path(git(root, "rev-parse", "--git-common-dir"))
+    if not common.is_absolute():
+        common = root / common
+    common = common.resolve()
+    if not common.is_dir():
+        fail("Git metadata directory is unavailable")
+    return common / "project-forge" / "receipts"
+
+
+REVIEW_RECORD_LIMIT = 64 * 1024
+REVIEW_CATEGORIES = {"security", "data-loss", "issue-ac", "other"}
+REVIEW_SEVERITIES = {"BLOCKING", "NON-BLOCKING", "OBSERVATION", "EVIDENCE GAP"}
+
+
+def review_findings(value: object) -> dict[str, dict]:
+    if not isinstance(value, list):
+        fail("Review findings must be an array")
+    findings = {}
+    for item in value:
+        if (not isinstance(item, dict)
+                or set(item) != {"id", "severity", "category", "path", "evidence", "remedy"}
+                or not all(isinstance(field, str) and field.strip() for field in item.values())
+                or not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", item["id"])
+                or item["id"] in findings
+                or item["severity"] not in REVIEW_SEVERITIES
+                or item["category"] not in REVIEW_CATEGORIES):
+            fail("Invalid or duplicate review finding")
+        findings[item["id"]] = item
+    return findings
+
+
+def review_verdict(issue_aligned: bool | None, findings) -> str:
+    if issue_aligned is False or any(item["severity"] == "BLOCKING" for item in findings):
+        return "CHANGES REQUIRED"
+    if issue_aligned is None or any(item["severity"] == "EVIDENCE GAP" for item in findings):
+        return "INSUFFICIENT EVIDENCE"
+    return "READY"
+
+
+REVIEW_RETRACTION_ID = re.compile(r"retraction-[a-f0-9]{64}")
+
+
+def persist_review_retraction(root: Path, slug: str, audit: dict) -> None:
+    project_metadata = receipt_directory(root).parent
+    directory = project_metadata / "review-retractions" / slug
+    path = directory / (audit["id"] + ".json")
+    refuse_symlink_components(project_metadata.parent, path)
+    data = json.loads(audit["evidence"])
+    data["reason"] = audit["remedy"]
+    text = json.dumps(data, indent=2) + "\n"
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    descriptor, temporary = tempfile.mkstemp(prefix=".retraction-", dir=directory)
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8", newline="\n") as stream:
+            stream.write(text)
+        refuse_symlink_components(project_metadata.parent, path)
+        os.replace(temporary, path)
+    finally:
+        Path(temporary).unlink(missing_ok=True)
+
+
+def review_record(root: Path, selector: str, submission: dict | None = None) -> dict:
+    slug = spec_slug(selector)
+    relative = f".project-forge/review-{slug}.md"
+    path = root / relative
+    prefix = f"# Review: {slug}\n\n```json\n"
+    suffix = "\n```\n"
+    refuse_symlink_components(root, path)
+
+    def read_record() -> str | None:
+        if not path.exists():
+            return None
+        if not path.is_file() or path.stat().st_size > REVIEW_RECORD_LIMIT:
+            fail("Review record must be a small regular file")
+        return path.read_text(encoding="utf-8")
+
+    original = read_record()
+    ignored = run(["git", "check-ignore", "-q", "--", relative], root, check=False)
+    if ignored.returncode not in {0, 1}:
+        fail("Cannot verify the review record's Git ignore status")
+    if ignored.returncode == 1 and (original is not None or submission is not None):
+        fail("Review record must be ignored and untracked. Add /.project-forge/review-*.md "
+             "to the local exclude file shown by git rev-parse --git-path info/exclude.")
+    previous = {"pass": 0}
+    if original is not None:
+        if not original.startswith(prefix) or not original.endswith(suffix):
+            fail("Invalid review record Markdown")
+        previous = json.loads(original[len(prefix):-len(suffix)])
+        has_branch = "branch" in previous if isinstance(previous, dict) else False
+        has_base = "base" in previous if isinstance(previous, dict) else False
+        if (not isinstance(previous, dict)
+                or set(previous) - {"branch", "base"} != {"pass", "head", "verdict", "issueAligned", "findings"}
+                or has_branch != has_base
+                or (has_branch and (
+                    not isinstance(previous["branch"], str)
+                    or not previous["branch"].startswith("work/")
+                    or "\n" in previous["branch"] or "\r" in previous["branch"]
+                    or not isinstance(previous["base"], str)
+                    or not SHA_RE.fullmatch(previous["base"])
+                ))
+                or type(previous["pass"]) is not int or previous["pass"] < 1
+                or not isinstance(previous["head"], str) or not SHA_RE.fullmatch(previous["head"])
+                or (previous["issueAligned"] is not None and type(previous["issueAligned"]) is not bool)
+                or previous["verdict"] != review_verdict(
+                    previous["issueAligned"], review_findings(previous["findings"]).values()
+                )):
+            fail("Invalid review record metadata")
+    if submission is None:
+        return {"path": relative, "ignored": ignored.returncode == 0, **previous}
+
+    def allowed_review_heads() -> set[str]:
+        heads = {git(root, "rev-parse", "HEAD")}
+        branch_tip = local_branch_sha(root, f"work/{slug}")
+        if branch_tip:
+            heads.add(branch_tip)
+        stored = load_receipt(root, slug)
+        if stored is not None:
+            stored_tip = local_branch_sha(root, stored["branch"])
+            if stored_tip and stored_tip == stored["head"]:
+                heads.add(stored_tip)
+        return heads
+
+    def ticket_tip() -> str | None:
+        receipt = load_receipt(root, slug)
+        branch = receipt["branch"] if receipt is not None else f"work/{slug}"
+        return local_branch_sha(root, branch)
+
+    if (not isinstance(submission, dict)
+            or set(submission) - {"retract"} != {"head", "issueAligned", "findings", "resolved"}
+            or (submission["issueAligned"] is not None and type(submission["issueAligned"]) is not bool)
+            or not isinstance(submission["head"], str) or not SHA_RE.fullmatch(submission["head"])
+            or submission["head"] not in allowed_review_heads()):
+        fail("Review submission must describe the exact current HEAD or matching ticket branch tip")
+    findings = review_findings(submission["findings"])
+    if any(REVIEW_RETRACTION_ID.fullmatch(key) for key in findings):
+        fail("Review retraction audit IDs are reserved")
+    previous_findings = previous.get("findings", [])
+    retained = {
+        item["id"]: item for item in previous_findings
+        if item["severity"] == "OBSERVATION" and REVIEW_RETRACTION_ID.fullmatch(item["id"])
+    }
+    unresolved = {item["id"]: item for item in previous_findings
+                  if item["severity"] in {"BLOCKING", "EVIDENCE GAP"}}
+    resolved = submission["resolved"]
+    if (not isinstance(resolved, list)
+            or any(not isinstance(key, str) or key not in unresolved or key in findings
+                   for key in resolved)
+            or len(resolved) != len(set(resolved))):
+        fail("Resolved findings must identify distinct prior blockers or evidence gaps")
+    if (submission["head"] == previous.get("head")
+            and any(unresolved[key]["severity"] == "BLOCKING" for key in resolved)):
+        fail("Resolution of prior blockers requires a new reviewed HEAD")
+    retracting = "retract" in submission
+    audit = None
+    if retracting:
+        correction = submission["retract"]
+        if (not isinstance(correction, dict) or set(correction) != {"id", "reason"}
+                or not isinstance(correction["id"], str)
+                or not isinstance(correction["reason"], str) or not correction["reason"].strip()):
+            fail("Review retraction requires a finding ID and a nonblank reason")
+        if submission["head"] != previous.get("head"):
+            fail("Review retraction requires the same recorded HEAD")
+        if submission["head"] != ticket_tip():
+            fail("Review retraction requires the current ticket branch tip")
+        key = correction["id"]
+        if (key not in unresolved or unresolved[key]["severity"] != "BLOCKING"
+                or key in resolved or key in findings):
+            fail("Review retraction must name one prior blocker not otherwise submitted")
+        original_finding = unresolved.pop(key)
+        evidence = json.dumps(
+            {"head": submission["head"], "originalFinding": original_finding},
+            sort_keys=True,
+        )
+        reason = correction["reason"].strip()
+        audit_id = "retraction-" + sha256((evidence + "\n" + reason).encode("utf-8"))
+        retained.update({item["id"]: item for item in previous_findings if item["id"] != key})
+        audit = {
+            "id": audit_id, "severity": "OBSERVATION", "category": original_finding["category"],
+            "path": original_finding["path"], "evidence": evidence, "remedy": reason,
+        }
+        retained[audit_id] = audit
+    for key in resolved:
+        del unresolved[key]
+        retained.pop(key, None)
+    if previous["pass"]:
+        for key, item in findings.items():
+            if (key not in unresolved and item["category"] == "other"
+                    and item["severity"] in {"BLOCKING", "NON-BLOCKING"}):
+                findings[key] = {**item, "severity": "OBSERVATION"}
+        findings.update(unresolved)
+    findings.update(retained)
+    issue_aligned = submission["issueAligned"]
+    prov_branch: str | None = None
+    prov_base: str | None = None
+    stored_for_prov = load_receipt(root, slug)
+    if stored_for_prov is not None:
+        cand_branch = stored_for_prov.get("branch")
+        cand_base = stored_for_prov.get("base")
+        if (isinstance(cand_branch, str) and cand_branch.startswith("work/")
+                and "\n" not in cand_branch and "\r" not in cand_branch
+                and isinstance(cand_base, str) and SHA_RE.fullmatch(cand_base)
+                and run(["git", "--no-optional-locks", "merge-base", "--is-ancestor",
+                         cand_base, submission["head"]], root, check=False).returncode == 0):
+            prov_branch, prov_base = cand_branch, cand_base
+    elif ("branch" in previous and "base" in previous
+          and run(["git", "--no-optional-locks", "merge-base", "--is-ancestor",
+                   previous["base"], submission["head"]], root, check=False).returncode == 0):
+        prov_branch, prov_base = previous["branch"], previous["base"]
+    else:
+        current_branch = git(root, "branch", "--show-current")
+        if current_branch.startswith("work/") and "\n" not in current_branch and "\r" not in current_branch:
+            main_sha = local_branch_sha(root, "main")
+            if (main_sha and SHA_RE.fullmatch(main_sha)
+                    and run(["git", "--no-optional-locks", "merge-base", "--is-ancestor",
+                             main_sha, submission["head"]], root, check=False).returncode == 0):
+                prov_branch, prov_base = current_branch, main_sha
+    record = {
+        "pass": previous["pass"] + 1, "head": submission["head"],
+        "verdict": review_verdict(issue_aligned, findings.values()),
+        "issueAligned": issue_aligned, "findings": list(findings.values()),
+    }
+    if prov_branch is not None and prov_base is not None:
+        record["branch"] = prov_branch
+        record["base"] = prov_base
+    text = prefix + json.dumps(record, indent=2) + suffix
+    if len(text.encode("utf-8")) > REVIEW_RECORD_LIMIT:
+        fail("Review record is too large")
+    path.parent.mkdir(mode=0o700, exist_ok=True)
+    descriptor, temporary = tempfile.mkstemp(prefix=".review-", dir=path.parent)
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8", newline="\n") as stream:
+            stream.write(text)
+        refuse_symlink_components(root, path)
+        if (read_record() != original or record["head"] not in allowed_review_heads()
+                or retracting and record["head"] != ticket_tip()):
+            fail("Review record or HEAD moved; reload status before recording")
+        if audit is not None:
+            persist_review_retraction(root, slug, audit)
+            if read_record() != original or record["head"] != ticket_tip():
+                fail("Review record or ticket HEAD moved; reload status before recording")
+        os.replace(temporary, path)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+    return {"path": relative, "ignored": True, **record}
+
+
+def add_review_record_parser(commands, *, source: bool = False) -> None:
+    parser = commands.add_parser("review-record")
+    if source:
+        parser.add_argument("--issue", type=int, required=True)
+    else:
+        parser.add_argument("id")
+        parser.add_argument("--root", type=Path, default=Path.cwd())
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--status", action="store_true")
+    mode.add_argument("--record", action="store_true", help="read a JSON submission from stdin")
+
+
+def run_review_record(root: Path, selector: str, *, record: bool) -> dict:
+    submission = None
+    if record:
+        raw = sys.stdin.buffer.read(REVIEW_RECORD_LIMIT + 1)
+        if len(raw) > REVIEW_RECORD_LIMIT:
+            fail("Review submission is too large")
+        submission = json.loads(raw)
+        if not isinstance(submission, dict):
+            fail("Review submission must be a JSON object")
+    return review_record(root, selector, submission)
+
+
+def receipt_path(root: Path, slug: str) -> Path:
+    if not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", slug):
+        fail("Unsafe work-item receipt key")
+    directory = receipt_directory(root)
+    if directory.parent.is_symlink() or directory.is_symlink():
+        fail("Work-item receipt directory symlink refused")
+    return directory / (slug + ".json")
+
+
+def load_receipt(root: Path, slug: str) -> dict | None:
+    path = receipt_path(root, slug)
+    if path.is_symlink():
+        fail("Work-item receipt must be a regular file")
+    if not path.exists():
+        return None
+    if not path.is_file():
+        fail("Work-item receipt must be a regular file")
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ValueError("Work-item receipt is invalid") from exc
+    if (not isinstance(value, dict) or value.get("schemaVersion") != 1
+            or value.get("subject") != slug
+            or not isinstance(value.get("repo"), str)
+            or not isinstance(value.get("branch"), str)
+            or not SHA_RE.fullmatch(str(value.get("base", "")))
+            or not SHA_RE.fullmatch(str(value.get("head", "")))
+            or value.get("risk") not in {"light", "standard", "elevated"}
+            or not isinstance(value.get("scope"), list)
+            or any(not isinstance(item, str) for item in value["scope"])):
+        fail("Work-item receipt schema is invalid")
+    spec = value.get("spec")
+    if spec is not None and (
+        not isinstance(spec, dict) or not isinstance(spec.get("path"), str)
+        or not re.fullmatch(r"\.project-forge/spec[^/]*\.md", spec["path"], re.I)
+        or not re.fullmatch(r"[0-9a-f]{64}", str(spec.get("sha256", "")))
+    ):
+        fail("Work-item receipt spec reference is invalid")
+    approved_content = value.get("approvedPrContentSha256")
+    if approved_content is not None and not re.fullmatch(
+        r"[0-9a-f]{64}", str(approved_content),
+    ):
+        fail("Work-item receipt approved PR content digest is invalid")
+    return value
+
+
+def write_receipt(root: Path, selector: str | None, branch: str,
+                  base: str, head: str, scope: list[str], risk: str,
+                  *, max_spec_lines: int = MAX_SPEC_LINES,
+                  validated_spec: tuple[str | None, str | None] | None = None) -> dict:
+    slug = spec_slug(selector) if selector is not None else work_item_from_branch(branch)
+    if slug is None and branch.startswith("work/") and branch != "work/":
+        slug = "local-" + sha256(branch.encode("utf-8"))[:16]
+    if slug is None:
+        fail("A work-item ID is required to record delivery state")
+    spec_data = None
+    if validated_spec is None:
+        selected, _ = select_spec(root, selector)
+        if selected is not None:
+            metadata = spec_status(root, selected, max_spec_lines)
+            if not metadata["withinLimit"]:
+                fail(f"Spec {selected} exceeds {max_spec_lines} lines")
+            spec_data = {"path": selected, "sha256": metadata["sha256"]}
+    else:
+        selected, spec_sha256 = validated_spec
+        if selected is not None:
+            if not isinstance(spec_sha256, str) or not re.fullmatch(
+                r"[0-9a-f]{64}", spec_sha256,
+            ):
+                fail("Validated spec reference is invalid")
+            spec_data = {"path": selected, "sha256": spec_sha256}
+        elif spec_sha256 is not None:
+            fail("Validated spec reference is invalid")
+    repo = origin_repository(root) or "local"
+    prior = load_receipt(root, slug)
+    same_branch_prior = prior if (prior and prior.get("branch") == branch) else None
+    value = {
+        "schemaVersion": 1, "repo": repo, "subject": slug, "branch": branch,
+        "base": base, "head": head, "scope": sorted(set(scope)),
+        "risk": risk, "spec": spec_data,
+    }
+    if same_branch_prior:
+        for counter_key in ("ciReruns", "aiFixRuns"):
+            count_val = same_branch_prior.get(counter_key)
+            if type(count_val) is int and count_val > 0:
+                value[counter_key] = count_val
+    path = receipt_path(root, slug)
+    if path.is_symlink() or (path.exists() and not path.is_file()):
+        fail("Work-item receipt must be a regular file")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.parent.is_symlink():
+        fail("Work-item receipt directory symlink refused")
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=path.parent, prefix=".receipt-",
+            suffix=".tmp", delete=False,
+        ) as stream:
+            temporary = Path(stream.name)
+            stream.write(json.dumps(value, sort_keys=True, separators=(",", ":")) + "\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.chmod(temporary, 0o600)
+        os.replace(temporary, path)
+    except OSError as exc:
+        raise ValueError("Unable to persist local delivery receipt") from exc
+    finally:
+        if temporary is not None and temporary.exists():
+            temporary.unlink()
+    return value
+
+
+def bind_approved_pr_content(root: Path, receipt: dict, digest: str) -> dict:
+    if not isinstance(digest, str) or not SHA256_RE.fullmatch(digest):
+        fail("Approved pull-request content digest is invalid")
+    slug = receipt["subject"]
+    path = receipt_path(root, slug)
+    stored = load_receipt(root, slug)
+    if stored is None or any(
+        stored.get(key) != receipt.get(key)
+        for key in ("repo", "subject", "branch", "base", "head")
+    ):
+        fail("Local delivery receipt changed before approved PR content could be persisted")
+    if path.is_symlink() or not path.is_file():
+        fail("Work-item receipt must be a regular file")
+    updated = dict(stored)
+    updated["approvedPrContentSha256"] = digest
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=path.parent, prefix=".receipt-",
+            suffix=".tmp", delete=False,
+        ) as stream:
+            temporary = Path(stream.name)
+            stream.write(json.dumps(updated, sort_keys=True, separators=(",", ":")) + "\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.chmod(temporary, 0o600)
+        os.replace(temporary, path)
+    except OSError as exc:
+        raise ValueError("Unable to persist approved PR content in the local receipt") from exc
+    finally:
+        if temporary is not None and temporary.exists():
+            temporary.unlink()
+    return updated
+
+
+ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+ACTION_RUN_URL_RE = re.compile(
+    r"^https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/actions/runs/([1-9]\d*)(?:/|\Z)",
+)
+WORKER_DENY_TOOLS = (
+    "shell(git push)", "shell(gh pr)", "shell(gh workflow)", "shell(npm publish)",
+)
+REVIEW_DENY_TOOLS = ("write", *WORKER_DENY_TOOLS)
+DIAGNOSE_RELEASE_DENY_TOOLS = (*REVIEW_DENY_TOOLS, "read", "shell", "url", "memory")
+DIAGNOSE_RELEASE_FLAGS = (
+    "--no-custom-instructions",
+    "--disallow-temp-dir",
+    "--no-ask-user",
+    "--no-color",
+    "-s",
+)
+ALLOWED_DIAGNOSIS_COCKPIT_STATES = frozenset({
+    "BLOCKED", "NEEDS_SYNC", "READY_TO_START", "RESUME_PREPARE",
+    "READY_TO_PUBLISH", "READY_TO_VERIFY", "RESUME_POST_PUBLISH",
+    "READY_FOR_CONTROL_PLANE", "RESUME_CONTROL_PLANE",
+    "READY_TO_MERGE_CONTROL_PLANE", "RESUME_ALIGNMENT",
+    "HOTFIX_IN_PROGRESS", "AWAITING_SCOPE_REAUTHORIZATION",
+    "COMPLETED", "NO_RELEASE", "UNKNOWN",
+})
+ALLOWED_DIAGNOSIS_STATES = frozenset({
+    "BLOCKED", "WORKING", "WAITING", "HUMAN_ACTION", "COMPLETED", "NO_RELEASE", "UNKNOWN",
+})
+ALLOWED_DIAGNOSIS_STAGES = frozenset({
+    "SYNC_WORKSPACES", "SELECT_NEXT_RELEASE", "QUALIFY_CANDIDATE",
+    "RESUME_PREPARED_CANDIDATE", "RECONCILE_PREPARED_CANDIDATE", "RECOVER_PREPARED_CANDIDATE",
+    "PREPARE_MIRROR", "OPEN_MIRROR_PR", "RECORD_MIRROR_HANDOFF", "RESUME_MIRROR_PR",
+    "INTEGRATE_MIRROR", "WAIT_MIRROR_CI", "RECONCILE_MIRROR_CI",
+    "AWAIT_OIDC_PUBLISH", "OWNER_PUBLICATION", "WAIT_PUBLICATION",
+    "RECOVER_PUBLICATION", "RECOVER_VERIFIER_ARTIFACT",
+    "PREPARE_RECEIPT", "OPEN_RECEIPT_PR", "RESUME_RECEIPT_PR", "INTEGRATE_RECEIPT",
+    "WAIT_MAIN_CI", "RECONCILE_MAIN_CI",
+    "PREPARE_PROTECTED_QUALIFICATION", "QUALIFY_OPTIONAL_PROFILES",
+    "PREPARE_STABLE", "OPEN_STABLE_PR", "RESUME_STABLE_PR", "ALIGN_STABLE_DESCRIPTOR",
+    "WAIT_ALIGNMENT", "RECONCILE_ALIGNMENT",
+    "RECONCILE_PR", "RECOVER_PREDECESSOR", "RECONCILE_MAPPED_IMPACT",
+    "RELEASE_COMPLETE", "NO_RELEASE", "OTHER_STAGE",
+})
+ALLOWED_DIAGNOSIS_GATES = frozenset({
+    "NONE", "OWNER_RELEASE_ISSUE", "OWNER_OIDC_DISPATCH", "OWNER_VERIFY_RECOVERY",
+    "CONTROL_PLANE_PROTECTED_CHANGE", "FOREGROUND_OWNER_CONFIRMATION",
+})
+ALLOWED_DIAGNOSIS_SCOPES = frozenset({
+    "publish-and-align", "publish-only", "npm-only", "UNKNOWN",
+})
+ALLOWED_DIAGNOSIS_CHECK_KEYS = ("ci", "prCI", "controlPlaneCI", "alignmentCI")
+ALLOWED_DIAGNOSIS_CHECK_STATES = frozenset({
+    "SUCCESS", "WAITING", "NOT_OBSERVED", "FAILED", "NOT_VERIFIED",
+})
+ALLOWED_DIAGNOSIS_TARGETS = frozenset({
+    "platform_pr_ci", "platform_main_ci", "alignment_ci", "control_plane_pr_ci",
+    "publication_recovery", "candidate_qualification", "profile_qualification",
+    "workspace_sync", "guard_or_policy", "source_drift", "other",
+})
+ALLOWED_DIAGNOSIS_ERROR_CLASSES = frozenset({
+    "ci_job_failed",
+    "ci_cancelled_or_timed_out",
+    "ci_checks_unverified",
+    "network_or_rate_limit_transient",
+    "registry_visibility_lag",
+    "missing_verifier_receipt",
+    "stale_or_diverged_ref",
+    "pr_base_or_draft_mismatch",
+    "prepared_candidate_mismatch",
+    "predecessor_record_missing",
+    "policy_or_guard_refusal",
+    "test_or_contract_assertion_failure",
+    "build_or_packaging_failure",
+    "unclassified_blocker",
+})
+COPILOT_ROLE_TIERS = {
+    "implement": ("fast_exec", "interactive"),
+    "fix-ci": ("fast_exec", "interactive"),
+    "fix-review": ("fast_exec", "interactive"),
+    "fix-rebase": ("fast_exec", "interactive"),
+    "review": ("review", "prompt"),
+    "unblock": ("architect", "interactive"),
+    "diagnose-release": ("review", "prompt"),
+}
+COPILOT_ROLE_PHASES = {
+    "implement": "implement",
+    "fix-ci": "ci-fix",
+    "fix-review": "review-fix",
+    "fix-rebase": "rebase-fix",
+    "review": "review",
+    "unblock": "unblock",
+    "diagnose-release": "review",
+}
+STREAM_SCHEMA_VERSION = 1
+
+
+def telemetry_db_path(telemetry_dir: Path | None = None) -> Path:
+    explicit_db = os.environ.get("PROJECT_FORGE_TELEMETRY_DB")
+    if explicit_db:
+        return Path(explicit_db).expanduser()
+    if telemetry_dir is not None:
+        return telemetry_dir / "telemetry.db"
+    override_dir = os.environ.get("PROJECT_FORGE_TELEMETRY_DIR")
+    if override_dir:
+        return Path(override_dir).expanduser() / "telemetry.db"
+    return Path.home() / ".project-forge/telemetry.db"
+
+
+def _load_shared_telemetry_store(root: Path | None = None):
+    candidates = [SOURCE_ROOT / "tools/copilot_usage/telemetry_store.py"]
+    if root is not None:
+        candidates.insert(0, root / "tools/project-forge-copilot-usage/telemetry_store.py")
+        candidates.insert(1, root / "packages/core/tools/copilot_usage/telemetry_store.py")
+    for candidate in candidates:
+        try:
+            if candidate.is_file() and not candidate.is_symlink():
+                spec = importlib.util.spec_from_file_location("project_forge_telemetry_store", candidate)
+                if spec and spec.loader:
+                    module = importlib.util.module_from_spec(spec)
+                    spec.loader.exec_module(module)
+                    return module
+        except Exception:
+            continue
+    return None
+
+
+def _open_telemetry_db(db_path: Path) -> tuple[sqlite3.Connection, str, str] | None:
+    try:
+        parent = db_path.parent
+        if parent.exists() and parent.is_symlink():
+            return None
+        parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if os.name == "posix":
+            try:
+                os.chmod(parent, 0o700)
+            except OSError:
+                pass
+        if db_path.exists() and db_path.is_symlink():
+            return None
+        flags = os.O_RDWR | os.O_CREAT
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+        fd = os.open(db_path, flags, 0o600)
+        try:
+            if os.name == "posix":
+                os.fchmod(fd, 0o600)
+        finally:
+            os.close(fd)
+        conn = sqlite3.connect(str(db_path), timeout=5.0)
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=NORMAL")
+        conn.execute("PRAGMA busy_timeout=5000")
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS telemetry_config ("
+            "key TEXT PRIMARY KEY, value TEXT NOT NULL)"
+        )
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS deliveries ("
+            "delivery_uuid TEXT PRIMARY KEY, actor_id TEXT, machine_id TEXT, "
+            "repo TEXT, subject TEXT, branch TEXT, pr_number INTEGER, "
+            "head TEXT, merge_sha TEXT, risk TEXT, ci_reruns INTEGER, "
+            "ai_fix_runs INTEGER, completed_at TEXT, sync_seq INTEGER)"
+        )
+        delivery_cols = {
+            row[1] for row in conn.execute("PRAGMA table_info(deliveries)").fetchall()
+        }
+        if "head" not in delivery_cols:
+            conn.execute("ALTER TABLE deliveries ADD COLUMN head TEXT")
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS agent_launches ("
+            "launch_uuid TEXT PRIMARY KEY, session_id TEXT, actor_id TEXT, "
+            "machine_id TEXT, repo TEXT, subject TEXT, phase TEXT, "
+            "tier TEXT, model TEXT, created_at TEXT, sync_seq INTEGER)"
+        )
+        row = conn.execute(
+            "SELECT value FROM telemetry_config WHERE key = 'machine_id'"
+        ).fetchone()
+        machine_id = row[0] if row else str(uuid.uuid4())
+        if not row:
+            conn.execute(
+                "INSERT OR IGNORE INTO telemetry_config (key, value) VALUES ('machine_id', ?)",
+                (machine_id,),
+            )
+        actor_row = conn.execute(
+            "SELECT value FROM telemetry_config WHERE key = 'actor_id'"
+        ).fetchone()
+        actor_id = actor_row[0] if actor_row else (os.environ.get("USER") or os.environ.get("USERNAME") or "local")
+        if not actor_row:
+            conn.execute(
+                "INSERT OR IGNORE INTO telemetry_config (key, value) VALUES ('actor_id', ?)",
+                (actor_id,),
+            )
+        conn.commit()
+        return conn, machine_id, actor_id
+    except (OSError, sqlite3.Error):
+        return None
+
+
+def bump_receipt_counter(root: Path, slug: str, field: str) -> None:
+    if field not in {"ciReruns", "aiFixRuns"}:
+        return
+    try:
+        path = receipt_path(root, slug)
+        stored = load_receipt(root, slug)
+        if stored is None or path.is_symlink():
+            return
+        updated = dict(stored)
+        updated[field] = int(stored.get(field) or 0) + 1
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=path.parent, prefix=".receipt-",
+            suffix=".tmp", delete=False,
+        ) as stream:
+            tmp = Path(stream.name)
+            stream.write(json.dumps(updated, sort_keys=True, separators=(",", ":")) + "\n")
+        try:
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, path)
+        finally:
+            if tmp.exists():
+                tmp.unlink(missing_ok=True)
+    except (OSError, ValueError):
+        return
+
+
+def record_delivery_telemetry(
+    stored: dict, *, root: Path | None = None,
+    pr_number: int | None = None, merge_sha: str | None = None,
+    telemetry_dir: Path | None = None,
+) -> bool:
+    completed_at = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+    receipt_head = stored.get("head")
+    db_path = telemetry_db_path(telemetry_dir)
+    shared_store = _load_shared_telemetry_store(root)
+    if shared_store is not None and hasattr(shared_store, "record_delivery_completion"):
+        kwargs = {
+            "repo": stored.get("repo"),
+            "subject": stored.get("subject"),
+            "branch": stored.get("branch"),
+            "pr_number": pr_number,
+            "head": receipt_head,
+            "merge_sha": merge_sha,
+            "risk": stored.get("risk"),
+            "ci_reruns": int(stored.get("ciReruns") or 0),
+            "ai_fix_runs": int(stored.get("aiFixRuns") or 0),
+            "completed_at": completed_at,
+            "db_path": db_path,
+        }
+        try:
+            shared_store.record_delivery_completion(**kwargs)
+            return True
+        except TypeError:
+            try:
+                kwargs.pop("head", None)
+                shared_store.record_delivery_completion(**kwargs)
+                opened_fix = _open_telemetry_db(db_path)
+                if opened_fix is not None:
+                    conn_fix, _, _ = opened_fix
+                    try:
+                        conn_fix.execute(
+                            "UPDATE deliveries SET head = ? WHERE repo IS ? AND subject IS ? AND completed_at = ?",
+                            (receipt_head, stored.get("repo"), stored.get("subject"), completed_at),
+                        )
+                        conn_fix.commit()
+                    finally:
+                        conn_fix.close()
+                return True
+            except Exception:
+                pass
+        except Exception:
+            pass
+    opened = _open_telemetry_db(db_path)
+    if opened is None:
+        return False
+    conn, machine_id, actor_id = opened
+    try:
+        conn.execute(
+            "INSERT OR REPLACE INTO deliveries ("
+            "delivery_uuid, actor_id, machine_id, repo, subject, branch, "
+            "pr_number, head, merge_sha, risk, ci_reruns, ai_fix_runs, "
+            "completed_at, sync_seq"
+            ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)",
+            (
+                str(uuid.uuid4()),
+                actor_id,
+                machine_id,
+                stored.get("repo"),
+                stored.get("subject"),
+                stored.get("branch"),
+                pr_number,
+                receipt_head,
+                merge_sha,
+                stored.get("risk"),
+                int(stored.get("ciReruns") or 0),
+                int(stored.get("aiFixRuns") or 0),
+                completed_at,
+            ),
+        )
+        conn.commit()
+        return True
+    except sqlite3.Error:
+        return False
+    finally:
+        conn.close()
+
+
+def record_agent_launch_telemetry(
+    *, root: Path | None = None, session_id: str, repo: str | None,
+    subject: str | None, phase: str, tier: str, model: str,
+    telemetry_dir: Path | None = None,
+) -> bool:
+    created_at = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+    db_path = telemetry_db_path(telemetry_dir)
+    shared_store = _load_shared_telemetry_store(root)
+    if shared_store is not None and hasattr(shared_store, "record_agent_launch"):
+        try:
+            shared_store.record_agent_launch(
+                session_id=session_id,
+                repo=repo,
+                subject=subject,
+                phase=phase,
+                tier=tier,
+                model=model,
+                created_at=created_at,
+                db_path=db_path,
+            )
+            return True
+        except Exception:
+            pass
+    opened = _open_telemetry_db(db_path)
+    if opened is None:
+        return False
+    conn, machine_id, actor_id = opened
+    try:
+        conn.execute(
+            "INSERT OR REPLACE INTO agent_launches ("
+            "launch_uuid, session_id, actor_id, machine_id, repo, subject, "
+            "phase, tier, model, created_at, sync_seq"
+            ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)",
+            (
+                str(uuid.uuid4()),
+                session_id,
+                actor_id,
+                machine_id,
+                repo,
+                subject,
+                phase,
+                tier,
+                model,
+                created_at,
+            ),
+        )
+        conn.commit()
+        return True
+    except sqlite3.Error:
+        return False
+    finally:
+        conn.close()
+
+
+def retire_receipt(
+    root: Path, slug: str, expected_head: str | None = None, *,
+    pr_number: int | None = None, merge_sha: str | None = None,
+    telemetry_dir: Path | None = None,
+) -> bool:
+    path = receipt_path(root, slug)
+    if not path.exists():
+        return False
+    stored = load_receipt(root, slug)
+    if stored is None:
+        return False
+    if expected_head is not None and stored.get("head") != expected_head:
+        return False
+    record_delivery_telemetry(
+        stored, root=root, pr_number=pr_number, merge_sha=merge_sha,
+        telemetry_dir=telemetry_dir,
+    )
+    try:
+        path.unlink()
+    except FileNotFoundError:
+        return False
+    return True
+
+
+_CARRY_FORWARD_REJECT_PREFIXES = (
+    ".github/",
+    ".agents/",
+    ".codex/",
+    ".vscode/",
+    ".project-forge/",
+    "contracts/",
+    "evidence/",
+    "experiments/",
+    "config/",
+    "packages/npm/",
+    "packages/core/core/",
+    "packages/core/docs/",
+    "packages/core/distributions/",
+    "packages/deployment/src/",
+    "packages/deployment/distributions/",
+    "packages/bootstrap/",
+    "packages/adoption/",
+    "kits/authentication/src/",
+    "kits/authentication/distributions/",
+    "kits/feedback/adapters/dotnet/projectforge.feedback.github/",
+    "kits/feedback/distributions/",
+    "kits/release-notes/src/",
+    "kits/release-notes/distributions/",
+    "tools/dev/",
+    "tools/npm/",
+    "tools/release/",
+    "tools/shared/",
+    "tools/monorepo/",
+    "tools/feedback/",
+    "docs/development/",
+    "docs/chatgpt/",
+    "docs/adrs/",
+    "docs/project-forge/",
+    "docs/process/",
+    "docs/p0_",
+    "docs/adr_",
+)
+_CARRY_FORWARD_REJECT_NAMES = frozenset({
+    "agents.md",
+    "claude.md",
+    "workflow.md",
+    "rtk.md",
+    "constitution.md",
+    "review.md",
+    "skill.md",
+    "human_gates.md",
+    "human_in_loop_gates.md",
+    "platform_release_runbook.md",
+    "source_workflow_adapter.md",
+    "release_process.md",
+    "sync_contract.md",
+    "core_baseline.json",
+    "project_forge_baseline.json",
+    "compatibility.json",
+    "project_bootstrap.json",
+    "local_rollout.json",
+})
+_CARRY_FORWARD_REJECT_SEGMENTS = frozenset({
+    ".github",
+    ".agents",
+    ".codex",
+    ".vscode",
+    ".project-forge",
+    "distributions",
+})
+_CARRY_FORWARD_TEST_DIRS = frozenset({"tests", "test", "__tests__"})
+_CARRY_FORWARD_TEST_EXTS = frozenset({
+    ".py", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".cs",
+})
+_CARRY_FORWARD_TEST_FILE_RE = re.compile(
+    r"^(?:test_[\w.-]+\.py|[\w.-]+_test\.py|"
+    r"[\w.-]+\.(?:test|spec)\.(?:ts|tsx|js|jsx|mjs|cjs)|"
+    r"[\w.-]+tests\.cs)$",
+    re.I,
+)
+
+
+def is_carry_forward_doc_or_test_path(path: str) -> bool:
+    try:
+        if safe_relative(path) != path:
+            return False
+    except ValueError:
+        return False
+    lower = path.casefold()
+    if any(lower.startswith(prefix) for prefix in _CARRY_FORWARD_REJECT_PREFIXES):
+        return False
+    parts = PurePosixPath(path).parts
+    if not parts:
+        return False
+    lower_parts = [segment.casefold() for segment in parts]
+    if lower.startswith("packages/core/tools/") and "tests" not in lower_parts[:-1]:
+        return False
+    if any(segment in _CARRY_FORWARD_REJECT_SEGMENTS for segment in lower_parts[:-1]):
+        return False
+    name_lower = lower_parts[-1]
+    if (name_lower in _CARRY_FORWARD_REJECT_NAMES
+            or name_lower.endswith((".instructions.md", ".agent.md", ".prompt.md"))):
+        return False
+    if name_lower.endswith(".md"):
+        return True
+    ext = PurePosixPath(name_lower).suffix
+    if ext not in _CARRY_FORWARD_TEST_EXTS or ".config." in name_lower:
+        return False
+    in_test_dir = any(
+        segment in _CARRY_FORWARD_TEST_DIRS
+        or segment.endswith((".tests", ".contracttests", ".integrationtests"))
+        for segment in lower_parts[:-1]
+    )
+    return bool(in_test_dir or _CARRY_FORWARD_TEST_FILE_RE.fullmatch(name_lower))
+
+
+def is_carry_forward_ready(root: Path, rec: dict, receipt: dict) -> bool:
+    try:
+        if rec.get("verdict") != "READY" or not (root / ".git").exists():
+            return False
+        review_head = rec.get("head")
+        receipt_head = receipt.get("head")
+        rec_branch = rec.get("branch")
+        rec_base = rec.get("base")
+        if (not isinstance(review_head, str) or not SHA_RE.fullmatch(review_head)
+                or not isinstance(receipt_head, str) or not SHA_RE.fullmatch(receipt_head)
+                or review_head == receipt_head
+                or not isinstance(rec_branch, str) or not rec_branch.startswith("work/")
+                or rec_branch != receipt.get("branch")
+                or not isinstance(rec_base, str) or not SHA_RE.fullmatch(rec_base)
+                or rec_base != receipt.get("base")):
+            return False
+        if local_branch_sha(root, rec_branch) != receipt_head:
+            return False
+        if run(["git", "--no-optional-locks", "merge-base", "--is-ancestor",
+                rec_base, review_head], root, check=False).returncode != 0:
+            return False
+        if run(["git", "--no-optional-locks", "merge-base", "--is-ancestor",
+                review_head, receipt_head], root, check=False).returncode != 0:
+            return False
+        merges = run(
+            ["git", "--no-optional-locks", "rev-list", "--merges",
+             f"{review_head}..{receipt_head}"],
+            root, check=False,
+        )
+        if merges.returncode != 0 or merges.stdout.strip():
+            return False
+        commits_res = run(
+            ["git", "--no-optional-locks", "rev-list", f"{review_head}..{receipt_head}"],
+            root, check=False,
+        )
+        commits = [sha for sha in commits_res.stdout.splitlines() if sha]
+        if commits_res.returncode != 0 or not commits:
+            return False
+        raw_diff = subprocess_bytes(
+            root, "diff", "--no-renames", "--name-only", "-z", review_head, receipt_head, "--",
+        )
+        delta_paths = {
+            part.decode("utf-8", errors="strict")
+            for part in raw_diff.split(b"\0") if part
+        }
+        for sha in commits:
+            if not SHA_RE.fullmatch(sha):
+                return False
+            raw_commit = subprocess_bytes(
+                root, "diff-tree", "--no-commit-id", "--root", "-r",
+                "--no-renames", "--name-only", "-z", sha, "--",
+            )
+            delta_paths.update(
+                part.decode("utf-8", errors="strict")
+                for part in raw_commit.split(b"\0") if part
+            )
+        return bool(delta_paths) and all(
+            is_carry_forward_doc_or_test_path(path) for path in delta_paths
+        )
+    except (ValueError, OSError, subprocess.SubprocessError, UnicodeDecodeError):
+        return False
+
+
+def receipt_review_state(root: Path, receipt: dict) -> dict:
+    slug = str(receipt.get("subject") or "")
+    required = receipt.get("risk") == "elevated"
+    relative = f".project-forge/review-{slug}.md" if slug else ".project-forge/review.md"
+    rec: dict = {"pass": 0}
+    if slug and (root / relative).exists():
+        rec = review_record(root, slug)
+    verdict = rec.get("verdict")
+    head = rec.get("head")
+    head_match = bool(head and head == receipt.get("head"))
+    carried_forward = bool(
+        not head_match and verdict == "READY"
+        and is_carry_forward_ready(root, rec, receipt)
+    )
+    ready = (not required) or (verdict == "READY" and (head_match or carried_forward))
+    state = {
+        "required": required,
+        "pass": rec.get("pass", 0),
+        "verdict": verdict,
+        "head": head,
+        "currentHeadMatch": head_match,
+        "carriedForward": carried_forward,
+        "ready": ready,
+        "path": relative,
+    }
+    if carried_forward and isinstance(head, str):
+        state["carriedFromHead"] = head
+        state["summary"] = (
+            f"READY (carried forward from {head[:12]} across docs/test-only delta)"
+        )
+    return state
+
+
+def sanitize_failure_text(text: str, *, max_lines: int = 80,
+                          max_chars: int = 8000) -> str:
+    cleaned = ANSI_RE.sub("", text or "").replace("\r\n", "\n").replace("\r", "\n")
+    for _, pattern in SECRET_PATTERNS:
+        cleaned = pattern.sub("[REDACTED]", cleaned)
+    raw_lines = [line.rstrip() for line in cleaned.splitlines() if line.strip()]
+    if len(raw_lines) > max_lines:
+        raw_lines = raw_lines[-max_lines:]
+    joined = "\n".join(raw_lines)
+    if len(joined) > max_chars:
+        joined = joined[-max_chars:]
+    return joined
+
+
+def failures_directory(root: Path) -> Path:
+    common = Path(git(root, "rev-parse", "--git-common-dir"))
+    resolved = common if common.is_absolute() else (root / common).resolve()
+    if resolved.is_symlink():
+        fail("Git common directory symlink refused")
+    return resolved / "project-forge/failures"
+
+
+def extract_actions_run_id(url: object) -> str | None:
+    if not isinstance(url, str):
+        return None
+    match = ACTION_RUN_URL_RE.match(url.strip())
+    return match.group(1) if match else None
+
+
+def capture_failure_digest(
+    root: Path, *, kind: str, slug: str, headline: str,
+    log_text: str = "", checks: list[dict] | None = None,
+    receipt: dict | None = None, target_dir: Path | None = None,
+    repo: str | None = None, fetch_gh_logs: bool = True,
+) -> dict:
+    if not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", kind):
+        fail("Invalid failure digest kind")
+    safe_slug = re.sub(r"[^a-z0-9.-]+", "-", slug.lower()).strip("-")
+    if not safe_slug:
+        fail("Invalid failure digest identifier")
+    directory = target_dir if target_dir is not None else failures_directory(root)
+    if directory.exists() and directory.is_symlink():
+        fail("Failure digest directory symlink refused")
+    directory.mkdir(parents=True, exist_ok=True)
+    failed_checks = [
+        item for item in (checks or [])
+        if item.get("bucket") in {"fail", "cancel", "skipping"}
+    ]
+    run_ids: list[str] = []
+    for item in failed_checks:
+        run_id = extract_actions_run_id(item.get("url"))
+        if run_id and run_id not in run_ids:
+            run_ids.append(run_id)
+    effective_repo = repo or (receipt.get("repo") if receipt else None)
+    collected = log_text
+    if (fetch_gh_logs and not collected.strip() and run_ids
+            and effective_repo and effective_repo != "local"
+            and shutil.which("gh") is not None):
+        snippets = []
+        for run_id in run_ids[:2]:
+            res = run(
+                ["gh", "run", "view", run_id, "--repo", effective_repo, "--log-failed"],
+                root, timeout=30, check=False,
+            )
+            chunk = (res.stdout or res.stderr or "").strip()
+            if chunk:
+                snippets.append(f"--- Run {run_id} ---\n{chunk}")
+        collected = "\n".join(snippets)
+    excerpt = sanitize_failure_text(collected, max_lines=80, max_chars=8000)
+    lines = [f"# Failure Digest ({kind}): {slug}", "", f"Headline: {headline}"]
+    if receipt:
+        lines.append(f"Branch: {receipt.get('branch')} @ {receipt.get('head')}")
+        lines.append(f"Base: {receipt.get('base')}")
+        if receipt.get("spec"):
+            lines.append(f"Spec: {receipt['spec'].get('path')}")
+        if receipt.get("scope"):
+            lines.append("Scope: " + ", ".join(receipt["scope"]))
+    if failed_checks:
+        lines.append("Failed Checks:")
+        for item in failed_checks:
+            url_suffix = f" ({item['url']})" if item.get("url") else ""
+            lines.append(f"- {item.get('name')}: {item.get('state') or item.get('bucket')}{url_suffix}")
+    if excerpt:
+        lines.extend(["", "## Log Excerpt", "```text", excerpt, "```"])
+    content = "\n".join(lines) + "\n"
+    dest = directory / f"{kind}-{safe_slug}.md"
+    if dest.is_symlink():
+        fail("Failure digest file symlink refused")
+    with tempfile.NamedTemporaryFile(
+        mode="w", encoding="utf-8", dir=directory, prefix=".failure-",
+        suffix=".tmp", delete=False,
+    ) as handle:
+        tmp = Path(handle.name)
+        handle.write(content)
+    try:
+        os.replace(tmp, dest)
+    finally:
+        if tmp.exists():
+            tmp.unlink(missing_ok=True)
+    return {
+        "kind": kind,
+        "path": str(dest),
+        "excerpt": excerpt,
+        "failedRunIds": run_ids,
+    }
+
+
+def read_failure_digest(root: Path, kind: str, slug: str) -> dict | None:
+    try:
+        path = failures_directory(root) / f"{kind}-{slug.lower()}.md"
+        if not path.is_file() or path.is_symlink():
+            return None
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except (ValueError, OSError):
+        return None
+    excerpt = ""
+    marker = "## Log Excerpt\n```text\n"
+    if marker in text:
+        body = text.split(marker, 1)[1]
+        excerpt = body.rsplit("\n```", 1)[0]
+    else:
+        excerpt = sanitize_failure_text(text, max_lines=40, max_chars=4000)
+    run_ids = list(dict.fromkeys(
+        re.findall(r"/actions/runs/([1-9]\d*)", text),
+    ))
+    return {"kind": kind, "path": str(path), "excerpt": excerpt, "failedRunIds": run_ids}
+
+
+def clear_failure_digest(root: Path, kind: str, slug: str) -> None:
+    try:
+        path = failures_directory(root) / f"{kind}-{slug.lower()}.md"
+    except ValueError:
+        return
+    if path.exists() and not path.is_symlink():
+        path.unlink(missing_ok=True)
+
+
+def clear_completed_ticket_artifacts(root: Path, slug: str) -> None:
+    project_metadata = receipt_path(root, slug).parent.parent
+    untracked = []
+    for kind in ("review", "blocker"):
+        relative = f".project-forge/{kind}-{slug}.md"
+        path = root / relative
+        refuse_symlink_components(root, path)
+        if not path.exists():
+            continue
+        if not path.is_file():
+            fail(f"Completed ticket artifact must be a regular file: {relative}")
+        tracked = run(["git", "ls-files", "--error-unmatch", "--", relative], root, check=False)
+        if tracked.returncode == 1:
+            untracked.append(path)
+        elif tracked.returncode != 0:
+            fail(f"Unable to verify whether {relative} is tracked: git exit {tracked.returncode}")
+
+    retractions = project_metadata / "review-retractions" / slug
+    failures = project_metadata / "failures"
+    for directory in (retractions.parent, retractions, failures):
+        refuse_symlink_components(project_metadata.parent, directory)
+        if directory.exists() and not directory.is_dir():
+            fail(f"Completed ticket artifact directory is not a directory: {directory.name}")
+    retraction_files = list(retractions.iterdir()) if retractions.is_dir() else []
+    for path in retraction_files:
+        refuse_symlink_components(project_metadata.parent, path)
+        if path.suffix != ".json" or not REVIEW_RETRACTION_ID.fullmatch(path.stem) or not path.is_file():
+            fail(f"Unexpected review retraction entry for work item {slug}")
+    for kind in ("ci", "rebase"):
+        path = failures / f"{kind}-{slug}.md"
+        refuse_symlink_components(project_metadata.parent, path)
+        if path.exists() and not path.is_file():
+            fail(f"Completed ticket failure digest must be a regular file: {path.name}")
+
+    for path in untracked + retraction_files:
+        path.unlink(missing_ok=True)
+    if retractions.is_dir():
+        retractions.rmdir()
+    for kind in ("ci", "rebase"):
+        clear_failure_digest(root, kind, slug)
+
+
+def retire_completed_delivery(
+    root: Path, receipt: dict, *, pr_number: int | None, merge_sha: str | None,
+) -> None:
+    slug = receipt["subject"]
+    stored = load_receipt(root, slug)
+    if stored is None or any(
+        stored.get(key) != receipt.get(key) for key in ("repo", "branch", "head", "base", "spec")
+    ):
+        fail(f"Delivery receipt changed before finalizing work item {slug}; refresh status")
+    clear_completed_ticket_artifacts(root, slug)
+    if not retire_receipt(root, slug, expected_head=receipt["head"],
+                          pr_number=pr_number, merge_sha=merge_sha):
+        fail(f"Unable to retire the completed receipt for work item {slug}; refresh status")
+
+
+def resolve_copilot_binary() -> str | None:
+    candidates = []
+    which_hit = shutil.which("copilot")
+    if which_hit:
+        candidates.append(Path(which_hit))
+    candidates.append(Path.home() / ".local/bin/copilot")
+    for candidate in candidates:
+        try:
+            resolved = candidate.resolve()
+            if resolved.is_file() and os.access(resolved, os.X_OK):
+                return str(resolved)
+        except OSError:
+            continue
+    return None
+
+
+def preview_failure_digest_readonly(
+    root: Path, *, slug: str, checks: list[dict] | None = None,
+    repo: str | None = None,
+) -> dict | None:
+    try:
+        existing = read_failure_digest(root, "ci", slug)
+        if existing is not None:
+            return existing
+        failed_checks = [
+            item for item in (checks or [])
+            if item.get("bucket") in {"fail", "cancel", "skipping"}
+        ]
+        run_ids: list[str] = []
+        for item in failed_checks:
+            run_id = extract_actions_run_id(item.get("url"))
+            if run_id and run_id not in run_ids:
+                run_ids.append(run_id)
+        snippets = []
+        if run_ids and repo and repo != "local" and shutil.which("gh") is not None:
+            for run_id in run_ids[:2]:
+                res = run(
+                    ["gh", "run", "view", run_id, "--repo", repo, "--log-failed"],
+                    root, timeout=20, check=False,
+                )
+                chunk = (res.stdout or res.stderr or "").strip()
+                if chunk:
+                    snippets.append(f"--- Run {run_id} ---\n{chunk}")
+        excerpt = sanitize_failure_text("\n".join(snippets), max_lines=80, max_chars=8000)
+        if not excerpt and not run_ids:
+            return None
+        return {"kind": "ci", "path": None, "excerpt": excerpt, "failedRunIds": run_ids}
+    except (ValueError, OSError, subprocess.SubprocessError):
+        return None
+
+
+def sanitize_release_diagnosis_context(context: object = None) -> dict:
+    if context is None:
+        context = {}
+    if not isinstance(context, dict):
+        fail("Release diagnosis context must be a JSON object")
+    cockpit_state = context.get("cockpitState")
+    if not isinstance(cockpit_state, str) or cockpit_state not in ALLOWED_DIAGNOSIS_COCKPIT_STATES:
+        cockpit_state = "BLOCKED" if context == {} else "UNKNOWN"
+    state = context.get("state")
+    if not isinstance(state, str) or state not in ALLOWED_DIAGNOSIS_STATES:
+        state = "BLOCKED" if context == {} else "UNKNOWN"
+    raw_stage = context.get("stage") if "stage" in context else context.get("nextStage")
+    stage = raw_stage if isinstance(raw_stage, str) and raw_stage in ALLOWED_DIAGNOSIS_STAGES else "OTHER_STAGE"
+    raw_gate = context.get("humanGate") or "NONE"
+    gate = raw_gate if isinstance(raw_gate, str) and raw_gate in ALLOWED_DIAGNOSIS_GATES else "NONE"
+    raw_scope = context.get("scope")
+    scope = raw_scope if isinstance(raw_scope, str) and raw_scope in ALLOWED_DIAGNOSIS_SCOPES else "UNKNOWN"
+    raw_checks = context.get("checks")
+    checks: dict[str, str] = {}
+    if isinstance(raw_checks, dict):
+        for key in ALLOWED_DIAGNOSIS_CHECK_KEYS:
+            val = raw_checks.get(key)
+            if isinstance(val, str) and val in ALLOWED_DIAGNOSIS_CHECK_STATES:
+                checks[key] = val
+    raw_digest = context.get("digest") if isinstance(context.get("digest"), dict) else {}
+    target_kind = raw_digest.get("targetKind")
+    if not isinstance(target_kind, str) or target_kind not in ALLOWED_DIAGNOSIS_TARGETS:
+        target_kind = "other"
+    raw_classes = raw_digest.get("errorClasses")
+    classes: list[str] = []
+    if isinstance(raw_classes, (list, tuple)):
+        for item in raw_classes:
+            if (isinstance(item, str) and item in ALLOWED_DIAGNOSIS_ERROR_CLASSES
+                    and item not in classes and len(classes) < 4):
+                classes.append(item)
+    if not classes:
+        classes = ["unclassified_blocker"]
+    return {
+        "cockpitState": cockpit_state,
+        "state": state,
+        "stage": stage,
+        "humanGate": gate,
+        "scope": scope,
+        "checks": checks,
+        "digest": {
+            "present": bool(raw_digest.get("present") is True),
+            "targetKind": target_kind,
+            "errorClasses": classes,
+            "rerunEligible": bool(raw_digest.get("rerunEligible") is True),
+            "verifyRecoveryEligible": bool(raw_digest.get("verifyRecoveryEligible") is True),
+            "hasFailedRun": bool(raw_digest.get("hasFailedRun") is True),
+        },
+    }
+
+
+def copilot_command_args(
+    root: Path, role: str, selector: str | None = None, *,
+    source: bool = False, digest_path: str | None = None,
+    diagnosis_context: dict | None = None,
+    record_launch: bool = False, telemetry_dir: Path | None = None,
+) -> dict:
+    if role not in COPILOT_ROLE_TIERS:
+        fail(f"Unsupported Copilot CLI role: {role}")
+    tier, mode = COPILOT_ROLE_TIERS[role]
+    registry = load_registry(root)
+    model = model_for(registry, tier)
+    slug = spec_slug(selector) if selector is not None else None
+    if record_launch and role == "fix-ci" and slug and not digest_path and (root / ".git").exists():
+        try:
+            stored = load_receipt(root, slug)
+            existing = read_failure_digest(root, "ci", slug)
+            if existing is None and stored is not None:
+                prs = list_branch_prs(root, stored["repo"], stored["branch"]) if stored.get("repo") != "local" else []
+                open_pr = next((p for p in prs if p.get("state") == "OPEN"), None)
+                checks = required_checks(root, stored["repo"], int(open_pr["number"]))[1] if open_pr else []
+                captured = capture_failure_digest(
+                    root, kind="ci", slug=slug,
+                    headline=f"CI failure on {stored['branch']} @ {stored['head'][:12]}",
+                    checks=checks, receipt=stored, repo=stored.get("repo"),
+                )
+                digest_path = captured["path"]
+        except (ValueError, OSError, subprocess.SubprocessError):
+            pass
+    ship_hint = (
+        f"python3 -B tools/dev/forge.py ship --issue {slug} ..."
+        if source and slug else
+        f"python3 -B tools/project-forge-core/forge_cli.py ship --id {slug} ..."
+        if slug else "ship"
+    )
+    if role == "implement":
+        if not slug:
+            fail("implement role requires a work-item selector")
+        spec_rel = f".project-forge/spec-{slug}.md"
+        fallback = f"/implement-work-item {slug}"
+        prompt = (
+            f"/implement-work-item {slug} — {spec_rel} is approved; "
+            f"implement within scope, run focused checks, and run {ship_hint}"
+        )
+    elif role == "review":
+        if not slug:
+            fail("review role requires a work-item selector")
+        spec_rel = f".project-forge/spec-{slug}.md"
+        fallback = (
+            f"/review-work-item {slug} — Builder-invoked pre-PR local review: {spec_rel} is Builder-approved "
+            "and PR/GitHub CI runs follow READY in Delivery Cockpit; apply the Constitution home-project "
+            "material-risk rule (no hypothetical/synthetic-mock blockers)."
+        )
+        prompt = (
+            f"{fallback} Compare the full Work Item, approved spec, and current diff, verify native/test "
+            "evidence on disk, and record the structured JSON verdict via review-record --record."
+        )
+    elif role == "unblock":
+        if not slug:
+            fail("unblock role requires a work-item selector")
+        fallback = f"/unblock {slug}"
+        prompt = f"/unblock {slug} — inspect .project-forge/blocker-{slug}.md and resolve the blocker."
+    elif role == "fix-ci":
+        if not slug:
+            fail("fix-ci role requires a work-item selector")
+        target_digest = digest_path or str(failures_directory(root) / f"ci-{slug}.md")
+        fallback = f"Read {target_digest} and .project-forge/spec-{slug}.md, fix the failing CI check locally, validate, and run ship."
+        prompt = (
+            f"Read the pre-extracted CI failure digest at {target_digest} and .project-forge/spec-{slug}.md "
+            "(do not dump full raw Actions logs unless that excerpt is insufficient). "
+            f"Apply the minimal fix on branch work/{slug}, run the failing local test, and run {ship_hint} "
+            f"(stop and write .project-forge/blocker-{slug}.md after 2 failed targeted fixes)."
+        )
+    elif role == "fix-review":
+        if not slug:
+            fail("fix-review role requires a work-item selector")
+        fallback = f"Read .project-forge/review-{slug}.md and .project-forge/spec-{slug}.md, address the blocking findings, validate, and run ship."
+        prompt = (
+            f"Read .project-forge/review-{slug}.md and .project-forge/spec-{slug}.md, "
+            f"resolve all BLOCKING / EVIDENCE GAP findings on work/{slug}, run focused validation, and run {ship_hint}"
+        )
+    elif role == "fix-rebase":
+        if not slug:
+            fail("fix-rebase role requires a work-item selector")
+        target_digest = digest_path or str(failures_directory(root) / f"rebase-{slug}.md")
+        fallback = f"Read {target_digest} and sync branch work/{slug} cleanly with origin/main, validate, and run ship."
+        prompt = (
+            f"Read {target_digest} and .project-forge/spec-{slug}.md, sync branch work/{slug} "
+            f"with origin/main, resolve conflicts or regressions, run focused checks, and run {ship_hint}"
+        )
+    else:
+        projected = sanitize_release_diagnosis_context(diagnosis_context)
+        projected_json = json.dumps(projected, separators=(",", ":"), sort_keys=True)
+        prompt = (
+            "Advisory read-only release blocker classification. "
+            "Using ONLY this sanitized status and failure-digest summary "
+            "(do not read files, run commands, or call tools): "
+            f"{projected_json} "
+            "Classify concisely in at most 5 short plain-text bullets: "
+            "(1) likely root-cause category (transient CI vs verify-only recovery vs code/contract/policy blocker), "
+            "(2) recommended safe recovery action (Re-run Failed CI Jobs, Run Safe Verify Recovery, or Start Release Hotfix), and "
+            "(3) local evidence to inspect before acting."
+        )
+        fallback = prompt
+    session_id = str(uuid.uuid4())
+    phase_tag = COPILOT_ROLE_PHASES[role]
+    session_name = (
+        "forge:diagnose-release"
+        if role == "diagnose-release"
+        else f"forge:{phase_tag}:{slug or 'workspace'}"
+    )
+    denies = (
+        DIAGNOSE_RELEASE_DENY_TOOLS if role == "diagnose-release"
+        else REVIEW_DENY_TOOLS if mode == "prompt"
+        else WORKER_DENY_TOOLS
+    )
+    extra_flags = DIAGNOSE_RELEASE_FLAGS if role == "diagnose-release" else ()
+    flag = "-p" if mode == "prompt" else "-i"
+    args = [
+        "--session-id", session_id,
+        "-n", session_name,
+        "--model", model,
+        "--disable-builtin-mcps",
+        *extra_flags,
+        *(f"--deny-tool={rule}" for rule in denies),
+        flag, prompt,
+    ]
+    executable = resolve_copilot_binary()
+    if record_launch and executable is not None:
+        if slug and role in {"fix-ci", "fix-review", "fix-rebase", "unblock"} and (root / ".git").exists():
+            bump_receipt_counter(root, slug, "aiFixRuns")
+        repo_name = None
+        try:
+            if (root / ".git").exists():
+                repo_name = origin_repository(root) or "local"
+        except ValueError:
+            pass
+        record_agent_launch_telemetry(
+            root=root,
+            session_id=session_id,
+            repo=repo_name,
+            subject=slug,
+            phase=phase_tag,
+            tier=tier,
+            model=model,
+            telemetry_dir=telemetry_dir,
+        )
+    return {
+        "available": executable is not None,
+        "executable": executable,
+        "args": args,
+        "sessionId": session_id,
+        "sessionName": session_name,
+        "phase": phase_tag,
+        "mode": mode,
+        "role": role,
+        "tier": tier,
+        "model": model,
+        "slug": slug,
+        "fallbackCommand": fallback,
+        "prompt": prompt,
+    }
+
+
+def emit_stream_event(event: str, **fields) -> None:
+    payload = {"schemaVersion": STREAM_SCHEMA_VERSION, "event": event, **fields}
+    sys.stdout.write(json.dumps(payload, sort_keys=True) + "\n")
+    sys.stdout.flush()
+
+
+def run_review_stream(
+    root: Path, selector: str, *, source: bool = False, emit=None,
+) -> dict:
+    slug = spec_slug(selector)
+    receipt = load_receipt(root, slug)
+    target_branch = receipt["branch"] if receipt else f"work/{slug}"
+    branches = worktree_branches(root)
+    target_wt = Path(branches[target_branch]) if target_branch in branches else root
+    orig_branch = None
+    switched = False
+    if target_wt == root:
+        current = git(root, "branch", "--show-current")
+        if current != target_branch and local_branch_sha(root, target_branch) is not None:
+            if git_operations_active(root) or not tracked_worktree_clean(root):
+                fail(f"Clean current checkout before switching to {target_branch} for review")
+            orig_branch = current
+            git(root, "switch", target_branch)
+            switched = True
+    try:
+        spec_cmd = copilot_command_args(
+            target_wt, "review", slug, source=source, record_launch=True,
+        )
+        if not spec_cmd["available"] or not spec_cmd["executable"]:
+            fail(f"GitHub Copilot CLI is unavailable; copy '{spec_cmd['fallbackCommand']}' instead")
+        if emit:
+            emit("progress", phase="review")
+            emit("substep", message=f"Running independent review ({spec_cmd['model']}) on {target_branch}…")
+        proc = subprocess.Popen(
+            [spec_cmd["executable"], *spec_cmd["args"]],
+            cwd=target_wt, stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+        )
+        assert proc.stdout is not None
+        tail: list[str] = []
+        for raw_line in proc.stdout:
+            clean_line = sanitize_failure_text(raw_line, max_lines=1, max_chars=400)
+            if clean_line:
+                tail.append(clean_line)
+                tail = tail[-20:]
+                if emit:
+                    emit("substep", message=clean_line)
+        code = proc.wait(timeout=900)
+        recorded = review_record(target_wt, slug)
+        if code != 0 and recorded.get("pass", 0) == 0:
+            detail = "\n".join(tail[-5:]) or f"exit code {code}"
+            fail(f"Copilot CLI review did not record a verdict ({detail})")
+        return recorded
+    finally:
+        if switched and orig_branch:
+            run(["git", "switch", orig_branch], root, check=False)
+
+
+def ship_next_steps(receipt: dict) -> list[str]:
+    subject = receipt.get("subject")
+    branch = receipt.get("branch")
+    risk = receipt.get("risk")
+    if (not isinstance(subject, str)
+            or not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", subject)
+            or not isinstance(branch, str) or not branch.startswith("work/")
+            or "\n" in branch or "\r" in branch
+            or risk not in {"light", "standard", "elevated"}):
+        fail("Delivery receipt cannot produce safe next steps")
+    steps = []
+    if risk == "elevated":
+        steps.append(f"Open + New Chat -> Terra (gpt-6.1-terra) and paste: /review-work-item {subject}")
+    if receipt.get("repo") == "local":
+        steps.append(f"Inspect the latest commit with git show HEAD and keep {branch} local; Deliver requires a GitHub origin.")
+    else:
+        prefix = (
+            "Once review is READY and the Builder accepts pre-PR preparation, click"
+            if risk == "elevated" else "Click"
+        )
+        steps.append(f'{prefix} "Deliver" in the Project Forge sidebar (0 tokens) to push {branch} and open the PR.')
+    return steps
+
+
+def tracked_worktree_clean(root: Path) -> bool:
+    for args in (("diff", "--quiet"), ("diff", "--cached", "--quiet")):
+        result = run(["git", "--no-optional-locks", *args], root, check=False)
+        if result.returncode not in {0, 1}:
+            fail("Unable to inspect tracked worktree state")
+        if result.returncode == 1:
+            return False
+    return True
+
+
+def git_operations_active(root: Path) -> bool:
+    markers = (
+        "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "BISECT_LOG",
+        "rebase-apply", "rebase-merge", "sequencer",
+    )
+    for marker in markers:
+        path = Path(git(root, "rev-parse", "--git-path", marker))
+        if not path.is_absolute():
+            path = root / path
+        if path.exists():
+            return True
+    return False
+
+
+def worktree_branches(root: Path) -> dict[str, str]:
+    output = git(root, "worktree", "list", "--porcelain")
+    branches = {}
+    active_path = None
+    for line in output.splitlines() + [""]:
+        if line.startswith("worktree "):
+            active_path = line[9:]
+        elif line.startswith("branch refs/heads/") and active_path:
+            branches[line[len("branch refs/heads/"):]] = active_path
+        elif not line:
+            active_path = None
+    branches.pop("", None)
+    return branches
+
+
+def verified_origin(root: Path) -> str:
+    repo = origin_repository(root)
+    if not repo:
+        fail("Canonical GitHub origin is unavailable")
+    urls = run(["git", "remote", "get-url", "--push", "--all", "origin"],
+               root, check=False)
+    if urls.returncode:
+        fail("Origin push destination is unavailable")
+    destinations = [line.strip() for line in urls.stdout.splitlines() if line.strip()]
+    parsed = []
+    for url in destinations:
+        match = re.fullmatch(
+            r"(?:https://github\.com/|ssh://git@github\.com/)([\w.-]+/[\w.-]+?)(?:\.git)?/?",
+            url, re.I,
+        ) or re.fullmatch(r"git@github\.com:([\w.-]+/[\w.-]+?)(?:\.git)?", url, re.I)
+        parsed.append(match.group(1).lower() if match else None)
+    if len(parsed) != 1 or parsed[0] != repo.lower():
+        fail("Origin push destination does not match the canonical repository")
+    return repo
+
+
+def branch_work_item(root: Path, selector: str) -> dict:
+    root = root.resolve()
+    if Path(git(root, "rev-parse", "--show-toplevel")).resolve() != root:
+        fail("Select the exact repository root")
+    slug = spec_slug(selector)
+    target = "work/" + slug
+    repo = verified_origin(root)
+    if git_operations_active(root):
+        fail("A Git operation is in progress")
+    if not tracked_worktree_clean(root):
+        fail("Tracked worktree changes must be committed or resolved before branching")
+    branches = worktree_branches(root)
+    current = git(root, "branch", "--show-current")
+    if current == target:
+        return _branch_result_with_status(
+            {"status": "UNCHANGED", "repo": repo, "branch": target,
+             "head": git(root, "rev-parse", "HEAD")},
+            root, repo, selector,
+        )
+    if current.startswith("work/"):
+        fail("Refusing to switch away from another work-item branch")
+    if current != "main":
+        fail("Branch requires a verified main or the matching work-item branch")
+    if target in branches and branches[target] != str(root):
+        fail("Target work-item branch is checked out in another worktree")
+    before = git(root, "rev-parse", "HEAD")
+    fetch = run(["git", "fetch", "--no-tags", "origin", "main"], root, timeout=60, check=False)
+    if fetch.returncode:
+        fail("Unable to fetch origin main")
+    remote_main = git(root, "rev-parse", "--verify", "origin/main^{commit}")
+    if remote_main != before:
+        if run(["git", "merge-base", "--is-ancestor", before, remote_main],
+               root, check=False).returncode == 0:
+            result = run(["git", "merge", "--ff-only", "origin/main"],
+                         root, check=False)
+            if result.returncode:
+                fail("Unable to fast-forward main")
+        elif run(["git", "merge-base", "--is-ancestor", remote_main, before],
+                 root, check=False).returncode == 0:
+            fail("Local main is ahead of origin/main; refusing to branch")
+        else:
+            fail("Local main has diverged from origin/main; refusing to branch")
+    if local_branch_sha(root, target) is not None:
+        result = run(["git", "switch", target], root, check=False)
+    else:
+        remote_ref = run(
+            ["git", "ls-remote", "--exit-code", "origin", "refs/heads/" + target],
+            root, check=False,
+        )
+        if remote_ref.returncode == 0 and remote_ref.stdout.strip():
+            fetch_branch = run(
+                ["git", "fetch", "--no-tags", "origin",
+                 f"refs/heads/{target}:refs/remotes/origin/{target}"],
+                root, timeout=60, check=False,
+            )
+            if fetch_branch.returncode:
+                fail("Unable to inspect the existing remote work-item branch")
+            result = run(
+                ["git", "switch", "--track", "-c", target, "origin/" + target],
+                root, check=False,
+            )
+        elif remote_ref.returncode not in {0, 2}:
+            fail("Unable to inspect the remote work-item branch")
+        else:
+            result = run(["git", "switch", "-c", target], root, check=False)
+    if result.returncode:
+        fail("Unable to select the work-item branch")
+    if git_operations_active(root) or not tracked_worktree_clean(root):
+        fail("Tracked worktree state changed while creating the work-item branch")
+    return _branch_result_with_status(
+        {"status": "READY", "repo": repo, "branch": target,
+         "base": git(root, "rev-parse", "origin/main"),
+         "head": git(root, "rev-parse", "HEAD")},
+        root, repo, selector,
+    )
 
 
 def resolve_work_item(root: Path, selector: str | None, source: str) -> dict:
@@ -794,12 +3195,52 @@ def resolve_work_item(root: Path, selector: str | None, source: str) -> dict:
     }
 
 
+def doc_impact_hints(root: Path) -> list[dict]:
+    root = root.resolve()
+    hints = []
+    data_doc = root / "docs/architecture/DATA.md"
+    refuse_symlink_components(root, data_doc)
+    has_data_doc = data_doc.is_file()
+    if has_data_doc:
+        hints.append({
+            "path": "docs/architecture/DATA.md",
+            "kind": "permanent-doc",
+            "when": "SQLite, schema, migration, DbContext, or store contract changes",
+            "guidance": (
+                "Declare docs/architecture/DATA.md in Permanent Docs Impact: and "
+                "include it in ship --allow-path when persistence contracts change."
+            ),
+        })
+    rollout = root / "LOCAL_ROLLOUT.json"
+    refuse_symlink_components(root, rollout)
+    if rollout.is_file():
+        local_deploy_doc = root / "docs/project-forge/LOCAL_APPLICATION_DEPLOYMENT.md"
+        refuse_symlink_components(root, local_deploy_doc)
+        companion = (
+            " alongside docs/architecture/DATA.md" if has_data_doc else ""
+        )
+        hints.append({
+            "path": "docs/project-forge/LOCAL_APPLICATION_DEPLOYMENT.md",
+            "trigger": "LOCAL_ROLLOUT.json",
+            "exists": local_deploy_doc.is_file(),
+            "kind": "local-rollout-migration-guide",
+            "when": "enrolled https://localhost schema, migration, or rollout changes",
+            "guidance": (
+                "LOCAL_ROLLOUT.json is present; consult "
+                "docs/project-forge/LOCAL_APPLICATION_DEPLOYMENT.md"
+                f"{companion} when planning enrolled local HTTPS schema or rollout upgrades."
+            ),
+        })
+    return hints
+
+
 def preflight(root: Path, selector: str | None = None,
-              spec_path: str = ".project-forge/spec.md") -> dict:
+              spec_path: str | None = None) -> dict:
     root = root.resolve()
     source = workspace_source(root)
     state = git_state(root)
-    spec = spec_status(root, spec_path)
+    selected_spec, active_specs = select_spec(root, selector, spec_path)
+    spec = spec_status(root, selected_spec)
     checks = baseline_checks(root)
     git_origin = origin_repository(root)
     return {
@@ -808,10 +3249,12 @@ def preflight(root: Path, selector: str | None = None,
         "head": state["head"],
         "hasChanges": state["hasChanges"],
         "spec": spec,
+        "activeSpecs": active_specs,
         "workspaceSource": source,
         "workItem": resolve_work_item(root, selector, source),
         "baselineChecks": checks,
         "declaredCommands": declared_commands(root),
+        "docImpactHints": doc_impact_hints(root),
         "sessionWarning": session_warning(root),
     }
 
@@ -840,10 +3283,34 @@ def changed_paths(root: Path) -> dict[str, list[str]]:
     }
 
 
-def commits_in_range(root: Path, base: str, head: str) -> list[str]:
-    merges = nul_paths(git(root, "rev-list", "--merges", base + ".." + head))
+def scoped_changed_paths(root: Path, allowed: list[str]) -> dict[str, list[str]]:
+    changed = changed_paths(root)
+    allowed_untracked = set(changed["untracked"]) & set(allowed)
+    return {
+        "staged": changed["staged"],
+        "unstaged": changed["unstaged"],
+        "untracked": sorted(allowed_untracked),
+    }
+
+
+def is_valid_main_sync_merge(root: Path, merge_commit: str, base: str) -> bool:
+    parts = git(root, "rev-list", "--parents", "-n", "1", merge_commit, check=False).split()
+    if len(parts) != 3 or parts[0] != merge_commit:
+        return False
+    return is_ancestor_commit(root, parts[2], base)
+
+
+def commits_in_range(
+    root: Path, base: str, head: str, *, allow_main_sync_merge: bool = True,
+) -> list[str]:
+    merges = [line for line in git(root, "rev-list", "--merges", base + ".." + head).splitlines() if line]
     if merges:
-        fail("Merge commits are not permitted in the delivery range")
+        if not allow_main_sync_merge or any(
+            not is_valid_main_sync_merge(root, merge_commit, base)
+            for merge_commit in merges
+        ):
+            fail("Merge commits are not permitted in the delivery range")
+        return [line for line in git(root, "rev-list", "--no-merges", base + ".." + head).splitlines() if line]
     return [line for line in git(root, "rev-list", base + ".." + head).splitlines() if line]
 
 
@@ -894,7 +3361,7 @@ def ensure_allowed_scope(root: Path, base: str, allowed: list[str]) -> dict:
     if run(["git", "merge-base", "--is-ancestor", base, head], root, check=False).returncode:
         fail("Base commit is not an ancestor of HEAD")
     commits, historic = committed_paths(root, base, head)
-    working = changed_paths(root)
+    working = scoped_changed_paths(root, allowed)
     changed = set(historic)
     changed.update(working["staged"])
     changed.update(working["unstaged"])
@@ -926,8 +3393,18 @@ def scan_blob(path: str, blob: bytes) -> None:
 
 
 def scan_candidate_blobs(root: Path, base: str, head: str,
-                         allowed: list[str]) -> dict:
-    commits = commits_in_range(root, base, head)
+                         allowed: list[str], *,
+                         allow_main_sync_merge: bool = True) -> dict:
+    commits = commits_in_range(
+        root, base, head, allow_main_sync_merge=allow_main_sync_merge,
+    )
+    diff_paths = [
+        safe_relative(p)
+        for p in nul_paths(git(root, "diff", "--name-only", "--no-renames", "-z", base, head))
+    ]
+    outside = set(diff_paths) - set(allowed)
+    if outside:
+        fail("Paths outside the approved allow-list: " + ", ".join(sorted(outside)))
     committed_count = 0
     for commit in commits:
         paths = nul_paths(git(
@@ -940,6 +3417,7 @@ def scan_candidate_blobs(root: Path, base: str, head: str,
             committed_count += 1
     staged = nul_paths(git(
         root, "diff", "--cached", "--name-only", "--diff-filter=ACMR", "-z", "--",
+        *allowed,
     ))
     for path in staged:
         path = safe_relative(path)
@@ -957,11 +3435,11 @@ def scan_candidate_blobs(root: Path, base: str, head: str,
             "stagedBlobs": len(staged), "workingTreePaths": len(allowed)}
 
 
-def subprocess_bytes(root: Path, *args: str) -> bytes:
+def subprocess_bytes(root: Path, *args: str, input_bytes: bytes | None = None) -> bytes:
     result = subprocess.run(
         ["git", "--no-optional-locks", *args], cwd=root,
         env={**os.environ, "GIT_OPTIONAL_LOCKS": "0", "GIT_TERMINAL_PROMPT": "0"},
-        capture_output=True, check=False, timeout=30,
+        input=input_bytes, capture_output=True, check=False, timeout=30,
     )
     if result.returncode:
         fail("Unable to read candidate Git blob")
@@ -1054,60 +3532,103 @@ def run_declared_tests(root: Path) -> list[dict]:
     return reports
 
 
+def _session_store_module(root: Path):
+    source = SOURCE_ROOT / "tools/copilot_usage/session_store.py"
+    consumer = root / "tools/project-forge-copilot-usage/session_store.py"
+    path = source if source.is_file() and not source.is_symlink() else consumer
+    if path.is_symlink() or not path.is_file():
+        fail("Session-store reader is unavailable")
+    if path == consumer and not path.resolve().is_relative_to(root.resolve()):
+        fail("Session-store reader is outside the selected workspace")
+    spec = importlib.util.spec_from_file_location("project_forge_session_store", path)
+    if spec is None or spec.loader is None:
+        fail("Session-store reader is unavailable")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 def session_warning(root: Path) -> dict:
-    database = Path.home() / ".copilot/session-store.db"
-    if not database.is_file():
-        return {"status": "unavailable"}
     try:
-        connection = sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True, timeout=0.05)
-        try:
-            connection.execute("PRAGMA query_only=ON")
-            tables = {row[0] for row in connection.execute(
-                "SELECT name FROM sqlite_master WHERE type='table'"
-            )}
-            if not {"assistant_usage_events", "sessions"}.issubset(tables):
-                return {"status": "unavailable"}
-            registry = load_registry(root)
-            heavy = {
-                model_for(registry, "review").lower(),
-                registry["tiers"]["architect"]["model"].lower(),
-                *(model.lower() for model in registry["tiers"]["architect"].get("candidates", [])),
-            }
-            placeholders = ",".join("?" for _ in heavy)
-            row = connection.execute(
-                "SELECT MAX(e.input_tokens), "
-                f"SUM(CASE WHEN lower(e.model) IN ({placeholders}) THEN 1 ELSE 0 END) "
-                "FROM assistant_usage_events e JOIN sessions s ON s.id=e.session_id "
-                "WHERE s.cwd=?",
-                (*sorted(heavy), str(root.resolve())),
-            ).fetchone()
-        finally:
-            connection.close()
-    except (OSError, sqlite3.Error, ValueError, KeyError, TypeError):
+        return _session_store_module(root).session_warning(
+            root, load_registry(root), latest_session_only=False,
+        )
+    except (OSError, ValueError, KeyError, TypeError):
         return {"status": "unavailable"}
-    maximum, turns = int(row[0] or 0), int(row[1] or 0)
-    thresholds = {"maxInputTokensPerCall": 90000, "maxHeavyModelTurns": 25}
-    return {
-        "status": "warn" if maximum > 90000 or turns > 25 else "ok",
-        "scope": "workspace-aggregate",
-        "maxInputTokensPerCall": maximum,
-        "heavyModelTurns": turns,
-        "thresholds": thresholds,
-    }
 
 
-def open_issue_matches(root: Path, selector: str | None) -> list[dict]:
+def open_issue_matches(root: Path, selector: str | None, *, strict: bool = False) -> list[dict]:
     if selector is None:
         return []
     identifier, number = normalize_work_item(selector)
-    return matching_issues(root, identifier, number, open_only=True)
+    return matching_issues(root, identifier, number, open_only=True, strict=strict)
 
 
 CLOSING_RE = re.compile(
-    r"\b(?:close[sd]?|fix(?:es|ed)?|resolve[sd]?)\s+"
-    r"(?:(?:[\w.-]+/[\w.-]+)?#\d+|https?://github\.com/[\w.-]+/[\w.-]+/issues/\d+)",
+    r"\b(?:close[sd]?|fix(?:es|ed)?|resolve[sd]?)(?:\s*:\s*|\s+)"
+    r"(?:(?P<reference_repo>[\w.-]+/[\w.-]+)?#(?P<reference_number>\d+)"
+    r"|https?://github\.com/(?P<url_repo>[\w.-]+/[\w.-]+)/issues/(?P<url_number>\d+))\b",
     re.I,
 )
+
+
+CLOSING_CONTINUATION_RE = re.compile(
+    r"\s*(?:,|&|\band\b)\s*"
+    r"(?:(?P<reference_repo>[\w.-]+/[\w.-]+)?#(?P<reference_number>\d+)"
+    r"|https?://github\.com/(?P<url_repo>[\w.-]+/[\w.-]+)/issues/(?P<url_number>\d+))\b",
+    re.I,
+)
+
+
+ISSUE_REFERENCE_RE = re.compile(
+    r"(?:(?P<qualified_repo>[\w.-]+/[\w.-]+)#(?P<qualified_number>\d+)"
+    r"|https?://github\.com/(?P<url_repo>[\w.-]+/[\w.-]+)/issues/(?P<url_number>\d+)"
+    r"|(?<![\w/])#(?P<number>\d+))",
+    re.I,
+)
+
+
+def _closing_match_target(match: re.Match[str]) -> tuple[str | None, int]:
+    repository = match.group("reference_repo") or match.group("url_repo")
+    number = match.group("reference_number") or match.group("url_number")
+    return repository, int(number)
+
+
+def closing_keyword_clauses(
+    text: str,
+) -> list[tuple[str, list[tuple[str | None, int]]]]:
+    clauses = []
+    position = 0
+    while (match := CLOSING_RE.search(text, position)) is not None:
+        targets = [_closing_match_target(match)]
+        end = match.end()
+        while (continuation := CLOSING_CONTINUATION_RE.match(text, end)) is not None:
+            targets.append(_closing_match_target(continuation))
+            end = continuation.end()
+        clauses.append((text[match.start():end], targets))
+        position = end
+    return clauses
+
+
+def closing_issue_references(text: str) -> list[tuple[str | None, int]]:
+    return [
+        target
+        for _, targets in closing_keyword_clauses(text)
+        for target in targets
+    ]
+
+
+def issue_references(text: str) -> list[tuple[str | None, int]]:
+    references = []
+    for match in ISSUE_REFERENCE_RE.finditer(text):
+        repository = match.group("qualified_repo") or match.group("url_repo")
+        number = (
+            match.group("qualified_number")
+            or match.group("url_number")
+            or match.group("number")
+        )
+        references.append((repository, int(number)))
+    return references
 
 
 def verify_remote_base(root: Path, base: str) -> str:
@@ -1143,14 +3664,14 @@ def create_or_reuse_pr(root: Path, selector: str | None, title: str,
     issues = issues if issues is not None else (
         open_issue_matches(root, selector) if selector or close_issue else []
     )
-    close_number = None
+    matched_number = None
     diagnostic = None
     if len(issues) == 1:
-        close_number = int(issues[0]["number"])
+        matched_number = int(issues[0]["number"])
     else:
         diagnostic = "No unique open Issue matched; automatic closing reference omitted"
-    if len(issues) > 1 and CLOSING_RE.search(title):
-        fail("Ambiguous Issue match forbids an unintended closing reference")
+    close_number = matched_number if close_issue else None
+    validate_closing_text(title, repo, close_number)
     listing = run(
         ["gh", "pr", "list", "--repo", repo, "--head", branch,
          "--state", "open", "--json", "number,url,title,body,baseRefName,isCrossRepository",
@@ -1166,13 +3687,14 @@ def create_or_reuse_pr(root: Path, selector: str | None, title: str,
         current = prs[0]
         if current.get("baseRefName") != base_branch or current.get("isCrossRepository"):
             fail("Existing pull request has an unexpected base or origin")
-        body = current.get("body") or ""
-        if len(issues) > 1 and CLOSING_RE.search(body):
-            fail("Ambiguous Issue match forbids an unintended closing reference")
+        existing_text = f"{current.get('title') or ''}\n{current.get('body') or ''}"
+        validate_closing_text(existing_text, repo, close_number)
         return {"number": current.get("number"), "url": current.get("url"),
                 "closeIssue": close_number, "diagnostic": diagnostic}
     if close_number is not None:
         body = f"Closes #{close_number}\n\nValidated at `{head}`. Review and merge remain subject to project policy."
+    elif matched_number is not None:
+        body = f"Refs #{matched_number}\n\nValidated at `{head}`. Review and merge remain subject to project policy."
     else:
         body = f"Validated at `{head}`. Review and merge remain subject to project policy."
     created = run(
@@ -1204,10 +3726,2948 @@ def observe_ci(root: Path, pr_number: int | None, head: str) -> dict:
             "outputTail": (result.stdout + result.stderr).strip()[-1500:]}
 
 
+DELIVERY_STATES = (
+    "IDLE", "AWAITING_REVIEW", "NEEDS_REBASE", "NEEDS_PR", "PR_NEEDS_PUSH",
+    "PR_CHECKS_PENDING", "PR_CHECKS_FAILED", "PR_READY_TO_MERGE",
+    "POST_MERGE_CLEANUP", "MISSING_EVIDENCE", "COMPLETE",
+)
+ORCHESTRATE_PHASES = (
+    "prepare-pr", "push-pr", "watch-ci", "rerun-ci",
+    "merge-and-cleanup", "merge-only", "cleanup", "cleanup-merged", "rebase",
+)
+PR_VIEW_FIELDS = (
+    "number,url,state,isCrossRepository,baseRefName,baseRefOid,headRefName,"
+    "headRefOid,mergedAt,mergeCommit,title,body,closingIssuesReferences"
+)
+GITHUB_REPO_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9_.-]+\Z")
+
+
+def delivery_payload(state: str, receipt: dict | None = None,
+                     pr: dict | None = None, *, checks: list[dict] | None = None,
+                     completed: list[str] | None = None, failed: str | None = None,
+                     error: str | None = None, next_action: str = "") -> dict:
+    subject = None
+    if receipt is not None:
+        subject = {
+            "repo": receipt["repo"], "workItem": receipt["subject"],
+            "branch": receipt["branch"], "base": receipt["base"],
+            "head": receipt["head"],
+            "pr": ({"number": pr.get("number"), "url": pr.get("url")}
+                   if pr else None),
+        }
+    return {
+        "state": state, "subject": subject,
+        "completedSteps": completed or [], "failedStep": failed,
+        "error": error, "recoverable": state != "COMPLETE",
+        "nextAction": next_action, "requiredChecks": checks or [],
+    }
+
+
+def missing_spec_evidence_payload(receipt: dict, pr: dict | None) -> dict:
+    return delivery_payload(
+        "MISSING_EVIDENCE", receipt, pr,
+        next_action=(
+            "The receipt-bound spec archive is missing; historical evidence is unavailable. "
+            "Do not treat this delivery as complete."
+        ),
+    )
+
+
+def gh_json(root: Path, repo: str, args: list[str], *,
+            accepted_codes: tuple[int, ...] = (0,)) -> object:
+    if shutil.which("gh") is None:
+        fail("GitHub CLI is unavailable")
+    try:
+        command = ["gh", *args]
+        if not args or args[0] != "api":
+            command.extend(["--repo", repo])
+        result = run(command, root,
+                     timeout=45, check=False)
+    except ValueError as exc:
+        raise ValueError("GitHub observation failed") from exc
+    if result.returncode not in accepted_codes:
+        fail("GitHub observation failed")
+    if (not result.stdout.strip()
+            and args[:2] == ["pr", "checks"]
+            and result.returncode == 1
+            and re.search(r"no (?:required )?checks reported", result.stderr or "", re.I)):
+        return []
+    try:
+        return json.loads(result.stdout)
+    except json.JSONDecodeError as exc:
+        raise ValueError("GitHub returned invalid observation data") from exc
+
+
+def gh_api_response(root: Path, endpoint: str) -> tuple[int, object | None]:
+    if shutil.which("gh") is None:
+        fail("GitHub CLI is unavailable")
+    try:
+        result = run(
+            ["gh", "api", endpoint, "--include"], root,
+            timeout=45, check=False,
+        )
+    except ValueError as exc:
+        raise ValueError("GitHub policy observation failed") from exc
+    status_lines = list(re.finditer(
+        r"(?m)^HTTP/\S+\s+(\d{3})[^\r\n]*\r?\n", result.stdout,
+    ))
+    if not status_lines:
+        fail("GitHub policy response status is unavailable")
+    status_line = status_lines[-1]
+    status = int(status_line.group(1))
+    if status == 404:
+        return status, None
+    remainder = result.stdout[status_line.end():]
+    separator = re.search(r"\r?\n\r?\n", remainder)
+    body_text = remainder[separator.end():] if separator is not None else ""
+    if status == 403 and separator is not None:
+        try:
+            payload = json.loads(body_text)
+        except json.JSONDecodeError:
+            payload = None
+        if (isinstance(payload, dict)
+                and "Upgrade to GitHub Pro or make this repository public to enable this feature"
+                in str(payload.get("message") or "")):
+            return 404, None
+    if result.returncode or status != 200:
+        fail("GitHub policy observation failed")
+    if separator is None:
+        fail("GitHub policy response body is unavailable")
+    try:
+        return status, json.loads(body_text)
+    except json.JSONDecodeError as exc:
+        raise ValueError("GitHub policy response is invalid") from exc
+
+
+def branch_protection(root: Path, repo: str) -> dict | None:
+    status, result = gh_api_response(
+        root, f"repos/{repo}/branches/main/protection",
+    )
+    if status == 404:
+        return None
+    if status != 200 or not isinstance(result, dict):
+        fail("Legacy branch-protection policy is unknown")
+    return result
+
+
+def applicable_rulesets(root: Path, repo: str) -> list[dict]:
+    try:
+        summaries = gh_json(
+            root, repo, ["api", f"repos/{repo}/rulesets?per_page=100"],
+        )
+    except ValueError:
+        status, _ = gh_api_response(root, f"repos/{repo}/rulesets?per_page=100")
+        if status == 404:
+            return []
+        raise
+    if not isinstance(summaries, list) or len(summaries) >= 100:
+        fail("Repository ruleset policy could not be determined")
+    selected = []
+    for summary in summaries:
+        if not isinstance(summary, dict):
+            fail("Repository ruleset policy could not be determined")
+        enforcement = summary.get("enforcement")
+        ruleset_id = summary.get("id")
+        target = summary.get("target")
+        if (enforcement not in {"active", "evaluate", "disabled"}
+                or type(ruleset_id) is not int or ruleset_id < 1
+                or target not in {"branch", "tag"}):
+            fail("Repository ruleset policy could not be determined")
+        if enforcement == "disabled" or target != "branch":
+            continue
+        if not ruleset_applies(summary, "main"):
+            continue
+        detail = gh_json(
+            root, repo, ["api", f"repos/{repo}/rulesets/{ruleset_id}"],
+        )
+        if (not isinstance(detail, dict) or detail.get("id") != ruleset_id
+                or detail.get("target") != "branch"
+                or detail.get("enforcement") not in {"active", "evaluate", "disabled"}):
+            fail("Repository ruleset policy could not be determined")
+        if detail.get("enforcement") != "disabled" and ruleset_applies(detail, "main"):
+            selected.append(detail)
+    return selected
+
+
+def required_check_contexts(root: Path, repo: str) -> set[str]:
+    contexts = set()
+    protection = branch_protection(root, repo)
+    if protection is not None:
+        status_checks = protection.get("required_status_checks")
+        if status_checks is not None:
+            if not isinstance(status_checks, dict):
+                fail("Legacy required-check policy is unknown")
+            for key in ("contexts", "checks"):
+                entries = status_checks.get(key, [])
+                if not isinstance(entries, list):
+                    fail("Legacy required-check policy is unknown")
+                for entry in entries:
+                    name = entry.get("context") if isinstance(entry, dict) else entry
+                    if not isinstance(name, str) or not name:
+                        fail("Legacy required-check policy is unknown")
+                    contexts.add(name)
+    for ruleset in applicable_rulesets(root, repo):
+        rules = ruleset.get("rules")
+        if not isinstance(rules, list):
+            fail("Repository required-check policy is unknown")
+        for rule in rules:
+            if not isinstance(rule, dict) or not isinstance(rule.get("type"), str):
+                fail("Repository required-check policy is unknown")
+            if rule["type"] not in RULESET_RULE_TYPES or rule["type"] == "workflows":
+                fail("Repository required-check policy cannot be mapped to check contexts")
+            if rule["type"] != "required_status_checks":
+                continue
+            parameters = rule.get("parameters")
+            required = parameters.get("required_status_checks") if isinstance(parameters, dict) else None
+            if not isinstance(required, list):
+                fail("Repository required-check policy is unknown")
+            for entry in required:
+                context = entry.get("context") if isinstance(entry, dict) else None
+                if not isinstance(context, str) or not context:
+                    fail("Repository required-check policy is unknown")
+                contexts.add(context)
+    return contexts
+
+
+def live_branch_sha(root: Path, branch: str) -> str | None:
+    result = run(
+        ["git", "ls-remote", "--exit-code", "origin", "refs/heads/" + branch],
+        root, timeout=30, check=False,
+    )
+    if result.returncode == 2:
+        return None
+    if result.returncode:
+        fail("Unable to observe the live origin branch")
+    rows = result.stdout.splitlines()
+    if len(rows) != 1 or len(rows[0].split()) != 2:
+        fail("Live origin branch identity is ambiguous")
+    sha, ref = rows[0].split()
+    if ref != "refs/heads/" + branch or not SHA_RE.fullmatch(sha):
+        fail("Live origin branch identity is invalid")
+    return sha
+
+
+def local_branch_sha(root: Path, branch: str) -> str | None:
+    result = run(
+        ["git", "rev-parse", "--verify", f"refs/heads/{branch}^{{commit}}"],
+        root, check=False,
+    )
+    if result.returncode:
+        return None
+    value = result.stdout.strip()
+    if not SHA_RE.fullmatch(value):
+        fail("Local branch identity is invalid")
+    return value
+
+
+def list_branch_prs(root: Path, repo: str, branch: str) -> list[dict]:
+    result = gh_json(root, repo, [
+        "pr", "list", "--head", branch, "--state", "all",
+        "--json", PR_VIEW_FIELDS, "--limit", "3",
+    ])
+    if not isinstance(result, list) or len(result) >= 3:
+        fail("Pull request candidates are incomplete or ambiguous")
+    return result
+
+
+def get_pr(root: Path, repo: str, number: int) -> dict:
+    result = gh_json(root, repo, [
+        "pr", "view", str(number), "--json", PR_VIEW_FIELDS,
+    ])
+    if not isinstance(result, dict) or result.get("number") != number:
+        fail("Pull request identity is invalid")
+    return result
+
+
+def read_receipts(root: Path) -> list[dict]:
+    directory = receipt_directory(root)
+    if directory.is_symlink():
+        fail("Work-item receipt directory symlink refused")
+    if not directory.exists():
+        return []
+    if not directory.is_dir():
+        fail("Work-item receipt location is not a directory")
+    receipts = []
+    for path in sorted(directory.iterdir()):
+        if path.suffix != ".json":
+            continue
+        if path.is_symlink() or not path.is_file():
+            fail("Work-item receipt must be a regular file")
+        slug = path.stem
+        value = load_receipt(root, slug)
+        if value is not None:
+            receipts.append(value)
+    return receipts
+
+
+def list_repo_prs_by_branch(root: Path, repo: str) -> dict[str, list[dict]]:
+    result = gh_json(root, repo, [
+        "pr", "list", "--state", "all", "--json", PR_VIEW_FIELDS, "--limit", "100",
+    ])
+    if not isinstance(result, list):
+        fail("Pull request listing is invalid")
+    grouped: dict[str, list[dict]] = {}
+    for item in result:
+        if isinstance(item, dict) and isinstance(item.get("headRefName"), str):
+            grouped.setdefault(item["headRefName"], []).append(item)
+    return grouped
+
+
+def classify_receipt_candidate(
+    root: Path, repo: str, receipt: dict, prs: list[dict],
+    local_main: str | None, live_main: str | None,
+) -> tuple[str, dict | None]:
+    pr = prs[0] if len(prs) == 1 else None
+    local_head = local_branch_sha(root, receipt["branch"])
+    if receipt.get("spec") is not None:
+        try:
+            spec_state = archive_spec_state(root, receipt)
+        except MissingSpecEvidenceError:
+            spec_state = "MISSING"
+        except ValueError:
+            spec_state = "CHANGED"
+    else:
+        spec_state = "DONE"
+    if pr is not None and pr.get("state") == "MERGED" and pr.get("headRefOid") == receipt["head"]:
+        merge_obj = pr.get("mergeCommit")
+        merge_oid = merge_obj.get("oid") if isinstance(merge_obj, dict) else None
+        main_has_merge = bool(
+            merge_oid and SHA_RE.fullmatch(merge_oid) and local_main
+            and run(["git", "--no-optional-locks", "merge-base", "--is-ancestor",
+                     merge_oid, local_main], root, check=False).returncode == 0
+        )
+        if spec_state == "MISSING":
+            return "MISSING_EVIDENCE", pr
+        if spec_state == "CHANGED":
+            return "CHANGED_SPEC", pr
+        if (local_head is None and spec_state == "DONE"
+                and live_main and local_main == live_main and main_has_merge):
+            return "COMPLETE", pr
+        return "POST_MERGE_CLEANUP", pr
+    if spec_state == "MISSING":
+        return "MISSING_EVIDENCE", pr
+    if pr is not None and pr.get("state") == "OPEN":
+        return "ACTIVE_OPEN_PR", pr
+    if local_head is not None and pr is None:
+        return "ACTIVE_LOCAL", None
+    return "OTHER", pr
+
+
+def discover_receipt_inventory(root: Path, repo: str) -> dict:
+    root_str = str(root.resolve())
+    receipts = [item for item in read_receipts(root) if item["repo"].lower() == repo.lower()]
+    if not receipts:
+        return {
+            "active": [], "housekeeping": [], "complete": [],
+            "missing": [], "changedSpec": [], "otherWorktrees": [],
+        }
+    branches = worktree_branches(root)
+    prs_by_branch = (
+        list_repo_prs_by_branch(root, repo)
+        if len(receipts) > 1 else
+        {receipts[0]["branch"]: list_branch_prs(root, repo, receipts[0]["branch"])}
+    )
+    local_main = local_branch_sha(root, "main")
+    live_main = live_branch_sha(root, "main")
+    buckets: dict[str, list[tuple[dict, dict | None]]] = {
+        "active": [], "housekeeping": [], "complete": [], "missing": [],
+        "changedSpec": [], "otherWorktrees": [],
+    }
+    for receipt in receipts:
+        branch_wt = branches.get(receipt["branch"])
+        prs = prs_by_branch.get(receipt["branch"])
+        if prs is None:
+            prs = list_branch_prs(root, repo, receipt["branch"])
+        if branch_wt is not None and branch_wt != root_str:
+            buckets["otherWorktrees"].append((receipt, prs[0] if len(prs) == 1 else None))
+            continue
+        kind, pr = classify_receipt_candidate(root, repo, receipt, prs, local_main, live_main)
+        if kind == "COMPLETE":
+            buckets["complete"].append((receipt, pr))
+        elif kind == "POST_MERGE_CLEANUP":
+            buckets["housekeeping"].append((receipt, pr))
+        elif kind == "MISSING_EVIDENCE":
+            buckets["missing"].append((receipt, pr))
+        elif kind == "CHANGED_SPEC":
+            buckets["changedSpec"].append((receipt, pr))
+        else:
+            buckets["active"].append((receipt, pr))
+    return buckets
+
+
+def resolve_delivery_receipt(
+    root: Path, repo: str, pr_number: int | None = None, *,
+    work_item: str | None = None, allow_idle: bool = False,
+) -> tuple[dict | None, dict | None]:
+    def matching_receipt(branch: str) -> dict | None:
+        slug = work_item_from_branch(branch)
+        if slug is not None:
+            receipt = load_receipt(root, slug)
+            if (receipt is not None and receipt["branch"] == branch
+                    and receipt["repo"].lower() == repo.lower()):
+                return receipt
+        matches = [
+            item for item in read_receipts(root)
+            if item["branch"] == branch and item["repo"].lower() == repo.lower()
+        ]
+        if len(matches) > 1:
+            fail("Multiple local delivery receipts match this branch")
+        return matches[0] if matches else None
+
+    if work_item is not None:
+        slug = spec_slug(work_item)
+        receipt = load_receipt(root, slug)
+        if receipt is None or receipt["repo"].lower() != repo.lower():
+            fail(f"No matching local delivery receipt for work item {slug}")
+        if pr_number is not None:
+            if pr_number < 1:
+                fail("Pull request number must be positive")
+            pr = get_pr(root, repo, pr_number)
+            if pr.get("headRefName") != receipt["branch"]:
+                fail("Selected pull request does not match the selected work item")
+            return receipt, pr
+        return receipt, None
+
+    current = git(root, "branch", "--show-current")
+    if pr_number is not None:
+        if pr_number < 1:
+            fail("Pull request number must be positive")
+        pr = get_pr(root, repo, pr_number)
+        branch = pr.get("headRefName")
+        if not isinstance(branch, str) or not branch.startswith("work/"):
+            fail("Pull request does not target a Project Forge work branch")
+        receipt = matching_receipt(branch)
+        if receipt is None:
+            fail("No matching local delivery receipt; run ship on the approved branch")
+        return receipt, pr
+    if current.startswith("work/"):
+        receipt = matching_receipt(current)
+        if receipt is not None:
+            return receipt, None
+        if not allow_idle:
+            fail("No matching local delivery receipt; run ship on this branch")
+    receipts = [item for item in read_receipts(root) if item["repo"].lower() == repo.lower()]
+    if not receipts:
+        if allow_idle:
+            return None, None
+        fail("No local delivery receipt; run ship on the approved work branch")
+    if len(receipts) == 1 and not allow_idle:
+        return receipts[0], None
+    inventory = discover_receipt_inventory(root, repo)
+    if inventory["active"]:
+        if len(inventory["active"]) == 1 or allow_idle:
+            # Prefer open PRs over unpushed branches when auto-selecting on main.
+            ordered = sorted(
+                inventory["active"],
+                key=lambda pair: (0 if pair[1] is not None else 1, pair[0]["subject"]),
+            )
+            return ordered[0]
+        open_prs = [pair for pair in inventory["active"] if pair[1] is not None]
+        if len(open_prs) > 1:
+            fail("Multiple delivery pull requests exist; pass --work-item SLUG or --pr N")
+        fail("Multiple active delivery receipts exist; pass --work-item SLUG")
+    if inventory["missing"]:
+        return inventory["missing"][0]
+    if inventory["changedSpec"]:
+        return inventory["changedSpec"][0]
+    if inventory["housekeeping"]:
+        return inventory["housekeeping"][0]
+    if inventory["complete"]:
+        if allow_idle:
+            return None, None
+        return inventory["complete"][-1]
+    if allow_idle and inventory["otherWorktrees"]:
+        return None, None
+    fail("No local delivery receipt; run ship on the approved work branch")
+
+
+def is_ancestor_commit(root: Path, ancestor: str, descendant: str) -> bool:
+    if not SHA_RE.fullmatch(ancestor) or not SHA_RE.fullmatch(descendant):
+        return False
+    return run(
+        ["git", "--no-optional-locks", "merge-base", "--is-ancestor", ancestor, descendant],
+        root, check=False,
+    ).returncode == 0
+
+
+def validate_pr_subject(
+    receipt: dict, pr: dict, *, require_open: bool,
+    allow_ancestor_head: bool = False, root: Path | None = None,
+    ignore_base_drift: bool = False,
+) -> None:
+    head_oid = pr.get("headRefOid")
+    head_matches = head_oid == receipt["head"] or (
+        allow_ancestor_head and root is not None
+        and pr.get("state") == "OPEN"
+        and isinstance(head_oid, str)
+        and is_ancestor_commit(root, head_oid, receipt["head"])
+    )
+    if (pr.get("isCrossRepository") is not False
+            or pr.get("baseRefName") != "main"
+            or pr.get("headRefName") != receipt["branch"]
+            or not head_matches):
+        fail("Pull request repository, branch, or head differs from the receipt")
+    if require_open and pr.get("state") != "OPEN":
+        fail("Pull request is not open")
+    if (not ignore_base_drift and pr.get("state") == "OPEN"
+            and pr.get("baseRefOid") != receipt["base"]):
+        fail("Pull request base differs from the approved receipt")
+
+
+def required_checks(root: Path, repo: str, number: int) -> tuple[str, list[dict]]:
+    expected = required_check_contexts(root, repo)
+    check_args = ["pr", "checks", str(number)]
+    if expected:
+        check_args.append("--required")
+    check_args.extend(["--json", "name,bucket,state,link"])
+    result = gh_json(root, repo, check_args, accepted_codes=(0, 1, 8))
+    if not isinstance(result, list):
+        fail("No required CI checks were observed")
+    observed = {}
+    for item in result:
+        if (not isinstance(item, dict) or not isinstance(item.get("name"), str)
+                or not item["name"] or item.get("bucket") not in
+                {"pass", "fail", "pending", "skipping", "cancel"}):
+            fail("Required CI check evidence is unknown")
+        if item["name"] in observed:
+            fail("Required CI check evidence is ambiguous")
+        observed[item["name"]] = item
+    if expected and (set(observed) - expected):
+        fail("Observed required checks differ from configured branch policy")
+    target_names = expected or set(observed)
+    checks = []
+    for name in sorted(target_names):
+        item = observed.get(name)
+        checks.append({
+            "name": name,
+            "bucket": item["bucket"] if item else "pending",
+            "state": item.get("state") if item else "NOT_STARTED",
+            "url": item.get("link") if item else None,
+        })
+    if not checks:
+        return "PENDING", []
+    buckets = [item["bucket"] for item in checks]
+    if all(bucket == "pass" for bucket in buckets):
+        return "PASS", checks
+    if any(bucket in {"fail", "cancel", "skipping"} for bucket in buckets):
+        return "FAILED", checks
+    return "PENDING", checks
+
+
+def ruleset_applies(ruleset: dict, branch: str) -> bool:
+    conditions = ruleset.get("conditions")
+    if conditions is None:
+        return True
+    if not isinstance(conditions, dict):
+        fail("Repository ruleset conditions are unknown")
+    refs = conditions.get("ref_name")
+    if refs is None:
+        return True
+    if not isinstance(refs, dict):
+        fail("Repository ref rules are unknown")
+    ref = "refs/heads/" + branch
+
+    def matches(patterns: object) -> bool:
+        if not isinstance(patterns, list) or any(not isinstance(p, str) for p in patterns):
+            fail("Repository ref rules are unknown")
+        return any(
+            pattern == "~ALL" or (pattern == "~DEFAULT_BRANCH" and branch == "main")
+            or fnmatch.fnmatchcase(ref, pattern)
+            for pattern in patterns
+        )
+
+    includes = refs.get("include", [])
+    excludes = refs.get("exclude", [])
+    return (not includes or matches(includes)) and not matches(excludes)
+
+
+def direct_squash_allowed(root: Path, repo: str) -> None:
+    branch_protection(root, repo)
+    repository = gh_json(root, repo, ["api", "repos/" + repo])
+    if not isinstance(repository, dict) or repository.get("allow_squash_merge") is not True:
+        fail("Direct squash merge is not verified as permitted")
+    for ruleset in applicable_rulesets(root, repo):
+        rules = ruleset.get("rules")
+        if not isinstance(rules, list):
+            fail("Merge-queue policy could not be determined")
+        for rule in rules:
+            if not isinstance(rule, dict) or rule.get("type") not in RULESET_RULE_TYPES:
+                fail("Merge-queue policy could not be determined")
+            if rule["type"] == "merge_queue":
+                fail("A required merge queue prevents direct squash merge")
+
+
+def compare_is_ancestor(root: Path, repo: str, commit: str,
+                        branch: str) -> bool:
+    result = gh_json(root, repo, [
+        "api", f"repos/{repo}/compare/{commit}...{branch}",
+    ])
+    if not isinstance(result, dict):
+        fail("GitHub ancestry evidence is invalid")
+    status = result.get("status")
+    ahead = result.get("ahead_by")
+    behind = result.get("behind_by")
+    if status not in {"ahead", "identical", "behind", "diverged"}:
+        fail("GitHub ancestry evidence is unknown")
+    return isinstance(ahead, int) and isinstance(behind, int) and ahead >= 0 and behind == 0
+
+
+def verified_merged_pr(root: Path, repo: str, receipt: dict,
+                       pr: dict) -> str:
+    if (pr.get("state") != "MERGED" or not pr.get("mergedAt")
+            or pr.get("headRefOid") != receipt["head"]
+            or pr.get("baseRefName") != "main"
+            or pr.get("isCrossRepository") is not False):
+        fail("Pull request is not verified merged for the receipt head")
+    merge = pr.get("mergeCommit")
+    merge_sha = merge.get("oid") if isinstance(merge, dict) else None
+    if not isinstance(merge_sha, str) or not SHA_RE.fullmatch(merge_sha):
+        fail("Squash commit identity is unavailable")
+    commit = gh_json(root, repo, ["api", f"repos/{repo}/commits/{merge_sha}"])
+    parents = commit.get("parents") if isinstance(commit, dict) else None
+    if (not isinstance(parents, list) or len(parents) != 1
+            or not isinstance(parents[0], dict)
+            or parents[0].get("sha") != receipt["base"]):
+        fail("Squash commit parent differs from the approved base")
+    if not compare_is_ancestor(root, repo, merge_sha, "main"):
+        fail("Verified squash commit is not on live main")
+    return merge_sha
+
+
+def archive_spec_state(root: Path, receipt: dict) -> str:
+    spec = receipt.get("spec")
+    if spec is None:
+        return "DONE"
+    relative = safe_relative(spec["path"])
+    spec_path = Path(relative)
+    if (spec_path.parent != Path(".project-forge")
+            or not is_spec_filename(spec_path.name)):
+        fail("Receipt spec path is unsafe")
+    source = root / relative
+    archive_relative = ".project-forge/archive/" + Path(relative).name
+    destination = root / archive_relative
+    refuse_symlink_components(root.resolve(), source)
+    refuse_symlink_components(root.resolve(), destination)
+    source_exists = source.exists() or source.is_symlink()
+    destination_exists = destination.exists() or destination.is_symlink()
+    if destination.is_symlink() or (destination_exists and not destination.is_file()):
+        fail("Spec archive destination is not a regular file")
+    if source.is_symlink() or (source_exists and not source.is_file()):
+        fail("Receipt-bound spec is not a regular file")
+    if destination_exists and sha256_file(destination) != spec["sha256"]:
+        fail("Spec archive destination collision")
+    if not source_exists:
+        if destination_exists:
+            return "DONE"
+        raise MissingSpecEvidenceError(
+            "Receipt-bound spec archive is missing; historical evidence is unavailable",
+        )
+    if sha256_file(source) != spec["sha256"]:
+        fail("Receipt-bound spec changed after ship")
+    indexed = run(
+        ["git", "ls-files", "--error-unmatch", "--", relative],
+        root, check=False,
+    )
+    if indexed.returncode == 0:
+        fail("Only untracked receipt-bound specs can be archived")
+    if indexed.returncode != 1:
+        fail("Unable to verify spec tracking state")
+    ignored = run(
+        ["git", "check-ignore", "--no-index", "-q", "--", archive_relative],
+        root, check=False,
+    )
+    if ignored.returncode != 0:
+        fail("Spec archive destination is not ignored")
+    return "PENDING"
+
+
+def archive_spec_change_time(path: Path) -> int:
+    return path.lstat().st_ctime_ns
+
+
+def archive_spec_candidates(root: Path) -> list[tuple[Path, os.stat_result]]:
+    directory = root / ".project-forge/archive"
+    refuse_symlink_components(root.resolve(), directory)
+    if not directory.exists():
+        return []
+    if not directory.is_dir():
+        fail("Spec archive directory is not a directory")
+    candidates = []
+    for path in directory.iterdir():
+        if not is_spec_filename(path.name):
+            continue
+        if path.is_symlink():
+            continue
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            continue
+        if not stat.S_ISREG(info.st_mode):
+            continue
+        relative = safe_relative(path.relative_to(root).as_posix())
+        tracked = run(
+            ["git", "ls-files", "--error-unmatch", "--", relative],
+            root, check=False,
+        )
+        if tracked.returncode == 0:
+            continue
+        if tracked.returncode != 1:
+            fail("Unable to verify spec archive tracking state")
+        ignored = run(
+            ["git", "check-ignore", "--no-index", "-q", "--", relative],
+            root, check=False,
+        )
+        if ignored.returncode == 0:
+            candidates.append((path, info))
+        elif ignored.returncode != 1:
+            fail("Unable to verify spec archive ignore state")
+    return candidates
+
+
+def prune_spec_archive(root: Path, current_relative: str) -> None:
+    current_relative = safe_relative(current_relative)
+    current = root / current_relative
+    directory = root / ".project-forge/archive"
+    if current.parent != directory:
+        fail("Current spec archive must be a direct archive entry")
+    candidates = archive_spec_candidates(root)
+    candidate_paths = {path for path, _ in candidates}
+    if current not in candidate_paths:
+        fail("Current spec archive must be an ignored, untracked regular spec file")
+    protected: set[Path] = set()
+    try:
+        for stored in read_receipts(root):
+            spec_obj = stored.get("spec")
+            if isinstance(spec_obj, dict) and isinstance(spec_obj.get("path"), str):
+                protected.add(directory / Path(safe_relative(spec_obj["path"])).name)
+    except ValueError:
+        protected = set()
+    ordered = sorted(
+        candidates,
+        key=lambda item: (
+            -archive_spec_change_time(item[0]),
+            item[0].name.casefold(),
+            item[0].name,
+        ),
+    )
+    retained = {current}
+    for path, _ in ordered:
+        if path != current and len(retained) < 5:
+            retained.add(path)
+    retained.update(protected & candidate_paths)
+    for path, original_info in candidates:
+        if path in retained:
+            continue
+        try:
+            current_info = path.lstat()
+        except FileNotFoundError:
+            fail("Spec archive changed during retention")
+        if (not stat.S_ISREG(current_info.st_mode)
+                or (current_info.st_dev, current_info.st_ino, current_info.st_ctime_ns)
+                != (original_info.st_dev, original_info.st_ino, original_info.st_ctime_ns)
+                or path not in {candidate for candidate, _ in archive_spec_candidates(root)}):
+            fail("Spec archive changed during retention")
+        try:
+            path.unlink()
+        except OSError as exc:
+            raise ValueError("Unable to prune an old spec archive entry") from exc
+
+
+def observe_delivery(
+    root: Path, pr_number: int | None = None, *,
+    work_item: str | None = None, allow_idle: bool = False,
+) -> dict:
+    root = root.resolve()
+    if Path(git(root, "rev-parse", "--show-toplevel")).resolve() != root:
+        fail("Select the exact repository root")
+    repo = verified_origin(root)
+    if git_operations_active(root):
+        fail("A Git operation is in progress")
+    if work_item is not None or allow_idle:
+        receipt, pr = resolve_delivery_receipt(
+            root, repo, pr_number, work_item=work_item, allow_idle=allow_idle,
+        )
+    else:
+        receipt, pr = resolve_delivery_receipt(root, repo, pr_number)
+    if receipt is None:
+        return delivery_payload(
+            "IDLE", next_action="Up to date — no pending deliveries on main.",
+        )
+    if receipt["repo"].lower() != repo.lower():
+        fail("Delivery receipt belongs to a different repository")
+    current = git(root, "branch", "--show-current")
+    if current in {"main", receipt["branch"]} and not tracked_worktree_clean(root):
+        fail("Tracked worktree changes prevent delivery")
+    branches = worktree_branches(root)
+    branch_path = branches.get(receipt["branch"])
+    if branch_path and branch_path != str(root):
+        fail("Receipt branch is checked out in another worktree")
+    local_head = local_branch_sha(root, receipt["branch"])
+    if current == receipt["branch"]:
+        local_head = git(root, "rev-parse", "HEAD")
+    if local_head is not None and local_head != receipt["head"]:
+        fail("Local work-item branch differs from the receipt head")
+    if receipt.get("spec") is not None:
+        try:
+            archive_spec_state(root, receipt)
+        except MissingSpecEvidenceError:
+            return missing_spec_evidence_payload(receipt, pr)
+    if pr is None:
+        prs = list_branch_prs(root, repo, receipt["branch"])
+        if len(prs) > 1:
+            fail("Multiple pull requests match the delivery branch; pass --pr")
+        pr = prs[0] if prs else None
+    if pr is None:
+        if local_head is None:
+            fail("Work-item branch is missing before pull-request creation")
+        if live_branch_sha(root, "main") != receipt["base"]:
+            return delivery_payload(
+                "NEEDS_REBASE", receipt,
+                next_action="Sync/rebase branch onto origin/main and re-validate before opening the pull request.",
+            )
+        published = live_branch_sha(root, receipt["branch"])
+        if published is not None and published != receipt["head"]:
+            fail("Published work-item branch differs from the receipt head")
+        return delivery_payload(
+            "NEEDS_PR", receipt, next_action="Authorize delivery to push and create the pull request.",
+        )
+    if pr.get("state") == "OPEN":
+        validate_pr_subject(
+            receipt, pr, require_open=True,
+            allow_ancestor_head=True, root=root, ignore_base_drift=True,
+        )
+        initial_digest = pr_content_sha256(pr)
+        if initial_digest is None:
+            fail("Pull request closure evidence is unavailable")
+        if live_branch_sha(root, "main") != receipt["base"]:
+            payload = delivery_payload(
+                "NEEDS_REBASE", receipt, pr,
+                next_action="Merge origin/main into this PR branch and re-validate before merging.",
+            )
+            payload["prClosure"] = pr_closure_evidence(pr, repo)
+            return payload
+        if pr.get("baseRefOid") != receipt["base"]:
+            fail("Pull request base differs from the approved receipt")
+        if pr.get("headRefOid") != receipt["head"]:
+            if local_head != receipt["head"]:
+                fail("Local work-item branch differs from the receipt head")
+            payload = delivery_payload(
+                "PR_NEEDS_PUSH", receipt, pr,
+                next_action="Push the updated local ship commit to the open pull request.",
+            )
+            payload["prClosure"] = pr_closure_evidence(pr, repo)
+            return payload
+        check_state, checks = required_checks(root, repo, int(pr["number"]))
+        latest_pr = get_pr(root, repo, int(pr["number"]))
+        validate_pr_subject(receipt, latest_pr, require_open=True)
+        latest_digest = pr_content_sha256(latest_pr)
+        if latest_digest is None:
+            fail("Pull request closure evidence is unavailable")
+        if (latest_pr.get("headRefOid") != pr.get("headRefOid")
+                or latest_pr.get("baseRefOid") != pr.get("baseRefOid")
+                or latest_digest != initial_digest):
+            fail("Pull request changed while required checks were observed")
+        if check_state == "PENDING":
+            payload = delivery_payload(
+                "PR_CHECKS_PENDING", receipt, latest_pr, checks=checks,
+                next_action="Wait for required checks; no delivery writes are allowed.",
+            )
+            payload["prClosure"] = pr_closure_evidence(latest_pr, repo)
+            return payload
+        if check_state == "FAILED":
+            payload = delivery_payload(
+                "PR_CHECKS_FAILED", receipt, latest_pr, checks=checks,
+                next_action="Inspect the exact-head checks and update through ship.",
+            )
+            payload["prClosure"] = pr_closure_evidence(latest_pr, repo)
+            return payload
+        direct_squash_allowed(root, repo)
+        payload = delivery_payload(
+            "PR_READY_TO_MERGE", receipt, latest_pr, checks=checks,
+            next_action="After explicit exact-PR approval, authorize a direct squash merge.",
+        )
+        payload["prClosure"] = pr_closure_evidence(latest_pr, repo)
+        return payload
+    validate_pr_subject(receipt, pr, require_open=False)
+    if pr.get("state") == "CLOSED":
+        fail("Pull request was closed without merging")
+    if pr.get("state") != "MERGED":
+        fail("Pull request state is unknown")
+    verified_merged_pr(root, repo, receipt, pr)
+    try:
+        archive_state = archive_spec_state(root, receipt)
+    except MissingSpecEvidenceError:
+        return missing_spec_evidence_payload(receipt, pr)
+    live_main = live_branch_sha(root, "main")
+    local_main = local_branch_sha(root, "main")
+    cleanup_needed = (
+        local_head is not None or archive_state == "PENDING"
+        or live_main is None or local_main != live_main
+    )
+    if cleanup_needed:
+        return delivery_payload(
+            "POST_MERGE_CLEANUP", receipt, pr,
+            next_action="Confirm local main sync, exact branch cleanup, and spec archival.",
+        )
+    return delivery_payload("COMPLETE", receipt, pr,
+                            next_action="Delivery cleanup is complete.")
+
+
+def delivery_status(
+    root: Path, pr_number: int | None = None, *,
+    work_item: str | None = None, allow_idle: bool = False,
+) -> dict:
+    try:
+        if work_item is not None or allow_idle:
+            result = observe_delivery(
+                root, pr_number, work_item=work_item, allow_idle=allow_idle,
+            )
+        else:
+            result = observe_delivery(root, pr_number)
+        subject = result.get("subject")
+        receipt = None
+        if subject and (root / ".git").exists():
+            try:
+                receipt = load_receipt(root, subject["workItem"])
+            except ValueError:
+                receipt = None
+        if receipt is not None:
+            review = receipt_review_state(root, receipt)
+            result["review"] = review
+            if (review["required"] and not review["ready"]
+                    and result["state"] in {"NEEDS_PR", "PR_NEEDS_PUSH"}):
+                result["state"] = "AWAITING_REVIEW"
+                result["nextAction"] = (
+                    "Record an independent READY review on the exact HEAD before "
+                    "preparing or updating the pull request."
+                )
+        if subject and result["state"] in {"NEEDS_PR", "AWAITING_REVIEW"}:
+            result["issue"] = delivery_issue(root, subject["repo"], subject["workItem"])
+        if subject and subject.get("pr") and result["state"] in {
+            "PR_NEEDS_PUSH", "PR_CHECKS_PENDING", "PR_CHECKS_FAILED", "PR_READY_TO_MERGE",
+        }:
+            if "prClosure" not in result:
+                pr = get_pr(root, subject["repo"], subject["pr"]["number"])
+                validate_pr_subject(
+                    receipt or subject, pr, require_open=True,
+                    allow_ancestor_head=True, root=root,
+                )
+                result["prClosure"] = pr_closure_evidence(pr, subject["repo"])
+            if result["prClosure"].get("status") == "unavailable":
+                fail("Pull request closure evidence is unavailable")
+        if subject and result["state"] == "PR_CHECKS_FAILED" and (root / ".git").exists():
+            existing_digest = read_failure_digest(root, "ci", subject["workItem"])
+            if existing_digest is not None:
+                result["failureDigest"] = existing_digest
+        return result
+    except (ValueError, OSError, KeyError, TypeError, subprocess.SubprocessError) as exc:
+        return delivery_payload(
+            "BLOCKED", error=str(exc),
+            next_action="Resolve the reported evidence gap, then request a fresh status.",
+        )
+
+
+def delivery_issue(root: Path, repo: str, selector: str) -> dict:
+    try:
+        if github_repository(root).casefold() != repo.casefold():
+            fail("Issue repository does not match the delivery repository")
+        identifier, _ = normalize_work_item(selector)
+        issues = open_issue_matches(root, selector, strict=True)
+        if len(issues) != 1:
+            return {"status": "ambiguous" if issues else "missing", "number": None}
+        issue = issues[0]
+        if identifier is not None and not has_explicit_issue_association(
+            root, repo, issue, identifier,
+        ):
+            return {
+                "status": "missing",
+                "number": None,
+                "diagnostic": "Issue lacks an explicit verified work-item association",
+            }
+        number = issue.get("number")
+        url = urllib.parse.urlparse(issue.get("url") or "")
+        if (type(number) is not int or number < 1
+                or issue.get("state") not in {"OPEN", "open"}
+                or url.scheme != "https" or url.netloc.lower() != "github.com"
+                or url.path.casefold() != f"/{repo}/issues/{number}".casefold()
+                or url.query or url.fragment):
+            fail("Issue identity or open state could not be verified")
+        return {"status": "verified", "number": number}
+    except (ValueError, OSError, TypeError, subprocess.SubprocessError) as exc:
+        return {"status": "unavailable", "number": None, "diagnostic": str(exc)}
+
+
+ISSUE_STATUS_TARGETS = {
+    "Todo": ("planned", {"Backlog", "Draft"}),
+    "In progress": ("started", {"Backlog", "Draft", "Todo"}),
+    "In review": ("started", {"Backlog", "Draft", "Todo", "In progress"}),
+    "Done": ("completed", {"Backlog", "Draft", "Todo", "In progress", "In review"}),
+}
+ISSUE_STATUS_CATEGORIES = {
+    "Backlog": "backlog",
+    "Draft": "backlog",
+    "Todo": "planned",
+    "In progress": "started",
+    "In review": "started",
+}
+
+
+def _status_diagnostic(value: str) -> str:
+    for label, pattern in SECRET_PATTERNS:
+        value = pattern.sub(f"[redacted {label}]", value)
+    return value.strip()[-500:]
+
+
+def set_github_issue_status(
+    root: Path, repo: str, issue_number: int, target: str,
+) -> dict:
+    result = {
+        "target": target,
+        "issueNumber": issue_number,
+    }
+    if (not GITHUB_REPO_RE.fullmatch(repo) or type(issue_number) is not int
+            or issue_number < 1 or target not in ISSUE_STATUS_TARGETS):
+        return {**result, "status": "failed", "diagnostic": "Invalid issue status target"}
+    owner, name = repo.split("/", 1)
+
+    def unsupported_status_api(detail: str) -> bool:
+        field = r"(?:planningStatuses|viewerCanSetStatus|setIssueStatus)"
+        reason = r"(?:doesn't exist|does not exist|cannot query field|not found|unknown|unsupported)"
+        return bool(re.search(field + r".*" + reason + r"|" + reason + r".*" + field,
+                              detail, re.I))
+
+    def read_snapshot() -> tuple[dict | None, list[dict] | None, str | None]:
+        statuses: list[dict] = []
+        cursor = None
+        seen_cursors: set[str] = set()
+        for _ in range(100):
+            cursor_clause = ", after: $cursor" if cursor is not None else ""
+            variable_clause = ", $cursor: String!" if cursor is not None else ""
+            query = (
+                "query IssueStatus($owner: String!, $name: String!, $number: Int!"
+                + variable_clause + ") { repository(owner: $owner, name: $name) { "
+                "issue(number: $number) { id number state stateReason viewerCanSetStatus "
+                "status { id name category { key } } } "
+                "planningStatuses(first: 100" + cursor_clause + ") { "
+                "nodes { id name category { key } } "
+                "pageInfo { hasNextPage endCursor } } } }"
+            )
+            argv = [
+                "gh", "api", "graphql", "--hostname", "github.com",
+                "-f", "query=" + query, "-F", "owner=" + owner,
+                "-F", "name=" + name, "-F", "number=" + str(issue_number),
+            ]
+            if cursor is not None:
+                argv.extend(["-F", "cursor=" + cursor])
+            response = run(argv, root, timeout=30, check=False)
+            if response.returncode:
+                detail = _status_diagnostic(
+                    (response.stdout + "\n" + response.stderr).strip()
+                )
+                if unsupported_status_api(detail):
+                    return None, None, "Native issue statuses are unavailable"
+                return None, None, "GitHub status lookup failed" + (
+                    ": " + detail if detail else ""
+                )
+            try:
+                payload = json.loads(response.stdout)
+            except json.JSONDecodeError:
+                return None, None, "GitHub status lookup returned invalid JSON"
+            if not isinstance(payload, dict):
+                return None, None, "GitHub status lookup returned an invalid response"
+            errors = payload.get("errors")
+            if errors:
+                detail = _status_diagnostic("; ".join(
+                    str(item.get("message", "GraphQL error"))
+                    for item in errors if isinstance(item, dict)
+                ))
+                if unsupported_status_api(detail):
+                    return None, None, "Native issue statuses are unavailable"
+                return None, None, "GitHub status lookup failed" + (
+                    ": " + detail if detail else ""
+                )
+            data = payload.get("data")
+            repository = data.get("repository") if isinstance(data, dict) else None
+            issue = repository.get("issue") if isinstance(repository, dict) else None
+            connection = repository.get("planningStatuses") if isinstance(repository, dict) else None
+            nodes = connection.get("nodes") if isinstance(connection, dict) else None
+            page_info = connection.get("pageInfo") if isinstance(connection, dict) else None
+            if (not isinstance(repository, dict) or not isinstance(issue, dict)
+                    or issue.get("number") != issue_number
+                    or not isinstance(nodes, list) or not isinstance(page_info, dict)
+                    or type(page_info.get("hasNextPage")) is not bool):
+                return None, None, "GitHub status lookup returned incomplete issue or status data"
+            if any(
+                not isinstance(item, dict) or not isinstance(item.get("id"), str)
+                or not isinstance(item.get("name"), str)
+                or not isinstance(item.get("category"), dict)
+                or not isinstance(item["category"].get("key"), str)
+                for item in nodes
+            ):
+                return None, None, "GitHub status lookup returned malformed status entries"
+            statuses.extend(nodes)
+            if not page_info["hasNextPage"]:
+                return issue, statuses, None
+            next_cursor = page_info.get("endCursor")
+            if (not isinstance(next_cursor, str) or not next_cursor
+                    or next_cursor in seen_cursors):
+                return None, None, "GitHub status pagination did not advance"
+            seen_cursors.add(next_cursor)
+            cursor = next_cursor
+        return None, None, "GitHub status pagination exceeded its safety limit"
+
+    def status_name(value: object) -> str | None:
+        return value.get("name") if isinstance(value, dict) and isinstance(value.get("name"), str) else None
+
+    def status_category(value: object) -> str | None:
+        category = value.get("category") if isinstance(value, dict) else None
+        return category.get("key") if isinstance(category, dict) and isinstance(category.get("key"), str) else None
+
+    try:
+        issue, statuses, diagnostic = read_snapshot()
+        if diagnostic:
+            return {
+                **result,
+                "status": "skipped" if diagnostic == "Native issue statuses are unavailable" else "failed",
+                "diagnostic": diagnostic,
+            }
+        assert issue is not None and statuses is not None
+        target_category, eligible_current = ISSUE_STATUS_TARGETS[target]
+        target_matches = [
+            item for item in statuses
+            if item["name"].casefold() == target.casefold()
+            and item["category"]["key"].casefold() == target_category
+        ]
+        if len(target_matches) != 1:
+            return {
+                **result,
+                "status": "skipped" if not target_matches else "failed",
+                "diagnostic": "Target status is unavailable" if not target_matches else
+                    "Target status is ambiguous",
+            }
+        current = issue.get("status")
+        current_name = status_name(current)
+        current_state = issue.get("state")
+        state_reason = issue.get("stateReason")
+        if target == "Done":
+            if current_state in {"CLOSED", "closed"}:
+                if (state_reason in {"COMPLETED", "completed"}
+                        and current_name is not None
+                        and current_name.casefold() == "done"
+                        and status_category(current) == target_category):
+                    return {**result, "status": "unchanged", "diagnostic": "Issue is already completed"}
+                if state_reason not in {"COMPLETED", "completed"}:
+                    return {**result, "status": "skipped", "diagnostic": "Closed issue is not completed"}
+            if current_state not in {"OPEN", "open"}:
+                if current_state not in {"CLOSED", "closed"}:
+                    return {**result, "status": "skipped", "diagnostic": "Issue state is unavailable"}
+        else:
+            if current_state not in {"OPEN", "open"}:
+                return {**result, "status": "skipped", "diagnostic": "Issue is closed"}
+        if (current_name is not None and current_name.casefold() == target.casefold()
+                and status_category(current) == target_category):
+            return {**result, "status": "unchanged"}
+        if (issue.get("viewerCanSetStatus") is not True):
+            return {**result, "status": "skipped", "diagnostic": "Issue status permission is unavailable"}
+        if (current_name not in eligible_current
+                or status_category(current) != ISSUE_STATUS_CATEGORIES.get(current_name)):
+            return {**result, "status": "skipped", "diagnostic": "Issue status is not eligible for this transition"}
+        mutation = (
+            "mutation SetIssueStatus($issueId: ID!, $statusId: ID!) { "
+            "setIssueStatus(input: {issueId: $issueId, statusId: $statusId}) { "
+            "issue { id number state stateReason status { id name category { key } } } } }"
+        )
+        mutation_result = run([
+            "gh", "api", "graphql", "--hostname", "github.com",
+            "-f", "query=" + mutation,
+            "-F", "issueId=" + issue["id"],
+            "-F", "statusId=" + target_matches[0]["id"],
+        ], root, timeout=30, check=False)
+        if mutation_result.returncode:
+            detail = _status_diagnostic(
+                (mutation_result.stdout + "\n" + mutation_result.stderr).strip()
+            )
+            if unsupported_status_api(detail):
+                return {
+                    **result,
+                    "status": "skipped",
+                    "diagnostic": "Native issue status mutation is unavailable",
+                }
+            return {**result, "status": "failed", "diagnostic":
+                    "GitHub status mutation failed" + (": " + detail if detail else "")}
+        try:
+            payload = json.loads(mutation_result.stdout)
+        except json.JSONDecodeError:
+            return {**result, "status": "failed", "diagnostic":
+                    "GitHub status mutation returned invalid JSON"}
+        errors = payload.get("errors") if isinstance(payload, dict) else None
+        mutation_issue = (
+            payload.get("data", {}).get("setIssueStatus", {}).get("issue")
+            if isinstance(payload, dict) and isinstance(payload.get("data"), dict)
+            and isinstance(payload["data"].get("setIssueStatus"), dict) else None
+        )
+        if errors or not isinstance(mutation_issue, dict):
+            detail = _status_diagnostic("; ".join(
+                str(item.get("message", "GraphQL error"))
+                for item in errors if isinstance(item, dict)
+            )) if errors else "Missing issue"
+            if unsupported_status_api(detail):
+                return {
+                    **result,
+                    "status": "skipped",
+                    "diagnostic": "Native issue status mutation is unavailable",
+                }
+            return {**result, "status": "failed", "diagnostic":
+                    "GitHub status mutation was not confirmed" + (": " + detail if detail else "")}
+        verified_issue, _, diagnostic = read_snapshot()
+        if diagnostic or not isinstance(verified_issue, dict):
+            return {**result, "status": "failed", "diagnostic":
+                    "GitHub status readback failed" + (": " + diagnostic if diagnostic else "")}
+        verified_name = status_name(verified_issue.get("status"))
+        verified_category = status_category(verified_issue.get("status"))
+        if (verified_name is None or verified_name.casefold() != target.casefold()
+                or verified_category != target_category
+                or (target == "Done" and (
+                    verified_issue.get("state") not in {"CLOSED", "closed"}
+                    or verified_issue.get("stateReason") not in {"COMPLETED", "completed"}
+                ))
+                or (target != "Done" and verified_issue.get("state") not in {"OPEN", "open"})):
+            return {**result, "status": "failed", "diagnostic":
+                    "GitHub status readback did not match the requested transition"}
+        return {**result, "status": "updated"}
+    except (ValueError, OSError, TypeError, KeyError, subprocess.SubprocessError) as exc:
+        return {
+            **result,
+            "status": "failed",
+            "diagnostic": "GitHub status synchronization failed: " + _status_diagnostic(str(exc)),
+        }
+
+
+def _sync_open_issue_status(root: Path, repo: str, selector: str, target: str) -> dict:
+    issue = delivery_issue(root, repo, selector)
+    if issue["status"] != "verified":
+        return {
+            "status": "skipped",
+            "target": target,
+            "issueNumber": issue.get("number"),
+            "diagnostic": issue.get("diagnostic") or
+                "Unique open same-repository Issue is " + issue["status"],
+        }
+    return set_github_issue_status(root, repo, issue["number"], target)
+
+
+def _branch_result_with_status(result: dict, root: Path, repo: str, selector: str) -> dict:
+    result["statusSync"] = _sync_open_issue_status(root, repo, selector, "In progress")
+    return result
+
+
+def plan_status(root: Path, selector: str) -> dict:
+    repo = verified_origin(root)
+    return {
+        "status": "READY",
+        "repo": repo,
+        "statusSync": _sync_open_issue_status(root, repo, selector, "Todo"),
+    }
+
+
+def pr_linked_closing_issues(pr: dict) -> list[dict] | None:
+    raw = pr.get("closingIssuesReferences")
+    if not isinstance(raw, list) or len(raw) >= 100:
+        return None
+    linked = []
+    for item in raw:
+        if not isinstance(item, dict):
+            return None
+        number = item.get("number")
+        if type(number) is not int or number < 1:
+            return None
+        repo_name = None
+        repo_obj = item.get("repository")
+        if isinstance(repo_obj, dict):
+            owner = repo_obj.get("owner")
+            login = owner.get("login") if isinstance(owner, dict) else None
+            name = repo_obj.get("name")
+            if isinstance(login, str) and isinstance(name, str):
+                candidate = f"{login}/{name}"
+                if GITHUB_REPO_RE.fullmatch(candidate):
+                    repo_name = candidate
+        url_value = item.get("url")
+        if isinstance(url_value, str) and url_value:
+            parsed = urllib.parse.urlparse(url_value)
+            parts = [part for part in parsed.path.split("/") if part]
+            if (parsed.scheme != "https" or parsed.netloc.lower() != "github.com"
+                    or parsed.query or parsed.fragment
+                    or len(parts) != 4 or parts[2] != "issues"
+                    or parts[3] != str(number)):
+                return None
+            url_repo = f"{parts[0]}/{parts[1]}"
+            if not GITHUB_REPO_RE.fullmatch(url_repo):
+                return None
+            if repo_name is not None and repo_name.casefold() != url_repo.casefold():
+                return None
+            repo_name = repo_name or url_repo
+        if repo_name is None:
+            return None
+        linked.append({
+            "number": number,
+            "repo": repo_name,
+            "url": f"https://github.com/{repo_name}/issues/{number}",
+        })
+    linked.sort(key=lambda entry: (entry["repo"].casefold(), entry["number"]))
+    return linked
+
+
+def pr_linked_issue_references(pr: dict, repo: str) -> list[dict] | None:
+    linked = pr_linked_closing_issues(pr)
+    if linked is None:
+        return None
+    body = pr.get("body")
+    if body is not None and not isinstance(body, str):
+        return None
+    first_line = (body or "").splitlines()[0] if body else ""
+    reference = re.fullmatch(r"\s*Refs\s+#([1-9]\d*)\s*", first_line, re.I)
+    if reference:
+        linked.append({
+            "number": int(reference.group(1)),
+            "repo": repo,
+            "url": f"https://github.com/{repo}/issues/{reference.group(1)}",
+        })
+    unique = {
+        (item["repo"].casefold(), item["number"]): item
+        for item in linked
+    }
+    return sorted(
+        unique.values(),
+        key=lambda item: (item["repo"].casefold(), item["number"]),
+    )
+
+
+def pr_content_sha256(pr: dict) -> str | None:
+    title, body = pr.get("title"), pr.get("body")
+    linked = pr_linked_closing_issues(pr)
+    if (not isinstance(title, str)
+            or not isinstance(body, (str, type(None)))
+            or linked is None):
+        return None
+    encoded = json.dumps(
+        {"body": body or "", "closingIssues": linked, "title": title},
+        sort_keys=True, separators=(",", ":"), ensure_ascii=False,
+    ).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def pr_closure_evidence(pr: dict, repo: str | None = None) -> dict:
+    digest = pr_content_sha256(pr)
+    linked = pr_linked_closing_issues(pr)
+    if digest is None or linked is None:
+        return {
+            "status": "unavailable", "references": [],
+            "closingIssues": [], "contentSha256": None,
+        }
+    clauses = closing_keyword_clauses(f"{pr.get('title')}\n{pr.get('body') or ''}")
+    references = [clause for clause, _ in clauses]
+    covered = {
+        ((target_repo or repo or "").casefold(), number)
+        for _, targets in clauses
+        for target_repo, number in targets
+        if target_repo is not None or repo is not None
+    }
+    for item in linked:
+        key = (item["repo"].casefold(), item["number"])
+        if key not in covered:
+            label = (
+                f"linked #{item['number']}"
+                if repo and item["repo"].casefold() == repo.casefold()
+                else f"linked {item['repo']}#{item['number']}"
+            )
+            references.append(label)
+    return {
+        "status": "closing-keywords" if (references or linked) else "no-closing-keyword",
+        "references": references,
+        "closingIssues": linked,
+        "contentSha256": digest,
+    }
+
+
+def _sync_verified_pr_issue_status(root: Path, receipt: dict, pr: dict) -> dict:
+    target_issue = delivery_issue(root, receipt["repo"], receipt["subject"])
+    if target_issue["status"] != "verified":
+        return {
+            "status": "skipped",
+            "target": "In review",
+            "issueNumber": target_issue.get("number"),
+            "diagnostic": target_issue.get("diagnostic") or (
+                "Unique open same-repository Issue is " + target_issue["status"]
+            ),
+        }
+    linked = pr_linked_issue_references(pr, receipt["repo"])
+    if linked is None:
+        return {
+            "status": "skipped",
+            "target": "In review",
+            "issueNumber": target_issue["number"],
+            "diagnostic": "Pull-request Issue linkage is unavailable",
+        }
+    if (
+        len(linked) != 1
+        or linked[0]["repo"].casefold() != receipt["repo"].casefold()
+        or linked[0]["number"] != target_issue["number"]
+    ):
+        return {
+            "status": "skipped",
+            "target": "In review",
+            "issueNumber": target_issue["number"],
+            "diagnostic": "Pull request does not uniquely link the matching Issue",
+        }
+    return set_github_issue_status(
+        root, receipt["repo"], target_issue["number"], "In review",
+    )
+
+
+def _sync_merged_issue_status(root: Path, receipt: dict, pr: dict) -> dict:
+    approved_content = receipt.get("approvedPrContentSha256")
+    if (not isinstance(approved_content, str)
+            or pr_content_sha256(pr) != approved_content):
+        return {
+            "status": "skipped",
+            "target": "Done",
+            "issueNumber": None,
+            "diagnostic": "Merged pull-request content does not match its persisted approved content",
+        }
+    linked = pr_linked_closing_issues(pr)
+    if linked is None or len(linked) != 1:
+        return {
+            "status": "skipped",
+            "target": "Done",
+            "issueNumber": None,
+            "diagnostic": "A unique verified same-repository closing Issue is unavailable",
+        }
+    closing_issue = linked[0]
+    if closing_issue["repo"].casefold() != receipt["repo"].casefold():
+        return {
+            "status": "skipped",
+            "target": "Done",
+            "issueNumber": closing_issue["number"],
+            "diagnostic": "The closing Issue belongs to a different repository",
+        }
+    try:
+        identifier, issue_number = normalize_work_item(receipt["subject"])
+        matches = matching_issues(
+            root, identifier, issue_number, open_only=False, strict=True,
+        )
+    except (ValueError, OSError, TypeError, subprocess.SubprocessError) as exc:
+        return {
+            "status": "failed",
+            "target": "Done",
+            "issueNumber": closing_issue["number"],
+            "diagnostic": "Unable to verify the merged Issue: " + _status_diagnostic(str(exc)),
+        }
+    matched_issue = matches[0] if len(matches) == 1 else None
+    matched_url = urllib.parse.urlparse(
+        (matched_issue.get("url") or "") if isinstance(matched_issue, dict) else ""
+    )
+    if (
+        matched_issue is None
+        or matched_issue.get("number") != closing_issue["number"]
+        or matched_url.scheme != "https"
+        or matched_url.netloc.lower() != "github.com"
+        or matched_url.path.casefold() != f"/{receipt['repo']}/issues/{closing_issue['number']}".casefold()
+        or matched_url.query
+        or matched_url.fragment
+        or (
+            identifier is not None
+            and not has_explicit_issue_association(
+                root, receipt["repo"], matched_issue, identifier,
+            )
+        )
+    ):
+        return {
+            "status": "skipped",
+            "target": "Done",
+            "issueNumber": closing_issue["number"],
+            "diagnostic": "Closing Issue is not the unique Issue bound to this delivery",
+        }
+    return set_github_issue_status(
+        root, receipt["repo"], closing_issue["number"], "Done",
+    )
+
+
+def verify_receipt_spec_binding(root: Path, receipt: dict) -> None:
+    spec = receipt.get("spec")
+    subject = receipt.get("subject")
+    if spec is None or not isinstance(subject, str) or not subject:
+        return
+    relative = safe_relative(spec["path"])
+    spec_name = Path(relative).name
+    match = re.fullmatch(r"spec-([a-z0-9]+(?:-[a-z0-9]+)*)\.md", spec_name, re.I)
+    if not match:
+        return
+    spec_ticket = match.group(1).casefold()
+    expected = subject.casefold()
+    if spec_ticket == expected:
+        return
+    try:
+        identifier, issue_number = normalize_work_item(subject)
+        issues = matching_issues(root, identifier, issue_number)
+        if len(issues) == 1:
+            aliases = verified_spec_aliases(
+                issues[0], origin_repository(root), {relative},
+            )
+            if spec_ticket in {item.casefold() for item in aliases}:
+                return
+    except ValueError:
+        pass
+    fail(f"Receipt spec {spec_name} does not belong to work item {subject}")
+
+
+def archive_spec(root: Path, receipt: dict) -> None:
+    verify_receipt_spec_binding(root, receipt)
+    state = archive_spec_state(root, receipt)
+    spec = receipt.get("spec")
+    if spec is None:
+        return
+    relative = safe_relative(spec["path"])
+    source = root / relative
+    archive_relative = ".project-forge/archive/" + Path(relative).name
+    destination = root / archive_relative
+    refuse_symlink_components(root.resolve(), source)
+    refuse_symlink_components(root.resolve(), destination)
+    if state != "DONE":
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            os.link(source, destination)
+        except FileExistsError:
+            if (destination.is_symlink() or not destination.is_file()
+                    or sha256_file(destination) != spec["sha256"]):
+                fail("Spec archive destination collision")
+        except OSError as exc:
+            raise ValueError("Unable to archive the receipt-bound spec") from exc
+    prune_spec_archive(root, archive_relative)
+    if source.exists():
+        if (source.is_symlink() or not source.is_file()
+                or sha256_file(source) != spec["sha256"]
+                or destination.is_symlink() or not destination.is_file()
+                or sha256_file(destination) != spec["sha256"]):
+            fail("Receipt-bound spec changed during archival")
+        try:
+            source.unlink()
+        except OSError as exc:
+            raise ValueError("Unable to remove the archived active spec") from exc
+
+
+def sync_main(root: Path, receipt: dict, merge_sha: str) -> None:
+    if git_operations_active(root):
+        fail("Tracked worktree or Git operation blocks safe main synchronization")
+    current = git(root, "branch", "--show-current")
+    branches = worktree_branches(root)
+    main_wt = branches.get("main")
+    if current in {"main", receipt["branch"]} and not tracked_worktree_clean(root):
+        fail("Tracked worktree or Git operation blocks safe main synchronization")
+    remote_sha = live_branch_sha(root, "main")
+    if remote_sha is None or not compare_is_ancestor(root, receipt["repo"], merge_sha, "main"):
+        fail("Merged squash commit is not verified on live main")
+    fetch = run(["git", "fetch", "origin", "main", "--prune"],
+                root, timeout=90, check=False)
+    if fetch.returncode:
+        fail("Unable to fetch origin main for cleanup")
+    remote_ref = local_branch_sha(root, "main")
+    tracked_remote = git(root, "rev-parse", "--verify", "origin/main^{commit}")
+    if remote_ref is None:
+        fail("Local main branch is unavailable")
+    if remote_ref != tracked_remote:
+        if run(["git", "merge-base", "--is-ancestor", remote_ref, tracked_remote],
+               root, check=False).returncode:
+            fail("Local main is ahead of or diverged from origin/main")
+    if main_wt is not None and main_wt != str(root):
+        wt_path = Path(main_wt)
+        if git_operations_active(wt_path) or not tracked_worktree_clean(wt_path):
+            fail(f"Main worktree at {main_wt} has uncommitted changes or an active Git operation")
+        merged = run(["git", "merge", "--ff-only", "origin/main"],
+                     wt_path, check=False)
+        if merged.returncode:
+            fail("Unable to fast-forward main in its linked worktree")
+        if (local_branch_sha(root, "main") != tracked_remote
+                or run(["git", "merge-base", "--is-ancestor", merge_sha, "refs/heads/main"],
+                       root, check=False).returncode):
+            fail("Main synchronization did not verify the merged squash commit")
+        return
+    if current not in {"main", receipt["branch"]}:
+        if main_wt is not None:
+            fail("Main is checked out in another worktree")
+        if remote_ref != tracked_remote:
+            cas = run(
+                ["git", "update-ref", "refs/heads/main", tracked_remote, remote_ref],
+                root, check=False,
+            )
+            if cas.returncode:
+                fail("Unable to fast-forward local main ref")
+        if (local_branch_sha(root, "main") != tracked_remote
+                or run(["git", "merge-base", "--is-ancestor", merge_sha, "refs/heads/main"],
+                       root, check=False).returncode):
+            fail("Main synchronization did not verify the merged squash commit")
+        return
+    if current != "main":
+        switched = run(["git", "switch", "main"], root, check=False)
+        if switched.returncode:
+            fail("Unable to switch safely to main")
+    merged = run(["git", "merge", "--ff-only", "origin/main"],
+                 root, check=False)
+    if merged.returncode:
+        fail("Unable to fast-forward main")
+    if (git(root, "branch", "--show-current") != "main"
+            or git(root, "rev-parse", "HEAD") != tracked_remote
+            or run(["git", "merge-base", "--is-ancestor", merge_sha, "HEAD"],
+                   root, check=False).returncode):
+        fail("Main synchronization did not verify the merged squash commit")
+
+
+def delete_local_branch(root: Path, receipt: dict) -> None:
+    branch = receipt["branch"]
+    current = git(root, "branch", "--show-current")
+    if current == branch:
+        fail("Work-item branch is still checked out")
+    if branch in worktree_branches(root):
+        fail("Work-item branch is checked out in another worktree")
+    head = local_branch_sha(root, branch)
+    if head is None:
+        return
+    if head != receipt["head"]:
+        fail("Local work-item branch changed after delivery")
+    result = run(
+        ["git", "update-ref", "-d", "refs/heads/" + branch, receipt["head"]],
+        root, check=False,
+    )
+    if result.returncode and local_branch_sha(root, branch) is not None:
+        fail("Compare-and-delete of the local work-item branch failed")
+
+
+def issue_reference(root: Path, receipt: dict,
+                    close_issue: int | None,
+                    keep_issue_open: int | None = None) -> str | None:
+    if close_issue is None and keep_issue_open is None:
+        return None
+    if close_issue is not None and keep_issue_open is not None:
+        fail("Choose either close-on-merge or keep-open")
+    selected_issue = close_issue if close_issue is not None else keep_issue_open
+    if type(selected_issue) is not int or selected_issue < 1:
+        fail("Issue number must be a positive integer")
+    issue = delivery_issue(root, receipt["repo"], receipt["subject"])
+    if issue["status"] != "verified" or issue["number"] != selected_issue:
+        if close_issue is None:
+            fail("--keep-issue-open must identify the unique matching open Issue")
+        fail("--close-issue must identify the unique matching open Issue")
+    return f"Closes #{close_issue}" if close_issue is not None else f"Refs #{keep_issue_open}"
+
+
+def validate_closing_title(title: str, repo: str, close_issue: int | None) -> None:
+    if not CLOSING_RE.search(title):
+        return
+    if close_issue is None:
+        fail("Closing keywords require a unique explicit --close-issue")
+    if any(number != close_issue
+           or (target_repo is not None and target_repo.casefold() != repo.casefold())
+           for target_repo, number in issue_references(title)):
+        fail("Every Issue reference in closing text must target the explicitly authorized Issue")
+
+
+def validate_closing_text(text: str, repo: str, close_issue: int | None) -> None:
+    targets = closing_issue_references(text)
+    if not targets:
+        return
+    if close_issue is None:
+        fail("Closing keywords require a unique explicit --close-issue")
+    if any(number != close_issue
+           or (target_repo is not None and target_repo.casefold() != repo.casefold())
+           for target_repo, number in targets):
+        fail("Every Issue reference in closing text must target the explicitly authorized Issue")
+
+
+def verify_existing_pr_closure(
+    pr: dict, repo: str, *, close_issue: int | None, keep_issue_open: int | None,
+) -> None:
+    digest = pr_content_sha256(pr)
+    linked = pr_linked_closing_issues(pr)
+    if digest is None or linked is None:
+        fail("Existing pull request closure behavior is unavailable; re-observe before retrying")
+    combined = f"{pr.get('title')}\n{pr.get('body') or ''}"
+    targets = list(closing_issue_references(combined))
+    targets.extend((item["repo"], item["number"]) for item in linked)
+    if close_issue is not None:
+        if not targets or any(
+            number != close_issue
+            or (target_repo is not None and target_repo.casefold() != repo.casefold())
+            for target_repo, number in targets
+        ):
+            fail("Existing pull request closure behavior conflicts with --close-issue")
+        return
+    if targets:
+        fail("Existing pull request contains closing keywords or linked closing Issues; re-observe before retrying")
+
+
+def create_delivery_pr(root: Path, receipt: dict, title: str | None,
+                       close_issue: int | None,
+                       keep_issue_open: int | None = None) -> dict:
+    if title is not None and not isinstance(title, str):
+        fail("Pull-request title must be a string")
+    repo = receipt["repo"]
+    reference = issue_reference(root, receipt, close_issue, keep_issue_open)
+    if title is None:
+        title = git(root, "log", "-1", "--format=%s", receipt["head"]).strip()
+    else:
+        title = title.strip()
+    if not title:
+        fail("A pull-request title is required")
+    validate_closing_title(title, repo, close_issue)
+    history = git(root, "log", "--format=%B", f"{receipt['base']}..{receipt['head']}")
+    validate_closing_text(history, repo, close_issue)
+    body = (reference + "\n\n" if reference else "") + (
+        f"Validated by `ship` at `{receipt['head']}`. "
+        "Review and merge remain subject to project policy."
+    )
+    validate_closing_text(body, repo, close_issue)
+    created = run(
+        ["gh", "pr", "create", "--repo", repo, "--title", title,
+         "--body", body, "--base", "main", "--head", receipt["branch"]],
+        root, timeout=60, check=False,
+    )
+    number_match = re.search(r"/pull/(\d+)", created.stdout or "")
+    if created.returncode and not number_match:
+        fail("Pull-request creation failed; re-observe before retrying")
+    if not number_match:
+        fail("Pull-request creation returned no verifiable URL")
+    pr = get_pr(root, repo, int(number_match.group(1)))
+    validate_pr_subject(receipt, pr, require_open=True)
+    if "closingIssuesReferences" in pr:
+        verify_existing_pr_closure(
+            pr, repo, close_issue=close_issue, keep_issue_open=keep_issue_open,
+        )
+    return pr
+
+
+def _run_cleanup_steps(
+    root: Path, receipt: dict, pr: dict | None, pr_number: int | None,
+    completed: list[str], *, work_item: str | None = None,
+) -> dict:
+    def status_now(num: int | None) -> dict:
+        if work_item is not None:
+            return delivery_status(root, num, work_item=work_item)
+        return delivery_status(root, num)
+
+    step = "verify_merged_pr"
+    status_sync = None
+    try:
+        if pr is None:
+            if pr_number is None:
+                fail("Explicit merged pull request is required for cleanup")
+            pr = get_pr(root, receipt["repo"], pr_number)
+        else:
+            pr = get_pr(root, receipt["repo"], int(pr["number"]))
+        merge_sha = verified_merged_pr(root, receipt["repo"], receipt, pr)
+        status_sync = _sync_merged_issue_status(root, receipt, pr)
+        step = "sync_main"
+        sync_main(root, receipt, merge_sha)
+        completed.append("sync_main")
+        step = "delete_local_branch"
+        delete_local_branch(root, receipt)
+        completed.append("delete_local_branch")
+        step = "archive_spec"
+        archive_spec(root, receipt)
+        completed.append("archive_spec")
+        result = status_now(int(pr["number"]))
+        result["statusSync"] = status_sync
+        result["completedSteps"] = list(completed)
+        result["nextAction"] = "Delivery cleanup is complete." if result["state"] == "COMPLETE" else (
+            "Request fresh status to inspect remaining cleanup."
+        )
+        if result["state"] == "COMPLETE":
+            status_sync = _sync_merged_issue_status(root, receipt, pr)
+            result["statusSync"] = status_sync
+            if (root / ".git").exists():
+                step = "retire_completed_delivery"
+                retire_completed_delivery(
+                    root, receipt,
+                    pr_number=int(pr["number"]),
+                    merge_sha=merge_sha,
+                )
+        else:
+            result["error"] = "One or more cleanup effects remain unverified"
+        return result
+    except (ValueError, OSError, KeyError, TypeError, subprocess.SubprocessError) as exc:
+        observed = status_now(pr_number)
+        observed["completedSteps"] = list(completed)
+        if status_sync is not None:
+            observed["statusSync"] = status_sync
+        observed["failedStep"] = step
+        observed["error"] = str(exc)
+        observed["recoverable"] = True
+        observed["nextAction"] = (
+            "Inspect the artifact error, then refresh status before retrying cleanup-merged."
+            if step == "retire_completed_delivery"
+            else "Request fresh status before retrying the cleanup transition."
+        )
+        return observed
+
+
+def apply_delivery(root: Path, *, expected_state: str,
+                   expected_head: str, expected_base: str,
+                   expected_pr_content: str | None = None,
+                   pr_number: int | None = None,
+                   work_item: str | None = None,
+                   title: str | None = None,
+                   close_issue: int | None = None,
+                   keep_issue_open: int | None = None,
+                   authorize_pr: bool = False, approve_merge: bool = False,
+                   confirm_cleanup: bool = False) -> dict:
+    def status_now(num: int | None) -> dict:
+        if work_item is not None:
+            return delivery_status(root, num, work_item=work_item)
+        return delivery_status(root, num)
+
+    fresh = status_now(pr_number)
+    if fresh["state"] in {"BLOCKED", "MISSING_EVIDENCE", "IDLE"}:
+        return fresh
+    subject = fresh.get("subject") or {}
+    if (fresh["state"] != expected_state or subject.get("head") != expected_head
+            or subject.get("base") != expected_base):
+        fresh["error"] = "Expected delivery state, head, or base is stale"
+        fresh["recoverable"] = True
+        fresh["nextAction"] = "Request fresh status and confirm the exact current subject."
+        return fresh
+    if pr_number is not None and subject.get("pr", {}).get("number") != pr_number:
+        fresh["error"] = "Selected pull request differs from the observed subject"
+        return fresh
+    observed_content = (fresh.get("prClosure") or {}).get("contentSha256")
+    if expected_pr_content is not None and observed_content != expected_pr_content:
+        fresh["error"] = "Expected pull-request title or body is stale"
+        fresh["recoverable"] = True
+        fresh["nextAction"] = "Request fresh status and confirm the exact current pull-request content."
+        return fresh
+    if work_item is not None:
+        receipt, pr = resolve_delivery_receipt(
+            Path(root).resolve(), subject["repo"], pr_number, work_item=work_item,
+        )
+    else:
+        receipt, pr = resolve_delivery_receipt(
+            Path(root).resolve(), subject["repo"], pr_number,
+        )
+    assert receipt is not None
+    completed: list[str] = []
+    if expected_state == "AWAITING_REVIEW":
+        fresh["error"] = "Independent READY review on the exact HEAD is required before PR preparation"
+        fresh["nextAction"] = "Run or record an independent READY review, then retry."
+        return fresh
+    if expected_state in {"NEEDS_PR", "PR_NEEDS_PUSH"}:
+        if not authorize_pr:
+            fresh["error"] = "Explicit PR-preparation authorization is required"
+            fresh["nextAction"] = "Confirm independent READY and Builder pre-PR acceptance, then retry."
+            return fresh
+        if (root / ".git").exists():
+            review = receipt_review_state(root, receipt)
+            if review["required"] and not review["ready"]:
+                fresh["error"] = "Independent READY review on the exact HEAD is required before PR preparation"
+                fresh["nextAction"] = "Run independent review (Terra) for this exact HEAD before pushing."
+                return fresh
+        step = "verify_issue"
+        try:
+            if expected_state == "NEEDS_PR" and (close_issue is not None or keep_issue_open is not None):
+                issue_reference(root, receipt, close_issue, keep_issue_open)
+            step = "push_branch"
+            current = git(root, "branch", "--show-current")
+            if git_operations_active(root) or (
+                current in {"main", receipt["branch"]} and not tracked_worktree_clean(root)
+            ):
+                fail("Tracked worktree or Git operation blocks PR preparation")
+            if local_branch_sha(root, receipt["branch"]) != receipt["head"]:
+                fail("Local work-item branch differs from the receipt head")
+            if live_branch_sha(root, "main") != receipt["base"]:
+                fail("Live main moved before PR preparation")
+            published = live_branch_sha(root, receipt["branch"])
+            refspec = f"refs/heads/{receipt['branch']}:refs/heads/{receipt['branch']}"
+            if expected_state == "PR_NEEDS_PUSH":
+                if pr is None:
+                    prs = list_branch_prs(root, receipt["repo"], receipt["branch"])
+                    if len(prs) != 1:
+                        fail("Expected one open pull request for PR update")
+                    pr = prs[0]
+                validate_pr_subject(
+                    receipt, pr, require_open=True, allow_ancestor_head=True, root=root,
+                )
+                if published != receipt["head"]:
+                    pushed = run(
+                        ["git", "push", "-u", "origin", refspec],
+                        root, timeout=120, check=False,
+                    )
+                    published = live_branch_sha(root, receipt["branch"])
+                    if published != receipt["head"]:
+                        if pushed.returncode:
+                            fail("Branch push failed; re-observe before retrying")
+                        fail("Pushed branch differs from the approved receipt head")
+                completed.append("push_branch")
+                if (root / ".git").exists():
+                    clear_failure_digest(root, "ci", receipt["subject"])
+                observed = status_now(int(pr["number"]))
+                observed["statusSync"] = _sync_verified_pr_issue_status(
+                    root, receipt, pr,
+                )
+                observed["completedSteps"] = completed
+                observed["failedStep"] = "observe_pr" if observed["state"] == "BLOCKED" else None
+                observed["nextAction"] = "PR updated; inspect its exact-head required checks."
+                return observed
+            if published is None:
+                pushed = run(
+                    ["git", "push", "-u", "origin", refspec],
+                    root, timeout=120, check=False,
+                )
+                published = live_branch_sha(root, receipt["branch"])
+                if published != receipt["head"]:
+                    if pushed.returncode:
+                        fail("Branch push failed; re-observe before retrying")
+                    fail("Pushed branch differs from the approved receipt head")
+            elif published != receipt["head"]:
+                fail("Published branch differs from the approved receipt head")
+            completed.append("push_branch")
+            step = "create_pr"
+            if live_branch_sha(root, "main") != receipt["base"]:
+                fail("Live main moved before pull-request creation")
+            prs = list_branch_prs(root, receipt["repo"], receipt["branch"])
+            if prs:
+                if len(prs) != 1:
+                    fail("Multiple pull requests match this work-item branch")
+                validate_pr_subject(receipt, prs[0], require_open=True)
+                verify_existing_pr_closure(
+                    prs[0], receipt["repo"],
+                    close_issue=close_issue, keep_issue_open=keep_issue_open,
+                )
+                pr = prs[0]
+            else:
+                pr = create_delivery_pr(
+                    root, receipt, title=title,
+                    close_issue=close_issue, keep_issue_open=keep_issue_open,
+                )
+            completed.append("create_pr")
+            observed = status_now(int(pr["number"]))
+            observed["statusSync"] = _sync_verified_pr_issue_status(
+                root, receipt, pr,
+            )
+            observed["completedSteps"] = completed
+            observed["failedStep"] = "observe_pr" if observed["state"] == "BLOCKED" else None
+            observed["nextAction"] = "PR created; stop and inspect its exact-head required checks."
+            return observed
+        except (ValueError, OSError, KeyError, TypeError, subprocess.SubprocessError) as exc:
+            observed = status_now(pr_number)
+            observed["completedSteps"] = completed
+            observed["failedStep"] = step
+            observed["error"] = str(exc)
+            observed["recoverable"] = True
+            observed["nextAction"] = "Request fresh status before retrying this transition."
+            return observed
+    if expected_state in {"PR_CHECKS_PENDING", "PR_CHECKS_FAILED", "NEEDS_REBASE"}:
+        return fresh
+    if expected_state == "PR_READY_TO_MERGE":
+        if (not approve_merge or pr_number is None
+                or not expected_pr_content
+                or not SHA256_RE.fullmatch(expected_pr_content)):
+            fresh["error"] = (
+                "Explicit approval for this exact PR and its observed content digest is required"
+            )
+            fresh["nextAction"] = (
+                "Confirm the exact PR, head, base, and --expected-pr-content before retrying."
+            )
+            return fresh
+        if observed_content is None:
+            fresh["error"] = "Pull-request closure and content evidence is unavailable"
+            fresh["recoverable"] = True
+            fresh["nextAction"] = "Resolve the PR evidence gap and request fresh status."
+            return fresh
+        try:
+            direct_squash_allowed(root, receipt["repo"])
+            before_merge = get_pr(root, receipt["repo"], pr_number)
+            validate_pr_subject(receipt, before_merge, require_open=True)
+            before_content = pr_content_sha256(before_merge)
+            if before_content is None or before_content != expected_pr_content:
+                fail("Pull request title, body, or linked closing Issues differ from the approved content")
+            if live_branch_sha(root, "main") != receipt["base"]:
+                fail("Live main moved before merge")
+            state, checks = required_checks(root, receipt["repo"], pr_number)
+            latest = get_pr(root, receipt["repo"], pr_number)
+            validate_pr_subject(receipt, latest, require_open=True)
+            after_content = pr_content_sha256(latest)
+            if (after_content is None
+                    or latest.get("headRefOid") != receipt["head"]
+                    or latest.get("baseRefOid") != receipt["base"]
+                    or after_content != expected_pr_content):
+                fail("Pull request changed while required checks were observed")
+            if state != "PASS":
+                fail("Required exact-head checks are no longer passing")
+            bind_approved_pr_content(root, receipt, expected_pr_content)
+            receipt["approvedPrContentSha256"] = expected_pr_content
+            merged = run(
+                ["gh", "pr", "merge", str(pr_number), "--repo", receipt["repo"],
+                 "--squash", "--match-head-commit", receipt["head"]],
+                root, timeout=120, check=False,
+            )
+            observed = status_now(pr_number)
+            if observed["state"] != "POST_MERGE_CLEANUP":
+                if merged.returncode:
+                    fail("Merge did not complete; inspect fresh PR status")
+                fail("Merge result is not verified for the approved head and base")
+            completed.append("merge_pr")
+            if confirm_cleanup:
+                return _run_cleanup_steps(
+                    root, receipt, None, pr_number, completed, work_item=work_item,
+                )
+            merged_pr = get_pr(root, receipt["repo"], pr_number)
+            verified_merged_pr(root, receipt["repo"], receipt, merged_pr)
+            observed["statusSync"] = _sync_merged_issue_status(
+                root, receipt, merged_pr,
+            )
+            observed["completedSteps"] = completed
+            observed["nextAction"] = "Confirm post-merge local cleanup as a separate transition."
+            return observed
+        except (ValueError, OSError, KeyError, TypeError, subprocess.SubprocessError) as exc:
+            observed = status_now(pr_number)
+            observed["failedStep"] = "merge_pr"
+            observed["error"] = str(exc)
+            observed["recoverable"] = True
+            observed["nextAction"] = "Request fresh status; never retry against stale PR evidence."
+            return observed
+    if expected_state == "POST_MERGE_CLEANUP":
+        if not confirm_cleanup:
+            fresh["error"] = "Explicit confirmation for local cleanup is required"
+            fresh["nextAction"] = "Confirm main sync, local branch deletion, and spec archive."
+            return fresh
+        return _run_cleanup_steps(
+            root, receipt, pr, pr_number, completed, work_item=work_item,
+        )
+    if expected_state == "COMPLETE":
+        return fresh
+    fresh["error"] = "Unsupported delivery state"
+    return fresh
+
+
+def rebase_delivery_branch(
+    root: Path, receipt: dict, *,
+    has_open_pr: bool = False, source_validator=None, emit=None,
+) -> dict:
+    root = root.resolve()
+    if git_operations_active(root) or not tracked_worktree_clean(root):
+        fail("Clean tracked worktree changes before syncing with origin/main")
+    branches = worktree_branches(root)
+    if branches.get(receipt["branch"]) not in {None, str(root)}:
+        fail(f"Branch {receipt['branch']} is checked out in another worktree")
+    orig_branch_head = receipt["head"]
+    if local_branch_sha(root, receipt["branch"]) != orig_branch_head:
+        fail("Local work-item branch differs from the receipt head")
+    orig_branch = git(root, "branch", "--show-current")
+    if emit:
+        emit("substep", message="Fetching latest origin/main…")
+    fetched = run(["git", "fetch", "origin", "main", "--prune"], root, timeout=90, check=False)
+    if fetched.returncode:
+        fail("Unable to fetch origin/main")
+    new_base = git(root, "rev-parse", "--verify", "origin/main^{commit}")
+    switched = False
+    try:
+        if orig_branch != receipt["branch"]:
+            sw = run(["git", "switch", receipt["branch"]], root, check=False)
+            if sw.returncode:
+                fail(f"Unable to switch to {receipt['branch']}")
+            switched = True
+        if has_open_pr:
+            if emit:
+                emit("substep", message=f"Merging origin/main into {receipt['branch']} (preserving fast-forward PR push)…")
+            sync_res = run(["git", "merge", "--no-edit", "origin/main"], root, timeout=120, check=False)
+            if sync_res.returncode:
+                detail = (sync_res.stdout + "\n" + sync_res.stderr).strip()
+                run(["git", "merge", "--abort"], root, check=False)
+                run(["git", "reset", "--hard", orig_branch_head], root, check=False)
+                capture_failure_digest(
+                    root, kind="rebase", slug=receipt["subject"],
+                    headline=f"Merge conflict syncing {receipt['branch']} with origin/main",
+                    log_text=detail, receipt=receipt, fetch_gh_logs=False,
+                )
+                fail(f"Conflict merging origin/main into {receipt['branch']}; checkout restored cleanly")
+        else:
+            if emit:
+                emit("substep", message=f"Rebasing {receipt['branch']} onto origin/main ({new_base[:12]})…")
+            sync_res = run(["git", "rebase", "origin/main"], root, timeout=120, check=False)
+            if sync_res.returncode:
+                detail = (sync_res.stdout + "\n" + sync_res.stderr).strip()
+                run(["git", "rebase", "--abort"], root, check=False)
+                run(["git", "reset", "--hard", orig_branch_head], root, check=False)
+                capture_failure_digest(
+                    root, kind="rebase", slug=receipt["subject"],
+                    headline=f"Rebase conflict syncing {receipt['branch']} onto origin/main",
+                    log_text=detail, receipt=receipt, fetch_gh_logs=False,
+                )
+                fail(f"Conflict rebasing {receipt['branch']} onto origin/main; checkout restored cleanly")
+        new_head = git(root, "rev-parse", "--verify", "HEAD")
+        if emit:
+            emit("substep", message=f"Re-running ship validations on {new_head[:12]}…")
+        try:
+            if source_validator is not None:
+                updated = source_validator(root, receipt, new_base, new_head, emit=emit)
+            else:
+                spec_info = receipt.get("spec")
+                selected_spec = spec_info["path"] if isinstance(spec_info, dict) else None
+                spec_sha = spec_info["sha256"] if isinstance(spec_info, dict) else None
+                active_specs = active_spec_paths(root)
+                if selected_spec is not None:
+                    meta = spec_status(root, selected_spec)
+                    if not meta["withinLimit"] or meta["sha256"] != spec_sha:
+                        fail("Bound spec changed or exceeded line limit before rebase validation")
+                allowed = list(receipt["scope"])
+                validate_permanent_docs_impact(
+                    root, base_sha=new_base, selector=receipt["subject"],
+                    selected_spec=selected_spec, active_specs=active_specs,
+                    spec_sha256=spec_sha, allow_paths=allowed,
+                    doc_impact="none" if selected_spec is None else None,
+                )
+                validate_baselines(root)
+                scan_candidate_blobs(
+                    root, new_base, new_head, allowed,
+                    allow_main_sync_merge=has_open_pr,
+                )
+                run_declared_tests(root)
+                if selected_spec is not None:
+                    meta = spec_status(root, selected_spec)
+                    if not meta["withinLimit"] or meta["sha256"] != spec_sha:
+                        fail("Bound spec changed during rebase validation")
+                updated = write_receipt(
+                    root, receipt["subject"], receipt["branch"], new_base, new_head,
+                    allowed, receipt["risk"], validated_spec=(selected_spec, spec_sha),
+                )
+        except Exception as exc:
+            run(["git", "reset", "--hard", orig_branch_head], root, check=False)
+            capture_failure_digest(
+                root, kind="rebase", slug=receipt["subject"],
+                headline=f"Post-sync validation failed for {receipt['branch']} on {new_base[:12]}",
+                log_text=str(exc), receipt=receipt, fetch_gh_logs=False,
+            )
+            raise
+        if has_open_pr:
+            # Update open PR's recorded base in receipt matches origin/main; push-pr will push new_head.
+            pass
+        clear_failure_digest(root, "rebase", receipt["subject"])
+        return updated
+    finally:
+        if switched and orig_branch:
+            run(["git", "switch", orig_branch], root, check=False)
+
+
+def _rerun_attempt_observed(
+    root: Path, repo: str, check_state: str, checks: list[dict],
+    snapshot: dict, observed_checks: set[str] | None = None,
+) -> bool:
+    if not checks:
+        return False
+    seen = observed_checks if observed_checks is not None else set()
+    prior_attempts = snapshot.get("priorAttempts") or {}
+    run_status_cache: dict[str, tuple[int | None, str]] = {}
+
+    def _completed_new_attempt(rid: str | None) -> bool:
+        if not rid or rid not in prior_attempts:
+            return False
+        old_att = prior_attempts.get(rid)
+        if type(old_att) is not int:
+            return False
+        if rid not in run_status_cache:
+            try:
+                info = gh_json(root, repo, ["run", "view", str(rid), "--json", "attempt,status"])
+            except ValueError:
+                run_status_cache[rid] = (None, "")
+            else:
+                if isinstance(info, dict):
+                    att = info.get("attempt") if type(info.get("attempt")) is int else None
+                    st = str(info.get("status") or "").lower()
+                    run_status_cache[rid] = (att, st)
+                else:
+                    run_status_cache[rid] = (None, "")
+        new_att, status_str = run_status_cache[rid]
+        return type(new_att) is int and new_att > old_att and status_str == "completed"
+
+    prior_checks = snapshot.get("priorChecks")
+    if isinstance(prior_checks, dict) and prior_checks:
+        by_name = {
+            str(item["name"]): item for item in checks if item.get("name")
+        }
+        for name, pinfo in prior_checks.items():
+            if name in seen:
+                continue
+            cur = by_name.get(name)
+            if cur is None:
+                continue
+            bucket = cur.get("bucket")
+            cur_url = str(cur["url"]) if cur.get("url") else None
+            prior_url = pinfo.get("url") if isinstance(pinfo, dict) else None
+            rid = extract_actions_run_id(cur_url) or (
+                pinfo.get("runId") if isinstance(pinfo, dict) else None
+            )
+            if bucket in {"pending", "pass"} and cur.get("state") != "NOT_STARTED":
+                seen.add(name)
+            elif prior_url and cur_url and cur_url != prior_url:
+                seen.add(name)
+            elif _completed_new_attempt(rid):
+                seen.add(name)
+        return set(prior_checks.keys()) <= seen
+
+    for item in checks:
+        if (item.get("bucket") in {"pending", "pass"}
+                and item.get("state") != "NOT_STARTED"
+                and item.get("name")):
+            seen.add(str(item["name"]))
+    if check_state == "PASS" or (
+        check_state == "PENDING"
+        and any(item.get("state") != "NOT_STARTED" for item in checks)
+    ):
+        return True
+    failing_now = [
+        item for item in checks
+        if item.get("bucket") in {"fail", "cancel", "skipping"}
+    ]
+    if not failing_now:
+        return False
+    old_urls = set(snapshot.get("priorFailedUrls") or ())
+    for item in failing_now:
+        name = str(item.get("name") or "")
+        cur_url = str(item["url"]) if item.get("url") else None
+        rid = extract_actions_run_id(cur_url)
+        if name and name in seen:
+            continue
+        if old_urls and cur_url and cur_url not in old_urls:
+            continue
+        if _completed_new_attempt(rid):
+            continue
+        if not cur_url and prior_attempts and all(
+            _completed_new_attempt(str(r)) for r in prior_attempts
+        ):
+            continue
+        return False
+    return True
+
+
+def watch_pr_checks_loop(
+    root: Path, receipt: dict, pr_number: int, *,
+    work_item: str | None = None, emit=None,
+    poll_interval: float = 8.0, timeout_seconds: float = 2700.0,
+    rerun_snapshot: dict | None = None,
+) -> dict:
+    repo = receipt["repo"]
+    initial_pr = get_pr(root, repo, pr_number)
+    validate_pr_subject(receipt, initial_pr, require_open=True)
+    initial_digest = pr_content_sha256(initial_pr)
+    if initial_digest is None:
+        fail("Pull request closure evidence is unavailable")
+    deadline = time.monotonic() + timeout_seconds
+    observed_rerun_checks: set[str] = set()
+    saw_new_attempt = rerun_snapshot is None
+    while True:
+        check_state, checks = required_checks(root, repo, pr_number)
+        latest_pr = get_pr(root, repo, pr_number)
+        validate_pr_subject(receipt, latest_pr, require_open=True)
+        latest_digest = pr_content_sha256(latest_pr)
+        if (latest_digest != initial_digest
+                or latest_pr.get("headRefOid") != initial_pr.get("headRefOid")
+                or latest_pr.get("baseRefOid") != initial_pr.get("baseRefOid")):
+            fail("Pull request head, base, or content changed while watching CI")
+        if not saw_new_attempt:
+            if _rerun_attempt_observed(
+                root, repo, check_state, checks, rerun_snapshot,
+                observed_checks=observed_rerun_checks,
+            ):
+                saw_new_attempt = True
+            else:
+                if time.monotonic() + poll_interval > deadline:
+                    fail(f"Timed out waiting for re-triggered CI run on PR #{pr_number} to start")
+                if emit:
+                    emit("heartbeat", message=f"Waiting for re-triggered PR #{pr_number} checks to start new attempt…")
+                time.sleep(poll_interval)
+                continue
+        if emit:
+            for item in checks:
+                emit(
+                    "ci_poll",
+                    target=item["name"],
+                    state=item["bucket"].upper(),
+                    pr=pr_number,
+                    url=item.get("url"),
+                )
+            if not checks:
+                emit("heartbeat", message=f"Waiting for PR #{pr_number} required checks to register…")
+        if check_state == "FAILED" and (root / ".git").exists():
+            try:
+                capture_failure_digest(
+                    root, kind="ci", slug=receipt["subject"],
+                    headline=f"PR #{pr_number} required checks failed at {receipt['head'][:12]}",
+                    checks=checks, receipt=receipt, repo=repo,
+                )
+            except (ValueError, OSError, subprocess.SubprocessError):
+                pass
+        if check_state in {"PASS", "FAILED"}:
+            return delivery_status(root, pr_number, work_item=work_item or receipt["subject"])
+        if time.monotonic() + poll_interval > deadline:
+            return delivery_status(root, pr_number, work_item=work_item or receipt["subject"])
+        time.sleep(poll_interval)
+
+
+def rerun_failed_ci_jobs(root: Path, repo: str, pr_number: int, head_sha: str, emit=None) -> dict:
+    _, checks = required_checks(root, repo, pr_number)
+    failing_items = [
+        item for item in checks
+        if item.get("bucket") in {"fail", "cancel", "skipping"}
+    ]
+    prior_failed_urls = sorted({
+        str(item["url"])
+        for item in failing_items
+        if item.get("url")
+    })
+    run_ids: list[str] = []
+    for item in failing_items:
+        run_id = extract_actions_run_id(item.get("url"))
+        if run_id and run_id not in run_ids:
+            run_ids.append(run_id)
+    if not run_ids:
+        runs = gh_json(root, repo, [
+            "run", "list", "--commit", head_sha, "--json", "databaseId,conclusion", "--limit", "20",
+        ])
+        if isinstance(runs, list):
+            for entry in runs:
+                if isinstance(entry, dict) and entry.get("conclusion") in {"failure", "cancelled", "timed_out"}:
+                    rid = str(entry.get("databaseId") or "")
+                    if rid.isdigit() and rid not in run_ids:
+                        run_ids.append(rid)
+    if not run_ids:
+        fail("No failed GitHub Actions workflow runs were found for this exact PR head")
+    prior_attempts: dict[str, int | None] = {}
+    for rid in run_ids:
+        try:
+            info = gh_json(root, repo, ["run", "view", rid, "--json", "attempt"])
+            prior_attempts[rid] = (
+                info["attempt"]
+                if isinstance(info, dict) and type(info.get("attempt")) is int
+                else None
+            )
+        except ValueError:
+            prior_attempts[rid] = None
+    run_id_set = set(run_ids)
+    matched_failing = [
+        item for item in failing_items
+        if extract_actions_run_id(item.get("url")) in run_id_set
+    ]
+    tracked_items = matched_failing if matched_failing else failing_items
+    prior_checks = {
+        str(item["name"]): {
+            "url": str(item["url"]) if item.get("url") else None,
+            "runId": extract_actions_run_id(item.get("url")),
+        }
+        for item in tracked_items
+        if item.get("name")
+    }
+    for rid in run_ids:
+        if emit:
+            emit("substep", message=f"Re-running failed jobs in GitHub Actions run #{rid}…")
+        res = run(["gh", "run", "rerun", rid, "--repo", repo, "--failed"], root, timeout=45, check=False)
+        if res.returncode:
+            detail = (res.stderr or res.stdout or "").strip()
+            fail(f"Unable to re-run Actions run #{rid}: {detail[:300]}")
+    slug = work_item_from_branch(get_pr(root, repo, pr_number)["headRefName"]) or "pr"
+    if (root / ".git").exists():
+        bump_receipt_counter(root, slug, "ciReruns")
+    clear_failure_digest(root, "ci", slug)
+    return {
+        "runIds": run_ids,
+        "priorFailedUrls": prior_failed_urls,
+        "priorAttempts": prior_attempts,
+        "priorChecks": prior_checks,
+    }
+
+
+def _work_item_label(slug: str) -> str:
+    if slug.isdigit():
+        return f"#{slug}"
+    if re.fullmatch(r"(?:fb|en)-[a-z0-9]+(?:-[a-z0-9]+)*", slug, re.I):
+        return slug.upper()
+    return slug
+
+
+def _cockpit_with_status_sync(report: dict, status_sync: dict | list | None) -> dict:
+    if status_sync is None:
+        return report
+    if isinstance(status_sync, dict):
+        report["statusSync"] = status_sync
+        entries = [status_sync]
+    elif isinstance(status_sync, list):
+        report["statusSyncs"] = status_sync
+        entries = status_sync
+    else:
+        return report
+    details = []
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        diagnostic = entry.get("diagnostic")
+        if not isinstance(diagnostic, str) or not diagnostic:
+            continue
+        item = entry.get("workItem")
+        if not item:
+            subject = report.get("deliverySubject")
+            item = subject.get("workItem") if isinstance(subject, dict) else None
+        context = f" for {_work_item_label(str(item))}" if item else ""
+        details.append(f"Issue status sync{context}: {diagnostic}")
+    if details:
+        report["detail"] = "\n".join(
+            part for part in [str(report.get("detail") or ""), *details] if part
+        )
+    return report
+
+
+def build_cockpit_delivery_report(
+    root: Path, *, work_item: str | None = None, pr_number: int | None = None,
+    source: bool = False, emit=None, strict_work_item: bool = False,
+) -> dict:
+    root = root.resolve()
+    if emit:
+        emit("progress", phase="workspace")
+    repo = verified_origin(root)
+    if work_item is not None and not strict_work_item:
+        try:
+            if load_receipt(root, spec_slug(work_item)) is None:
+                work_item = None
+        except ValueError:
+            pass
+    inventory = discover_receipt_inventory(root, repo)
+    report = delivery_status(
+        root, pr_number, work_item=work_item, allow_idle=True,
+    )
+    state = report["state"]
+    subject = report.get("subject")
+    selected_slug = subject["workItem"] if subject else None
+    receipt = load_receipt(root, selected_slug) if selected_slug else None
+    review = report.get("review") or (receipt_review_state(root, receipt) if receipt else None)
+    issue = report.get("issue")
+    pr_closure = report.get("prClosure")
+    checks = report.get("requiredChecks") or []
+    housekeeping_count = len(inventory["housekeeping"])
+
+    active_deliveries = []
+    for bucket_name, items in (
+        ("active", inventory["active"]),
+        ("missing", inventory["missing"]),
+        ("changedSpec", inventory["changedSpec"]),
+        ("housekeeping", inventory["housekeeping"]),
+    ):
+        for item_receipt, item_pr in items:
+            slug = item_receipt["subject"]
+            active_deliveries.append({
+                "workItem": slug,
+                "label": _work_item_label(slug),
+                "branch": item_receipt["branch"],
+                "risk": item_receipt["risk"],
+                "prNumber": item_pr.get("number") if item_pr else None,
+                "bucket": bucket_name,
+                "selected": slug == selected_slug,
+            })
+
+    copilot_bin = resolve_copilot_binary()
+    models = {}
+    try:
+        reg = load_registry(root)
+        models = {
+            "fast_exec": model_for(reg, "fast_exec"),
+            "review": model_for(reg, "review"),
+            "architect": model_for(reg, "architect"),
+        }
+    except ValueError:
+        models = {"fast_exec": "gpt-6-luna", "review": "gpt-6.1-terra", "architect": "gpt-6.2-sol"}
+    copilot_info = {"available": copilot_bin is not None, "models": models}
+
+    failure_digest = report.get("failureDigest")
+    if failure_digest is None and selected_slug and state == "PR_CHECKS_FAILED":
+        failure_digest = preview_failure_digest_readonly(
+            root, slug=selected_slug, checks=checks, repo=repo,
+        )
+    if failure_digest is None and selected_slug and state == "NEEDS_REBASE":
+        failure_digest = read_failure_digest(root, "rebase", selected_slug)
+
+    urls: dict[str, str] = {}
+    if issue and issue.get("status") == "verified" and subject:
+        urls["issue"] = f"https://github.com/{subject['repo']}/issues/{issue['number']}"
+    elif selected_slug and selected_slug.isdigit() and subject:
+        urls["issue"] = f"https://github.com/{subject['repo']}/issues/{selected_slug}"
+    if subject and subject.get("pr") and subject["pr"].get("url"):
+        urls["pullRequest"] = subject["pr"]["url"]
+    for item in checks:
+        if item.get("url") and item.get("bucket") in {"fail", "cancel", "pending"}:
+            urls["ciRun"] = item["url"]
+            break
+    if "ciRun" not in urls:
+        for item in checks:
+            if item.get("url"):
+                urls["ciRun"] = item["url"]
+                break
+
+    label = _work_item_label(selected_slug) if selected_slug else "main"
+    pr_num = subject["pr"]["number"] if subject and subject.get("pr") else None
+    action = None
+    secondary_action = None
+    headline = f"Delivery: {state}"
+    detail = report.get("error") or report.get("nextAction") or ""
+
+    if state == "IDLE":
+        headline = "Up to date — no pending deliveries"
+        detail = f"Repository {repo} is clean with no active unmerged delivery receipts."
+    elif state == "AWAITING_REVIEW":
+        if review and review.get("verdict") == "CHANGES REQUIRED" and review.get("currentHeadMatch"):
+            headline = f"Review requested changes for {label}"
+            detail = f"Address blocking findings in {review['path']} and re-run ship."
+            action = (
+                {"id": "copilot-fix-review", "label": f"⚡ Address Review Findings ({models['fast_exec']})"}
+                if copilot_info["available"] else
+                {"id": "copy-fix-review", "label": "Copy Review-Fix Prompt"}
+            )
+            secondary_action = (
+                {"id": "run-review", "label": f"Re-run Review ({models['review']})"}
+                if copilot_info["available"] else
+                {"id": "copy-review", "label": f'Copy "/review-work-item {selected_slug}"'}
+            )
+        else:
+            headline = f"Awaiting independent review for {label} (ELEVATED)"
+            detail = (
+                f"Record a READY review at {subject['head'][:12]} before opening or updating the PR."
+                if subject else detail
+            )
+            if copilot_info["available"]:
+                action = {"id": "run-review", "label": f"Run Independent Review ({models['review']})"}
+                secondary_action = {"id": "copy-review", "label": f'Copy "/review-work-item {selected_slug}"'}
+            else:
+                action = {"id": "copy-review", "label": f'Copy "/review-work-item {selected_slug}"'}
+    elif state == "NEEDS_REBASE":
+        headline = f"origin/main advanced — Sync {subject['branch']} before {'merging' if pr_num else 'opening PR'}"
+        detail = (
+            "Merges origin/main into the PR branch, re-runs ship checks, and prepares fast-forward push."
+            if pr_num else
+            "Rebases onto latest origin/main and re-runs ship validations before PR creation."
+        )
+        action = {"id": "rebase", "label": "Sync with origin/main & Re-Validate (0 Tokens)"}
+        if failure_digest or copilot_info["available"]:
+            secondary_action = (
+                {"id": "copilot-fix-rebase", "label": f"⚡ Rebase & Re-Validate ({models['fast_exec']})"}
+                if copilot_info["available"] else
+                {"id": "copy-fix-rebase", "label": "Copy Rebase Prompt"}
+            )
+    elif state == "NEEDS_PR":
+        headline = f"Ready to open PR for {label} ({subject['branch']})"
+        detail = "Pushes the validated branch, creates the pull request, and watches required CI live."
+        action = {"id": "prepare-pr", "label": "Create PR & Watch CI"}
+    elif state == "PR_NEEDS_PUSH":
+        headline = f"Local commit ready — Update PR #{pr_num} & Watch CI"
+        detail = f"Fast-forward pushes {subject['head'][:12]} to PR #{pr_num} and watches required CI live."
+        action = {"id": "push-pr", "label": f"Push Update to PR #{pr_num} & Watch CI"}
+    elif state == "PR_CHECKS_PENDING":
+        headline = f"PR #{pr_num} — Required CI checks running"
+        detail = "Stream live required-check updates until PR is ready to merge."
+        action = {"id": "watch-ci", "label": f"Watch PR #{pr_num} CI Live"}
+    elif state == "PR_CHECKS_FAILED":
+        headline = f"PR #{pr_num} — Required CI checks failed"
+        detail = "Re-run failed Actions jobs (0 tokens) or launch Luna with the pre-extracted failure digest."
+        action = (
+            {"id": "copilot-fix-ci", "label": f"⚡ Fix Failed CI in Copilot CLI ({models['fast_exec']})"}
+            if copilot_info["available"] else
+            {"id": "copy-fix-ci", "label": "Copy CI-Fix Prompt"}
+        )
+        secondary_action = {"id": "rerun-ci", "label": "↻ Re-run Failed CI Jobs (0 Tokens)"}
+    elif state == "PR_READY_TO_MERGE":
+        headline = f"PR #{pr_num} passed required checks — Ready to merge"
+        detail = "Squash-merges the verified PR, fast-forwards local main, deletes the work branch, and archives the spec."
+        action = {"id": "merge-and-cleanup", "label": f"Merge PR #{pr_num} & Finalize Delivery"}
+        secondary_action = {"id": "merge-only", "label": f"Merge PR #{pr_num} Only"}
+    elif state == "POST_MERGE_CLEANUP":
+        if housekeeping_count > 1:
+            headline = f"{housekeeping_count} merged deliveries have local cleanup pending"
+            detail = "Sync local main, prune merged work branches, archive specs, and retire completed receipts."
+            action = {"id": "cleanup-merged", "label": f"Clean Up All {housekeeping_count} Merged Deliveries"}
+            secondary_action = {"id": "cleanup", "label": f"Clean Up {label} Only"}
+        else:
+            headline = f"PR #{pr_num} merged — Finalize local checkout cleanup"
+            detail = "Fast-forward local main, delete local work branch, archive spec, and retire receipt."
+            action = {"id": "cleanup", "label": "Sync Main, Delete Branch & Archive Spec"}
+    elif state == "COMPLETE":
+        headline = f"Delivery complete for {label}"
+        detail = "Pull request merged, local main synced, branch cleaned up, and spec archived."
+    elif state == "MISSING_EVIDENCE":
+        headline = f"Missing spec evidence for {label}"
+
+    identity_basis = {
+        "cockpitState": state,
+        "repo": repo,
+        "deliverySubject": subject,
+        "prContentSha256": (pr_closure or {}).get("contentSha256"),
+        "reviewHead": (review or {}).get("head"),
+        "reviewVerdict": (review or {}).get("verdict"),
+    }
+    subject_digest = sha256(json.dumps(identity_basis, sort_keys=True).encode("utf-8"))
+    return {
+        "cockpitState": state,
+        "state": state,
+        "subject": subject_digest,
+        "repo": repo,
+        "deliverySubject": subject,
+        "headline": headline,
+        "detail": detail,
+        "error": report.get("error"),
+        "risk": receipt.get("risk") if receipt else None,
+        "scope": receipt.get("scope", []) if receipt else [],
+        "mappedNpmImpact": receipt.get("mappedNpmImpact") if receipt else None,
+        "specPath": receipt["spec"]["path"] if receipt and receipt.get("spec") else None,
+        "review": review,
+        "issue": issue,
+        "prClosure": pr_closure,
+        "requiredChecks": checks,
+        "activeDeliveries": active_deliveries,
+        "housekeepingCount": housekeeping_count,
+        "failureDigest": failure_digest,
+        "copilot": copilot_info,
+        "action": action,
+        "secondaryAction": secondary_action,
+        "urls": urls,
+    }
+
+
+def orchestrate_delivery(
+    root: Path, *, phase: str, expected_subject: str,
+    work_item: str | None = None, pr_number: int | None = None,
+    close_issue: int | None = None, keep_issue_open: int | None = None,
+    title: str | None = None, source: bool = False,
+    source_validator=None, emit=None,
+    poll_interval: float = 8.0, timeout_seconds: float = 2700.0,
+) -> dict:
+    if phase not in ORCHESTRATE_PHASES:
+        fail(f"Unsupported delivery orchestration phase: {phase}")
+    if not SHA256_RE.fullmatch(expected_subject or ""):
+        fail("Orchestrate requires a 64-character --expected-subject digest")
+    before = build_cockpit_delivery_report(
+        root, work_item=work_item, pr_number=pr_number, source=source,
+        emit=emit, strict_work_item=True,
+    )
+    if before["cockpitState"] == "BLOCKED":
+        fail(before.get("error") or before["detail"] or "Delivery is blocked")
+    if before["subject"] != expected_subject:
+        fail("Observed delivery state changed; click Refresh Status before continuing")
+
+    if phase == "cleanup-merged":
+        if emit:
+            emit("progress", phase="cleanup")
+        repo = before["repo"]
+        inventory = discover_receipt_inventory(root, repo)
+        status_syncs = []
+        for comp_receipt, comp_pr in inventory["complete"]:
+            merge_obj = comp_pr.get("mergeCommit") if comp_pr else None
+            comp_merge_sha = merge_obj.get("oid") if isinstance(merge_obj, dict) else None
+            retire_completed_delivery(
+                root, comp_receipt,
+                pr_number=comp_pr.get("number") if comp_pr else None,
+                merge_sha=comp_merge_sha,
+            )
+        for hk_receipt, hk_pr in inventory["housekeeping"]:
+            if hk_pr is None or not hk_pr.get("number"):
+                continue
+            if emit:
+                emit("substep", message=f"Cleaning up merged delivery {_work_item_label(hk_receipt['subject'])} (PR #{hk_pr['number']})…")
+            applied = apply_delivery(
+                root, expected_state="POST_MERGE_CLEANUP",
+                expected_head=hk_receipt["head"], expected_base=hk_receipt["base"],
+                pr_number=int(hk_pr["number"]), work_item=hk_receipt["subject"],
+                confirm_cleanup=True,
+            )
+            if applied.get("error") or applied["state"] != "COMPLETE":
+                fail(applied.get("error") or f"Cleanup stopped on {hk_receipt['subject']}")
+            if isinstance(applied.get("statusSync"), dict):
+                status_syncs.append({
+                    "workItem": hk_receipt["subject"],
+                    **applied["statusSync"],
+                })
+        report = build_cockpit_delivery_report(root, source=source, emit=emit)
+        return _cockpit_with_status_sync(report, status_syncs)
+
+    subject = before.get("deliverySubject")
+    if not subject:
+        fail("No active delivery subject selected")
+    slug = subject["workItem"]
+    receipt = load_receipt(root, slug)
+    if receipt is None:
+        fail(f"Receipt for {slug} is no longer present")
+    cur_pr_num = subject["pr"]["number"] if subject.get("pr") else pr_number
+
+    if phase == "rebase":
+        if before["cockpitState"] != "NEEDS_REBASE":
+            fail("Branch does not require origin/main sync")
+        if emit:
+            emit("progress", phase="rebase")
+        rebase_delivery_branch(
+            root, receipt, has_open_pr=bool(cur_pr_num),
+            source_validator=source_validator, emit=emit,
+        )
+        return build_cockpit_delivery_report(
+            root, work_item=slug, pr_number=cur_pr_num, source=source, emit=emit,
+        )
+
+    if phase == "prepare-pr":
+        if before["cockpitState"] != "NEEDS_PR":
+            fail(f"Cannot prepare PR from state {before['cockpitState']}")
+        if emit:
+            emit("progress", phase="prepare_pr")
+            emit("substep", message=f"Pushing {receipt['branch']} and creating pull request…")
+        applied = apply_delivery(
+            root, expected_state="NEEDS_PR",
+            expected_head=receipt["head"], expected_base=receipt["base"],
+            work_item=slug, title=title,
+            close_issue=close_issue, keep_issue_open=keep_issue_open,
+            authorize_pr=True,
+        )
+        if applied.get("error") or applied["state"] == "BLOCKED":
+            fail(applied.get("error") or "PR preparation failed")
+        new_pr_num = ((applied.get("subject") or {}).get("pr") or {}).get("number")
+        if new_pr_num and applied["state"] == "PR_CHECKS_PENDING":
+            if emit:
+                emit("progress", phase="watch_ci")
+                emit("substep", message=f"PR #{new_pr_num} opened — watching required CI checks live…")
+            watch_pr_checks_loop(
+                root, receipt, int(new_pr_num), work_item=slug, emit=emit,
+                poll_interval=poll_interval, timeout_seconds=timeout_seconds,
+            )
+        report = build_cockpit_delivery_report(
+            root, work_item=slug, pr_number=new_pr_num, source=source, emit=emit,
+        )
+        return _cockpit_with_status_sync(report, applied.get("statusSync"))
+
+    if phase == "push-pr":
+        if before["cockpitState"] != "PR_NEEDS_PUSH" or not cur_pr_num:
+            fail("No fast-forward PR update is pending")
+        if emit:
+            emit("progress", phase="push_pr")
+            emit("substep", message=f"Pushing {receipt['head'][:12]} to PR #{cur_pr_num}…")
+        applied = apply_delivery(
+            root, expected_state="PR_NEEDS_PUSH",
+            expected_head=receipt["head"], expected_base=receipt["base"],
+            pr_number=int(cur_pr_num), work_item=slug, authorize_pr=True,
+        )
+        if applied.get("error") or applied["state"] == "BLOCKED":
+            fail(applied.get("error") or "PR push failed")
+        if applied["state"] == "PR_CHECKS_PENDING":
+            if emit:
+                emit("progress", phase="watch_ci")
+                emit("substep", message=f"PR #{cur_pr_num} updated — watching required CI checks live…")
+            watch_pr_checks_loop(
+                root, receipt, int(cur_pr_num), work_item=slug, emit=emit,
+                poll_interval=poll_interval, timeout_seconds=timeout_seconds,
+            )
+        report = build_cockpit_delivery_report(
+            root, work_item=slug, pr_number=int(cur_pr_num), source=source, emit=emit,
+        )
+        return _cockpit_with_status_sync(report, applied.get("statusSync"))
+
+    if phase == "watch-ci":
+        if not cur_pr_num:
+            fail("No open pull request to watch")
+        if emit:
+            emit("progress", phase="watch_ci")
+            emit("substep", message=f"Watching required CI checks on PR #{cur_pr_num}…")
+        watch_pr_checks_loop(
+            root, receipt, int(cur_pr_num), work_item=slug, emit=emit,
+            poll_interval=poll_interval, timeout_seconds=timeout_seconds,
+        )
+        return build_cockpit_delivery_report(
+            root, work_item=slug, pr_number=int(cur_pr_num), source=source, emit=emit,
+        )
+
+    if phase == "rerun-ci":
+        if before["cockpitState"] != "PR_CHECKS_FAILED" or not cur_pr_num:
+            fail("PR checks are not in a failed state")
+        if emit:
+            emit("progress", phase="rerun_ci")
+        rerun_snapshot = rerun_failed_ci_jobs(
+            root, receipt["repo"], int(cur_pr_num), receipt["head"], emit=emit,
+        )
+        if emit:
+            emit("progress", phase="watch_ci")
+            emit("substep", message=f"Watching re-triggered CI checks on PR #{cur_pr_num}…")
+        watch_pr_checks_loop(
+            root, receipt, int(cur_pr_num), work_item=slug, emit=emit,
+            poll_interval=poll_interval, timeout_seconds=timeout_seconds,
+            rerun_snapshot=rerun_snapshot,
+        )
+        return build_cockpit_delivery_report(
+            root, work_item=slug, pr_number=int(cur_pr_num), source=source, emit=emit,
+        )
+
+    if phase in {"merge-and-cleanup", "merge-only"}:
+        if before["cockpitState"] != "PR_READY_TO_MERGE" or not cur_pr_num:
+            fail("Pull request is not ready to merge")
+        content_sha = (before.get("prClosure") or {}).get("contentSha256")
+        if not content_sha:
+            fail("Pull request content digest is unavailable")
+        if emit:
+            emit("progress", phase="merge")
+            emit("substep", message=f"Squash-merging PR #{cur_pr_num} with exact head/base/content guards…")
+        applied = apply_delivery(
+            root, expected_state="PR_READY_TO_MERGE",
+            expected_head=receipt["head"], expected_base=receipt["base"],
+            expected_pr_content=content_sha, pr_number=int(cur_pr_num),
+            work_item=slug, approve_merge=True,
+            confirm_cleanup=(phase == "merge-and-cleanup"),
+        )
+        if applied.get("error"):
+            fail(applied["error"])
+        if phase == "merge-and-cleanup" and applied["state"] == "COMPLETE":
+            done_view = build_cockpit_delivery_report(root, source=source, emit=emit)
+            if done_view["cockpitState"] == "IDLE":
+                done_view["cockpitState"] = "COMPLETE"
+                done_view["state"] = "COMPLETE"
+                done_view["deliverySubject"] = applied.get("subject")
+                done_view["headline"] = f"Delivered {_work_item_label(slug)} — PR #{cur_pr_num} merged & local checkout cleaned up"
+                done_view["detail"] = "Local main fast-forwarded, work branch deleted, spec archived, and receipt retired."
+            return _cockpit_with_status_sync(done_view, applied.get("statusSync"))
+        report = build_cockpit_delivery_report(
+            root, work_item=slug, pr_number=int(cur_pr_num), source=source, emit=emit,
+        )
+        return _cockpit_with_status_sync(report, applied.get("statusSync"))
+
+    if phase == "cleanup":
+        if before["cockpitState"] != "POST_MERGE_CLEANUP" or not cur_pr_num:
+            fail("Pull request does not have pending post-merge cleanup")
+        if emit:
+            emit("progress", phase="cleanup")
+            emit("substep", message=f"Syncing main, deleting {receipt['branch']}, and archiving spec…")
+        applied = apply_delivery(
+            root, expected_state="POST_MERGE_CLEANUP",
+            expected_head=receipt["head"], expected_base=receipt["base"],
+            pr_number=int(cur_pr_num), work_item=slug, confirm_cleanup=True,
+        )
+        if applied.get("error"):
+            fail(applied["error"])
+        done_view = build_cockpit_delivery_report(root, source=source, emit=emit)
+        if applied["state"] == "COMPLETE" and done_view["cockpitState"] == "IDLE":
+            done_view["cockpitState"] = "COMPLETE"
+            done_view["state"] = "COMPLETE"
+            done_view["deliverySubject"] = applied.get("subject")
+            done_view["headline"] = f"Cleanup complete for {_work_item_label(slug)} (PR #{cur_pr_num})"
+            done_view["detail"] = "Local main fast-forwarded, work branch deleted, spec archived, and receipt retired."
+        return _cockpit_with_status_sync(done_view, applied.get("statusSync"))
+
+    fail(f"Unhandled orchestration phase: {phase}")
+
+
+def run_cockpit_delivery_stream(
+    root: Path, *, cockpit_status: bool = False, orchestrate: bool = False,
+    phase: str | None = None, expected_subject: str | None = None,
+    work_item: str | None = None, pr_number: int | None = None,
+    close_issue: int | None = None, keep_issue_open: int | None = None,
+    title: str | None = None, source: bool = False, source_validator=None,
+) -> int:
+    try:
+        if cockpit_status:
+            report = build_cockpit_delivery_report(
+                root, work_item=work_item, pr_number=pr_number,
+                source=source, emit=emit_stream_event,
+            )
+        elif orchestrate:
+            if not phase or not expected_subject:
+                fail("--orchestrate requires --phase and --expected-subject")
+            report = orchestrate_delivery(
+                root, phase=phase, expected_subject=expected_subject,
+                work_item=work_item, pr_number=pr_number,
+                close_issue=close_issue, keep_issue_open=keep_issue_open,
+                title=title, source=source, source_validator=source_validator,
+                emit=emit_stream_event,
+            )
+        else:
+            fail("Choose --cockpit-status or --orchestrate")
+        emit_stream_event("result", report=report)
+        return 2 if report["cockpitState"] == "BLOCKED" else 0
+    except (ValueError, OSError, KeyError, TypeError, subprocess.SubprocessError) as exc:
+        emit_stream_event("error", diagnostic=str(exc))
+        return 2
+
+
+def deliver(root: Path, *, status: bool = False, apply: bool = False,
+            expected_state: str | None = None, expected_head: str | None = None,
+            expected_base: str | None = None,
+            expected_pr_content: str | None = None,
+            pr_number: int | None = None,
+            work_item: str | None = None,
+            title: str | None = None, close_issue: int | None = None,
+            keep_issue_open: int | None = None,
+            authorize_pr: bool = False, approve_merge: bool = False,
+            confirm_cleanup: bool = False) -> dict:
+    if status == apply:
+        fail("Choose exactly one of --status or --apply")
+    if status:
+        if work_item is not None:
+            return delivery_status(root, pr_number, work_item=work_item)
+        return delivery_status(root, pr_number)
+    if (expected_state not in DELIVERY_STATES or not expected_head
+            or not SHA_RE.fullmatch(expected_head)
+            or not expected_base or not SHA_RE.fullmatch(expected_base)):
+        fail("Apply requires an observed state, exact head, and exact base")
+    if expected_pr_content is not None and (
+        not isinstance(expected_pr_content, str)
+        or not SHA256_RE.fullmatch(expected_pr_content)
+    ):
+        fail("Expected PR content digest must be a 64-character lowercase SHA-256")
+    extra_kw = {"work_item": work_item} if work_item is not None else {}
+    return apply_delivery(
+        root, expected_state=expected_state, expected_head=expected_head,
+        expected_base=expected_base, expected_pr_content=expected_pr_content,
+        pr_number=pr_number, title=title,
+        close_issue=close_issue, keep_issue_open=keep_issue_open,
+        authorize_pr=authorize_pr,
+        approve_merge=approve_merge, confirm_cleanup=confirm_cleanup,
+        **extra_kw,
+    )
+
+
+def confirm_delivery_issue(root: Path, args: argparse.Namespace) -> bool:
+    if (not getattr(args, "apply", False) or args.expected_state != "NEEDS_PR"
+            or not args.authorize_pr_preparation
+            or not args.expected_head or not SHA_RE.fullmatch(args.expected_head)
+            or not args.expected_base or not SHA_RE.fullmatch(args.expected_base)
+            or args.close_issue is not None or args.keep_issue_open is not None
+            or args.json or not sys.stdin.isatty()):
+        return True
+    work_item = getattr(args, "work_item", None)
+    report = (
+        delivery_status(root, args.pr, work_item=work_item)
+        if work_item is not None else delivery_status(root, args.pr)
+    )
+    subject = report.get("subject") or {}
+    if (report["state"] != "NEEDS_PR" or subject.get("head") != args.expected_head
+            or subject.get("base") != args.expected_base):
+        fail("Delivery state changed; request fresh status before confirmation")
+    issue = report.get("issue") or {}
+    if issue.get("status") != "verified":
+        print("Issue is not uniquely verified; no closing reference will be generated.",
+              file=sys.stderr)
+        return True
+    number = issue["number"]
+    print(f"Prepare PR for {subject['repo']} #{number}:\n"
+          f"1. Create PR and close #{number} on merge\n"
+          f"2. Create PR and keep #{number} open\n"
+          "Any other input cancels PR preparation.", file=sys.stderr)
+    try:
+        choice = input("Choice [1/2]: ").strip()
+    except EOFError:
+        return False
+    if choice == "1":
+        args.close_issue = number
+    elif choice == "2":
+        args.keep_issue_open = number
+    return choice in {"1", "2"}
+
+
 def ship(root: Path, *, selector: str | None, title: str, base: str,
          allow_paths: list[str], risk: str = "standard",
          reviewed_head: str | None = None, prepare_pr: bool = False,
-         close_issue: bool = False, dry_run: bool = False) -> dict:
+         close_issue: bool = False, dry_run: bool = False,
+         doc_impact: str | None = None) -> dict:
     if not title.strip() or risk not in {"light", "standard", "elevated"}:
         fail("A title and supported risk level are required")
     if not SHA_RE.fullmatch(base):
@@ -1219,81 +6679,104 @@ def ship(root: Path, *, selector: str | None, title: str, base: str,
     allowed = [safe_relative(path) for path in allow_paths]
     if any(any(char in path for char in "*?[]") for path in allowed):
         fail("Wildcards are not valid allow-list paths")
+    refuse_local_handoff_paths(allowed)
     for path in allowed:
         if path in {"CORE_BASELINE.json", "PROJECT_FORGE_BASELINE.json"}:
             fail("Baseline files are not allowed in ordinary feature delivery")
+    require_no_active_blocker(root, selector)
+    selected_spec, active_specs = select_spec(root, selector)
     initial = ensure_allowed_scope(root, base, allowed)
+    branch = git(root, "branch", "--show-current")
+    if not branch.startswith("work/") or branch == "work/":
+        fail("Consumer ship requires a safe work-item branch")
+    spec_snapshot = None
+    if selected_spec is not None:
+        spec_metadata = spec_status(root, selected_spec)
+        if not spec_metadata["withinLimit"]:
+            fail(f"Spec {selected_spec} exceeds {spec_metadata['maxLines']} lines")
+        spec_snapshot = spec_metadata["sha256"]
+        require_untracked_spec(root, selected_spec, allowed)
+    before_working = working_tree_digests(root, allowed)
+    validate_permanent_docs_impact(
+        root, base_sha=base, selector=selector, selected_spec=selected_spec,
+        active_specs=active_specs, spec_sha256=spec_snapshot,
+        allow_paths=allowed, candidate_digests=before_working,
+        doc_impact=doc_impact,
+    )
     baseline_result = validate_baselines(root)
     candidate_paths = sorted(set(initial["changedPaths"]) | set(allowed))
     before_head = initial["head"]
     before_index = staged_index_digests(root, allowed)
     before_tree = committed_tree_digests(root, before_head, allowed)
-    before_working = working_tree_digests(root, allowed)
-    before_visible = changed_paths(root)
+    before_visible = scoped_changed_paths(root, allowed)
     secret_scan = scan_candidate_blobs(root, base, before_head, allowed)
     if close_issue and selector is None:
         fail("--close-issue requires an Issue selector")
     tests = run_declared_tests(root)
+    require_no_active_blocker(root, selector)
     if (git(root, "rev-parse", "HEAD") != before_head
             or staged_index_digests(root, allowed) != before_index
             or committed_tree_digests(root, before_head, allowed) != before_tree
             or working_tree_digests(root, allowed) != before_working
-            or changed_paths(root) != before_visible):
+            or scoped_changed_paths(root, allowed) != before_visible):
         fail("CANDIDATE_CHANGED_DURING_VALIDATION")
+    verify_spec_selection(
+        root, selector, selected_spec, active_specs, spec_snapshot,
+    )
     if dry_run:
         return {"status": "DRY_RUN", "head": before_head,
                 "scope": candidate_paths, "baselineChecks": baseline_result,
                 "secretScan": secret_scan, "tests": tests,
                 "sessionWarning": session_warning(root),
                 "gitWrites": False, "githubWrites": False}
-    branch = git(root, "branch", "--show-current")
-    if not branch.startswith("work/") or branch == "work/":
-        fail("Delivery commits require a work/* branch")
     head = before_head
     changed = changed_paths(root)
-    staged_changes = set(changed["staged"]) | set(changed["unstaged"]) | set(changed["untracked"])
+    staged_changes = set(changed["staged"]) | set(changed["unstaged"])
+    staged_changes.update(set(changed["untracked"]) & set(allowed))
     if staged_changes:
-        git(root, "add", "--", *sorted(staged_changes))
-        if staged_index_digests(root, allowed) != working_tree_digests(root, allowed):
+        verify_spec_selection(
+            root, selector, selected_spec, active_specs, spec_snapshot,
+        )
+        refuse_local_handoff_paths(staged_changes)
+        paths_to_add = [
+            p for p in sorted(staged_changes)
+            if (root / p).exists() or p in changed["unstaged"]
+        ]
+        if paths_to_add:
+            git(root, "add", "--", *paths_to_add)
+        if staged_index_digests(root, allowed) != before_working:
             fail("Index changed during candidate staging")
+        verify_spec_selection(
+            root, selector, selected_spec, active_specs, spec_snapshot,
+        )
+        refuse_local_handoff_paths(changed_paths(root)["staged"])
+        require_no_active_blocker(root, selector)
         git(root, "commit", "-m", title.strip(), "-m",
             "Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>")
         head = git(root, "rev-parse", "HEAD")
-        if (committed_tree_digests(root, head, allowed) != working_tree_digests(root, allowed)
-                or git(root, "status", "--porcelain=v1", "--untracked-files=all")):
+        post_commit = scoped_changed_paths(root, allowed)
+        if (committed_tree_digests(root, head, allowed) != before_working
+                or post_commit["staged"] or post_commit["unstaged"]
+                or post_commit["untracked"]):
             fail("Candidate changed during commit or commit hooks")
     elif head == base:
         fail("No staged, unstaged, untracked, or committed delivery change exists")
+    verify_spec_selection(
+        root, selector, selected_spec, active_specs, spec_snapshot,
+    )
     commits, delivered_paths = committed_paths(root, base, head)
     if not commits:
         fail("No new delivery commit exists")
     if set(delivered_paths) - set(allowed):
         fail("Committed path escaped the allow-list")
-    if risk == "elevated" and (
-        not prepare_pr or reviewed_head != head
-    ):
-        return {
-            "status": "STOPPED_PRE_PR_ELEVATED_GATE", "head": head,
-            "scope": delivered_paths, "commits": commits,
-            "note": "The reviewed SHA is a stale-head guard only, never approval.",
-            "sessionWarning": session_warning(root),
-        }
-    if not prepare_pr:
-        return {"status": "STOPPED_PRE_PR", "head": head,
-                "scope": delivered_paths, "commits": commits,
-                "sessionWarning": session_warning(root)}
-    default_branch = verify_remote_base(root, base)
-    matches = open_issue_matches(root, selector) if selector or close_issue else []
-    if CLOSING_RE.search(title) and len(matches) != 1:
-        fail("Title carries a closing reference without one unique open Issue")
-    git(root, "push", "-u", "origin", branch)
-    pull_request = create_or_reuse_pr(
-        root, selector, title.strip(), branch, head, default_branch, close_issue, matches,
+    receipt = write_receipt(
+        root, selector, branch, base, head, delivered_paths, risk,
+        validated_spec=(selected_spec, spec_snapshot),
     )
-    observation = observe_ci(root, pull_request.get("number"), head)
-    return {"status": "PREPARED", "head": head, "scope": delivered_paths,
-            "commits": commits, "pullRequest": pull_request,
-            "ciObservation": observation, "sessionWarning": session_warning(root)}
+    return {"status": "LOCAL_COMMIT_READY", "head": head, "branch": branch,
+            "scope": delivered_paths, "commits": commits, "receipt": receipt,
+            "sessionWarning": session_warning(root),
+            "nextSteps": ship_next_steps(receipt)}
 
 
 def external_temp_dir(root: Path):
@@ -1472,9 +6955,19 @@ def update_package(root: Path, *, version: str | None = None,
             operation = run(command, root, timeout=900, check=False)
             if operation.returncode:
                 fail("Package update command failed: " + (operation.stdout + operation.stderr)[-2000:])
-            return {"status": "PREVIEW", "version": version, "integrity": observed,
-                    "outputTail": (operation.stdout + operation.stderr).strip()[-2000:],
-                    "writes": False}
+            planned_instructions = sorted(
+                unmanaged_instruction_updates(root, create_agents_if_missing=False)
+            )
+            planned_archive = archive_legacy_root_spec(root, apply=False)
+            return {
+                "status": "PREVIEW", "version": version, "integrity": observed,
+                "outputTail": (operation.stdout + operation.stderr).strip()[-2000:],
+                "unmanagedUpdates": planned_instructions,
+                "archivedLegacySpec": planned_archive,
+                "writes": False,
+            }
+        unmanaged_instruction_updates(root, create_agents_if_missing=False)
+        archive_legacy_root_spec(root, apply=False)
         before = tracked_path_set(root)
         command.append("--apply")
         try:
@@ -1482,6 +6975,14 @@ def update_package(root: Path, *, version: str | None = None,
             if operation.returncode:
                 fail("Package update command failed: " + (operation.stdout + operation.stderr)[-2000:])
             write_bootstrap_integrity(root, version, observed)
+            instruction_updates = unmanaged_instruction_updates(
+                root, create_agents_if_missing=False,
+            )
+            for relative, (_, updated_text) in sorted(instruction_updates.items()):
+                target_path = root / relative
+                refuse_symlinks(target_path)
+                target_path.parent.mkdir(parents=True, exist_ok=True)
+                target_path.write_text(updated_text, encoding="utf-8")
             check_path = root / "tools/project-forge-package/check-managed-baselines.py"
             if check_path.is_file():
                 check_result = run(
@@ -1497,49 +6998,182 @@ def update_package(root: Path, *, version: str | None = None,
         except BaseException:
             rollback_package_apply(root, before)
             raise
-        return {"status": "APPLIED", "version": version, "integrity": observed,
-                "outputTail": (operation.stdout + operation.stderr).strip()[-2000:],
-                "writes": True}
+        archived_spec = archive_legacy_root_spec(root, apply=True)
+        return {
+            "status": "APPLIED", "version": version, "integrity": observed,
+            "outputTail": (operation.stdout + operation.stderr).strip()[-2000:],
+            "unmanagedUpdates": sorted(instruction_updates),
+            "archivedLegacySpec": archived_spec,
+            "writes": True,
+        }
 
 
 WORKFLOW_V2 = """# Project Instructions
 
 ## Workflow v2
-Use `python3 tools/project-forge-core/forge_cli.py preflight` before bounded work.
-Keep ordinary feature work focused on its work-item brief or README and named code.
-Use `.project-forge/spec.md` only when explicitly required; keep it within 80 lines.
-Do not inspect `docs/project-forge/*.md` for ordinary feature work.
-Run the Project's declared test command and preserve unrelated files and local choices.
-Use `forge_cli.py ship` for scoped delivery; review and merge remain separate gates.
+Constitution #1/#2/#6: one-owner home default; smallest conventional solution; no OS/process/lock ceremony for disposable or localhost DX without concrete risk.
+Run `python3 tools/project-forge-core/forge_cli.py preflight [<ID>]` before bounded work and `branch <ID>` for `work/<slug>`.
+Use `/design`, `/plan-work-item <ID>` (`.project-forge/spec-<slug>.md`, max 120 lines), `/implement-work-item [<ID>]`, `/unblock [<ID>]`, `/review-work-item [<ID>]` (`ELEVATED` or requested), and `/learn`.
+Keep ordinary feature work focused on its Issue or brief and named code; do not inspect `docs/project-forge/*.md`.
+Run the declared test command, use `forge_cli.py ship` for scoped local commits/receipts, and use `forge_cli.py deliver` for separate PR and merge gates.
 F5 `dev-loopback` is the fast local path; `:18443` is the shared HTTPS path.
 
 ## Project stack and commands
 """
 
+COPILOT_INSTRUCTIONS_V2 = """# Copilot Instructions
+
+Follow `AGENTS.md` and `WORKFLOW.md`.
+
+- Load only the active GitHub Issue, `brief.md`, or enabler `README.md` and named code; skip `docs/project-forge/*.md` during ordinary feature work.
+- Run `python3 tools/project-forge-core/forge_cli.py preflight [<ID>]` and `branch <ID>` before bounded work.
+- Use Workflow v2 skills (`/design`, `/plan-work-item`, `/implement-work-item`, `/unblock`, `/review-work-item`, `/learn`) with `.project-forge/spec-<slug>.md` (max 120 lines).
+- Use `forge_cli.py ship` for scoped local commits and `forge_cli.py deliver` for separate PR and merge gates; use scoped `.github/instructions/*` files rather than global prose.
+- Never silently slice scope, switch models mid-session, merge, deploy, or run destructive Git actions without the human gate.
+"""
+
+RETIRED_WORKFLOW_TOKEN_RE = re.compile(
+    r"(?<![\w/-])(?:/|\$)(?:plan|exec|start-work|review)(?![-\w])"
+    r"|\.project-forge/spec\.md\b"
+    r"|forge_cli\.py`?\s+ship`?\s+(?:for\s+scoped\s+PR\b|opens?\s+(?:a\s+)?PRs?\b)",
+    re.I,
+)
+
+
+def has_retired_workflow_tokens(text: str) -> bool:
+    return bool(RETIRED_WORKFLOW_TOKEN_RE.search(text))
+
+
+_MANAGED_INSTRUCTION_LINES = frozenset(
+    line.strip()
+    for block in (WORKFLOW_V2, COPILOT_INSTRUCTIONS_V2)
+    for line in block.splitlines()
+    if line.strip()
+)
+
+_PROJECT_COMMAND_RE = re.compile(
+    r"(?:scripts/|npm (?:run|test)|dotnet (?:build|test|run)|"
+    r"python(?:3)?\s+(?!(?:-B\s+)?tools/project-forge-core/forge_cli\.py\b)|"
+    r"pytest|cargo (?:test|build)|go test|mvn test|dev-loopback)",
+    re.I,
+)
+
+
+def _rewrite_inline_retired_tokens(line: str) -> str:
+    updated = re.sub(r"(?<![\w/-])(/)plan(?![-\w])", r"\1plan-work-item", line, flags=re.I)
+    updated = re.sub(r"(?<![\w/-])(\$)plan(?![-\w])", r"\1plan-work-item", updated, flags=re.I)
+    updated = re.sub(r"(?<![\w/-])(/)exec(?![-\w])", r"\1implement-work-item", updated, flags=re.I)
+    updated = re.sub(r"(?<![\w/-])(\$)exec(?![-\w])", r"\1implement-work-item", updated, flags=re.I)
+    updated = re.sub(r"(?<![\w/-])(/)start-work(?![-\w])", r"\1plan-work-item", updated, flags=re.I)
+    updated = re.sub(r"(?<![\w/-])(\$)start-work(?![-\w])", r"\1plan-work-item", updated, flags=re.I)
+    updated = re.sub(r"(?<![\w/-])(/)review(?![-\w])", r"\1review-work-item", updated, flags=re.I)
+    updated = re.sub(r"(?<![\w/-])(\$)review(?![-\w])", r"\1review-work-item", updated, flags=re.I)
+    updated = re.sub(r"\.project-forge/spec\.md\b", ".project-forge/spec-<slug>.md", updated, flags=re.I)
+    updated = re.sub(
+        r"(forge_cli\.py`?\s+ship`?\s+)(?:for\s+scoped\s+PR\b(?:\s+delivery)?|opens?\s+(?:a\s+)?PRs?\b)",
+        r"\1for scoped local commits",
+        updated,
+        flags=re.I,
+    )
+    return updated
+
+
+_WORKFLOW_HEADING_RE = re.compile(
+    r"^#+\s*(?:"
+    r".*\b(?:Agent|Copilot|Project)\s+Instructions\b|"
+    r"Workflow(?:\s+v\d+)?\b|Project\s+Forge\b|Source\s+of\s+truth\b|"
+    r"Provenance\b|Agentic\s+workspace\s+setup\b"
+    r")\s*$",
+    re.I,
+)
+_COMMAND_SECTION_HEADING_RE = re.compile(
+    r"stack|build|test|command|runtime|\brun\b|local|dev(?:elopment)?|verif",
+    re.I,
+)
+
+
+_LEGACY_WORKFLOW_LIST_RE = re.compile(
+    r"^\s*[-*]?\s*use\s+(?:workflow\s+v\d+\s+skills\s*\()?\s*`?/design`?\b.*\b`?/learn`?",
+    re.I,
+)
+
+
+def _is_pure_workflow_boilerplate_line(line: str) -> bool:
+    stripped = line.strip()
+    if not stripped or _PROJECT_COMMAND_RE.search(line):
+        return False
+    return bool(
+        "forge_cli.py" in line
+        or stripped in _MANAGED_INSTRUCTION_LINES
+        or _LEGACY_WORKFLOW_LIST_RE.search(stripped)
+    )
+
 
 def preserved_project_lines(text: str) -> list[str]:
     lines = text.splitlines()
-    kept = []
+    kept: list[str] = []
     section = False
     fenced = False
+    fence_open = ""
+    fence_in_section = False
+    fence_lines: list[str] = []
+
+    def flush_fence(close_line: str | None) -> None:
+        has_fence_cmd = any(_PROJECT_COMMAND_RE.search(item) for item in fence_lines)
+        only_retired = bool(fence_lines) and all(
+            not item.strip() or _is_pure_workflow_boilerplate_line(item)
+            for item in fence_lines
+        )
+        if (fence_in_section and not only_retired) or has_fence_cmd:
+            kept.append(fence_open)
+            for item in fence_lines:
+                kept.append(
+                    _rewrite_inline_retired_tokens(item)
+                    if has_retired_workflow_tokens(item)
+                    else item
+                )
+            if close_line is not None:
+                kept.append(close_line)
+
     for line in lines:
         stripped = line.strip()
-        if stripped.startswith("#"):
-            section = bool(re.search(r"stack|build|test|command|runtime", stripped, re.I))
-            if section:
-                kept.append(line)
-            continue
         if stripped.startswith("```"):
-            if section:
-                kept.append(line)
-            fenced = not fenced
+            if not fenced:
+                fenced = True
+                fence_open = line
+                fence_in_section = section
+                fence_lines = []
+            else:
+                flush_fence(line)
+                fenced = False
+                fence_open = ""
+                fence_lines = []
             continue
-        if section or fenced or re.search(
-            r"(?:scripts/|npm (?:run|test)|dotnet (?:build|test|run)|"
-            r"python(?:3)?\s+|pytest|cargo (?:test|build)|go test|mvn test)",
-            line, re.I,
-        ):
-            kept.append(line)
+        if fenced:
+            fence_lines.append(line)
+            continue
+        if stripped.startswith("#"):
+            if _WORKFLOW_HEADING_RE.match(stripped):
+                section = False
+            else:
+                section = bool(_COMMAND_SECTION_HEADING_RE.search(stripped))
+            if section and stripped.startswith("###"):
+                kept.append(line)
+            continue
+        if stripped in _MANAGED_INSTRUCTION_LINES:
+            continue
+        has_project_cmd = bool(_PROJECT_COMMAND_RE.search(line))
+        if section or has_project_cmd:
+            if not has_project_cmd and _is_pure_workflow_boilerplate_line(line):
+                continue
+            cleaned = (
+                _rewrite_inline_retired_tokens(line)
+                if has_retired_workflow_tokens(line)
+                else line
+            )
+            kept.append(cleaned)
+    if fenced:
+        flush_fence(None)
     while kept and not kept[0].strip():
         kept.pop(0)
     while kept and not kept[-1].strip():
@@ -1552,14 +7186,82 @@ def word_count(text: str) -> int:
 
 
 def migrate_agents(path: Path) -> str:
-    if path.is_symlink():
-        fail("AGENTS.md symlink refused")
+    refuse_symlinks(path)
     previous = path.read_text(encoding="utf-8") if path.is_file() else ""
     preserved = preserved_project_lines(previous)
     result = WORKFLOW_V2 + ("\n".join(preserved) + "\n" if preserved else "_Declare the local stack and test command here._\n")
     if word_count(result) > 300:
         fail("Aligned AGENTS.md would exceed 300 words while retaining project commands")
     return result
+
+
+def migrate_copilot_instructions(path: Path) -> str:
+    refuse_symlinks(path)
+    previous = path.read_text(encoding="utf-8") if path.is_file() else ""
+    preserved = preserved_project_lines(previous)
+    suffix = "\n## Project commands\n" + "\n".join(preserved) + "\n" if preserved else ""
+    result = COPILOT_INSTRUCTIONS_V2 + suffix
+    if word_count(result) > 300:
+        fail("Aligned .github/copilot-instructions.md would exceed 300 words while retaining project commands")
+    return result
+
+
+def unmanaged_instruction_updates(
+    root: Path, *, create_agents_if_missing: bool = True,
+) -> dict[str, tuple[str | None, str]]:
+    updates: dict[str, tuple[str | None, str]] = {}
+    agents_path = root / "AGENTS.md"
+    refuse_symlinks(agents_path)
+    if create_agents_if_missing or agents_path.is_file():
+        old_agents = agents_path.read_text(encoding="utf-8") if agents_path.is_file() else None
+        new_agents = migrate_agents(agents_path)
+        if old_agents != new_agents:
+            updates["AGENTS.md"] = (old_agents, new_agents)
+    copilot_path = root / ".github/copilot-instructions.md"
+    refuse_symlinks(copilot_path)
+    if copilot_path.is_file():
+        old_copilot = copilot_path.read_text(encoding="utf-8")
+        new_copilot = migrate_copilot_instructions(copilot_path)
+        if old_copilot != new_copilot:
+            updates[".github/copilot-instructions.md"] = (old_copilot, new_copilot)
+    return updates
+
+
+def archive_legacy_root_spec(root: Path, *, apply: bool = False) -> str | None:
+    root = root.resolve()
+    legacy_rel = ".project-forge/spec.md"
+    legacy = root / legacy_rel
+    refuse_symlink_components(root, legacy)
+    if not legacy.exists():
+        return None
+    if not legacy.is_file():
+        fail("Legacy spec path must be a regular file: " + legacy_rel)
+    if (root / ".git").exists():
+        tracked = run(
+            ["git", "--no-optional-locks", "ls-files", "--error-unmatch", "--", legacy_rel],
+            root, check=False,
+        )
+        if tracked.returncode == 0:
+            return None
+    archive_dir = root / ".project-forge/archive"
+    refuse_symlink_components(root, archive_dir)
+    if archive_dir.exists() and not archive_dir.is_dir():
+        fail("Spec archive path must be a directory: .project-forge/archive")
+    payload = legacy.read_bytes()
+    candidate_rel = ".project-forge/archive/spec-legacy.md"
+    candidate = root / candidate_rel
+    refuse_symlink_components(root, candidate)
+    if candidate.exists() and candidate.read_bytes() != payload:
+        candidate_rel = f".project-forge/archive/spec-legacy-{sha256(payload)[:8]}.md"
+        candidate = root / candidate_rel
+        refuse_symlink_components(root, candidate)
+    if apply:
+        archive_dir.mkdir(parents=True, exist_ok=True)
+        if candidate.exists() and candidate.read_bytes() == payload:
+            legacy.unlink()
+        else:
+            legacy.replace(candidate)
+    return candidate_rel
 
 
 def json_document(path: Path, fallback: dict) -> tuple[dict, str | None]:
@@ -1601,13 +7303,9 @@ def migrate_plan(root: Path) -> dict[str, tuple[str | None, str]]:
         ignore_text = old_ignore
         if ignore_text and not ignore_text.endswith("\n"):
             ignore_text += "\n"
-        ignore_text += "/.project-forge/spec*.md\n"
+        ignore_text += "/.project-forge/\n"
         changes[".gitignore"] = (old_ignore if ignore_path.exists() else None, ignore_text)
-    agents_path = root / "AGENTS.md"
-    old_agents = agents_path.read_text(encoding="utf-8") if agents_path.is_file() else None
-    new_agents = migrate_agents(agents_path)
-    if old_agents != new_agents:
-        changes["AGENTS.md"] = (old_agents, new_agents)
+    changes.update(unmanaged_instruction_updates(root, create_agents_if_missing=True))
     scripts = [script for script in ("scripts/local.py", "scripts/project.py")
                if (root / script).is_file()]
     launch_path = root / ".vscode/launch.json"
@@ -1662,13 +7360,722 @@ def migrate_consumer(root: Path, *, apply: bool = False) -> dict:
             refuse_symlinks(path)
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(after, encoding="utf-8")
-    return {"status": "APPLIED" if apply else "PREVIEW",
-            "changes": reports, "writes": bool(apply and changes)}
+    archived_spec = archive_legacy_root_spec(root, apply=apply)
+    if archived_spec is not None and not apply:
+        reports.append({
+            "path": ".project-forge/spec.md",
+            "diff": f"--- .project-forge/spec.md\n+++ {archived_spec}\n@@ -1 +1 @@\n-archive stale legacy spec.md\n",
+        })
+    return {
+        "status": "APPLIED" if apply else "PREVIEW",
+        "changes": reports,
+        "archivedLegacySpec": archived_spec,
+        "writes": bool(apply and (changes or archived_spec is not None)),
+    }
+
+
+MILESTONE_LABELS = {
+    "v1": ("0e8a16", "Committed V1 work item"),
+    "v2-planned": ("1d76db", "Planned V2/V3 roadmap work item"),
+    "v2-candidate": ("fbca04", "Backlog candidate work item"),
+}
+
+_REFUSAL_PROSE_RE = re.compile(
+    r"\bnot\s+approved\s+for\s+implementation\b|\bcandidate_not_approved\b",
+    re.I,
+)
+_LEGACY_REFUSAL_SUFFIX_RE = re.compile(
+    r"(?:"
+    r"(?:\s*[—–-]\s*(?:PROPOSED\s+CANDIDATE\s*)?)?"
+    r"\(\s*not\s+approved\s+for\s+implementation\s*\)"
+    r"|\s*[—–-]\s*(?:PROPOSED\s+CANDIDATE\s*[—–-]?\s*)?not\s+approved\s+for\s+implementation\.?"
+    r")\s*\Z",
+    re.I,
+)
+
+
+def _strip_legacy_refusal_suffix(
+    text: str, field: str, item_label: str, *, allow_suffix_strip: bool,
+) -> str:
+    cleaned = _LEGACY_REFUSAL_SUFFIX_RE.sub("", text) if allow_suffix_strip else text
+    cleaned = re.sub(r"[ \t]{2,}", " ", cleaned).strip()
+    if _REFUSAL_PROSE_RE.search(cleaned):
+        fail(
+            f"Work item {item_label} field {field} contains 'not approved for implementation' "
+            "prose; reconcile the manifest requirement text explicitly"
+        )
+    return cleaned
+
+
+def _string_list(value: object, field: str, item_label: str) -> list[str]:
+    if value is None:
+        return []
+    if not isinstance(value, list) or any(not isinstance(item, str) for item in value):
+        fail(f"Manifest work-item field {field} must be an array of strings")
+    result = []
+    for item in value:
+        cleaned = item.strip()
+        if not cleaned:
+            continue
+        if _REFUSAL_PROSE_RE.search(cleaned):
+            fail(
+                f"Work item {item_label} field {field} contains 'not approved for implementation' "
+                "prose; reconcile the manifest requirement text explicitly"
+            )
+        result.append(cleaned)
+    return result
+
+
+def _work_item_sort_key(item_id: str) -> tuple:
+    prefix_rank = 0 if item_id.upper().startswith("EN-") else 1
+    parts = [int(tok) if tok.isdigit() else tok.lower()
+             for tok in re.split(r"(\d+)", item_id)]
+    return (prefix_rank, parts)
+
+
+def _load_manifest_json(root: Path, relative: str) -> dict | None:
+    path = root / relative
+    refuse_symlink_components(root, path)
+    if not path.exists():
+        return None
+    if not path.is_file():
+        fail(f"{relative} must be a regular file")
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError(f"{relative} is not valid UTF-8 JSON") from exc
+    if not isinstance(data, dict):
+        fail(f"{relative} root must be a JSON object")
+    return data
+
+
+def collect_manifest_work_items(root: Path) -> list[dict]:
+    root = root.resolve()
+    bootstrap = _load_manifest_json(root, "PROJECT_BOOTSTRAP.json")
+    requirements = _load_manifest_json(root, "PROJECT_REQUIREMENTS.json")
+    if bootstrap is None and requirements is None:
+        fail("Neither PROJECT_REQUIREMENTS.json nor PROJECT_BOOTSTRAP.json was found")
+
+    records: dict[str, dict] = {}
+    source_id_map: dict[str, str] = {}
+
+    def resolve_target(raw: dict, default_target: str) -> str:
+        raw_target = str(raw.get("target") or "").strip().upper()
+        if raw_target in {"V1", "V2", "V3"}:
+            return raw_target
+        orig = str(raw.get("originalTarget") or "").upper()
+        if "V3" in orig:
+            return "V3"
+        if "V1" in orig:
+            return "V1"
+        if "V2" in orig:
+            return "V2"
+        return default_target.upper()
+
+    def register_source_mapping(src_token: str, canonical_id: str) -> None:
+        prior = source_id_map.get(src_token)
+        if prior is not None and prior != canonical_id:
+            fail(f"Ambiguous sourceId {src_token!r} mapped to both {prior} and {canonical_id}")
+        source_id_map[src_token] = canonical_id
+        lowered = src_token.casefold()
+        if lowered != src_token:
+            prior_ci = source_id_map.get(lowered)
+            if prior_ci is None:
+                source_id_map[lowered] = canonical_id
+            elif prior_ci != canonical_id:
+                source_id_map.pop(lowered, None)
+
+    def merge_record(raw: dict, *, default_target: str, default_disposition: str,
+                     candidate: bool = False, from_bootstrap: bool = False) -> None:
+        if not isinstance(raw, dict):
+            fail("Work-item entry must be a JSON object")
+        raw_id = raw.get("id")
+        raw_source = raw.get("sourceId")
+        target = resolve_target(raw, default_target)
+
+        if raw_id is not None:
+            if not isinstance(raw_id, str) or not WORK_ITEM_RE.fullmatch(raw_id.strip()):
+                fail(f"Invalid work-item ID: {raw_id!r}")
+            canonical = raw_id.strip().upper()
+            if isinstance(raw_source, str) and raw_source.strip():
+                register_source_mapping(raw_source.strip(), canonical)
+        elif isinstance(raw_source, str) and raw_source.strip() and not from_bootstrap:
+            src_clean = raw_source.strip()
+            mapped = source_id_map.get(src_clean) or source_id_map.get(src_clean.casefold())
+            if mapped is not None:
+                canonical = mapped
+            elif WORK_ITEM_RE.fullmatch(src_clean):
+                canonical = src_clean.upper()
+                register_source_mapping(src_clean, canonical)
+            else:
+                fail(
+                    f"Work item sourceId {src_clean!r} is not a canonical (FB|EN)-* ID and has "
+                    "no PROJECT_BOOTSTRAP.json mapping; reconcile through Bootstrap first"
+                )
+        else:
+            fail(f"Invalid or missing work-item ID: {raw_id if raw_id is not None else raw_source!r}")
+
+        disposition = str(raw.get("targetDisposition") or default_disposition).strip().lower()
+        status = str(raw.get("status") or "").strip().lower()
+        orig_target_raw = str(raw.get("originalTarget") or "")
+        is_candidate = (
+            candidate
+            or status == "candidate_not_approved"
+            or disposition == "directional"
+            or bool(_REFUSAL_PROSE_RE.search(orig_target_raw))
+        )
+        title = _strip_legacy_refusal_suffix(
+            str(raw.get("title") or ""), "title", canonical, allow_suffix_strip=is_candidate,
+        )
+        summary = _strip_legacy_refusal_suffix(
+            str(raw.get("summary") or ""), "summary", canonical, allow_suffix_strip=is_candidate,
+        )
+        if not title or not summary:
+            fail(f"Work item {canonical} requires non-empty title and summary")
+
+        if is_candidate:
+            label = "v2-candidate"
+            milestone_display = f"{target} Candidate (`v2-candidate`)"
+        elif target in {"V2", "V3"} or disposition == "planned":
+            label = "v2-planned"
+            milestone_display = f"{target} Planned (`v2-planned`)"
+        else:
+            label = "v1"
+            milestone_display = "V1 Committed (`v1`)"
+
+        fields = {
+            "userOutcomes": _string_list(raw.get("userOutcomes"), "userOutcomes", canonical),
+            "scope": _string_list(raw.get("scope"), "scope", canonical),
+            "nonScope": _string_list(raw.get("nonScope"), "nonScope", canonical),
+            "businessRules": _string_list(raw.get("businessRules"), "businessRules", canonical),
+            "acceptanceCriteria": _string_list(raw.get("acceptanceCriteria"), "acceptanceCriteria", canonical),
+            "dependencies": _string_list(raw.get("dependencies"), "dependencies", canonical),
+            "openQuestions": _string_list(raw.get("openQuestions"), "openQuestions", canonical),
+        }
+        existing = records.get(canonical)
+        if existing is None:
+            records[canonical] = {
+                "id": canonical,
+                "title": title,
+                "summary": summary,
+                "label": label,
+                "milestoneDisplay": milestone_display,
+                **fields,
+            }
+        else:
+            for key, values in fields.items():
+                if not existing[key] and values:
+                    existing[key] = values
+
+    if bootstrap is not None:
+        generation = bootstrap.get("generation") or {}
+        if not isinstance(generation, dict):
+            fail("PROJECT_BOOTSTRAP.json generation field must be an object")
+        initial_entries = generation.get("initialWorkItems") or []
+        roadmap_entries = generation.get("roadmapWorkItems") or []
+        for group_name, group_entries in (
+            ("initialWorkItems", initial_entries),
+            ("roadmapWorkItems", roadmap_entries),
+        ):
+            if not isinstance(group_entries, list):
+                fail(f"PROJECT_BOOTSTRAP.json generation.{group_name} must be an array")
+        for entry in initial_entries:
+            merge_record(entry, default_target="V1", default_disposition="committed", from_bootstrap=True)
+        for entry in roadmap_entries:
+            merge_record(entry, default_target="V2", default_disposition="planned", from_bootstrap=True)
+
+    if requirements is not None:
+        features = requirements.get("features") or []
+        if not isinstance(features, list):
+            fail("PROJECT_REQUIREMENTS.json features must be an array")
+        roadmap = requirements.get("roadmap") or {}
+        if not isinstance(roadmap, dict):
+            fail("PROJECT_REQUIREMENTS.json roadmap must be an object")
+        candidates = roadmap.get("unapprovedCandidates") or []
+        if not isinstance(candidates, list):
+            fail("PROJECT_REQUIREMENTS.json roadmap.unapprovedCandidates must be an array")
+        for entry in features:
+            merge_record(entry, default_target="V1", default_disposition="committed")
+        for entry in candidates:
+            merge_record(
+                entry, default_target="V2", default_disposition="directional",
+                candidate=True,
+            )
+
+    if not records:
+        fail("No work items were found in PROJECT_REQUIREMENTS.json or PROJECT_BOOTSTRAP.json")
+
+    ordered = [records[key] for key in sorted(records, key=_work_item_sort_key)]
+    for item in ordered:
+        mapped_deps = []
+        for dep in item["dependencies"]:
+            token = dep.strip()
+            mapped = (
+                source_id_map.get(token)
+                or source_id_map.get(token.casefold())
+                or (token.upper() if WORK_ITEM_RE.fullmatch(token) else token)
+            )
+            if mapped not in mapped_deps:
+                mapped_deps.append(mapped)
+        item["dependencies"] = mapped_deps
+    return ordered
+
+
+def render_synced_issue(item: dict) -> tuple[str, str]:
+    def render_bullets(values: list[str], empty_text: str) -> str:
+        return "\n".join(f"- {entry}" for entry in values) if values else f"- {empty_text}"
+
+    item_id = item["id"]
+    title = f"[{item_id}] {item['title']}"
+    outcomes_block = ""
+    if item["userOutcomes"]:
+        outcomes_block = "\n\n### User Outcomes\n\n" + render_bullets(item["userOutcomes"], "None specified.")
+    body = (
+        f"<!-- project-forge-work-item: {item_id} -->\n\n"
+        f"**Work Item:** `{item_id}` | **Milestone:** {item['milestoneDisplay']}\n\n"
+        f"## Summary\n\n{item['summary']}{outcomes_block}\n\n"
+        f"## Scope\n\n{render_bullets(item['scope'], 'None specified.')}\n\n"
+        f"## Out of Scope\n\n{render_bullets(item['nonScope'], 'None specified.')}\n\n"
+        f"## Business Rules\n\n{render_bullets(item['businessRules'], 'None specified.')}\n\n"
+        f"## Acceptance Criteria\n\n{render_bullets(item['acceptanceCriteria'], 'None specified.')}\n\n"
+        f"## Dependencies\n\n{render_bullets(item['dependencies'], 'None.')}\n\n"
+        f"## Open Questions\n\n{render_bullets(item['openQuestions'], 'None.')}\n"
+    )
+    if _REFUSAL_PROSE_RE.search(title + "\n" + body):
+        fail(f"Rendered Issue for {item_id} contains forbidden NOT APPROVED for implementation refusal prose")
+    return title, body
+
+
+def _list_open_repo_issues(root: Path, repo: str, *, strict: bool) -> tuple[list[dict], bool]:
+    if shutil.which("gh") is None:
+        if strict:
+            fail("GitHub CLI is unavailable")
+        return [], False
+    result = run(
+        ["gh", "issue", "list", "--repo", repo, "--state", "open",
+         "--json", "number,title,body,labels,url", "--limit", "1000"],
+        root, timeout=45, check=False,
+    )
+    if result.returncode:
+        if strict:
+            fail("GitHub Issue listing failed")
+        return [], False
+    try:
+        payload = json.loads(result.stdout)
+    except json.JSONDecodeError as exc:
+        if strict:
+            raise ValueError("GitHub Issue listing returned invalid JSON") from exc
+        return [], False
+    if not isinstance(payload, list) or len(payload) >= 1000 or any(not isinstance(row, dict) for row in payload):
+        if strict:
+            fail("GitHub Issue listing is incomplete or invalid")
+        return [], False
+    return payload, True
+
+
+def _issue_work_item_claims(
+    issue: dict, repo: str | None, root: Path, known_ids: set[str],
+) -> set[str]:
+    explicit_claims: set[str] = set()
+    body = issue.get("body") or ""
+    title = issue.get("title") or ""
+    for marker_match in re.finditer(r"<!--\s*project-forge-work-item:\s*(.*?)\s*-->", body, re.I):
+        token = marker_match.group(1).strip()
+        if not WORK_ITEM_RE.fullmatch(token):
+            fail(f"Open GitHub Issue #{issue.get('number')} has an invalid project-forge-work-item marker: {token!r}")
+        explicit_claims.add(token.upper())
+    prefix_match = re.match(rf"^\s*\[({WORK_ITEM_PATTERN})\](?:\s|$)", title, re.I)
+    if prefix_match:
+        explicit_claims.add(prefix_match.group(1).upper())
+    if len(explicit_claims) > 1:
+        return explicit_claims
+
+    link_claims: set[str] = set()
+    if repo:
+        identity_body = _extract_identity_link_body(body)
+        for known_id in known_ids:
+            if verified_spec_link(identity_body, repo, known_id, root):
+                link_claims.add(known_id)
+        for raw_url in re.findall(r"https?://github\.com/[^\s)>]+", identity_body):
+            parsed = urllib.parse.urlparse(raw_url.rstrip(".,;"))
+            parts = parsed.path.strip("/").split("/")
+            if (parsed.netloc.lower() != "github.com" or len(parts) < 5
+                    or "/".join(parts[:2]).lower() != repo.lower()
+                    or parts[2] != "blob"):
+                continue
+            relative = "/".join(parts[4:])
+            spec_match = re.fullmatch(
+                rf"\.project-forge/spec-({WORK_ITEM_PATTERN})\.md",
+                relative,
+                re.I,
+            )
+            if spec_match:
+                link_claims.add(spec_match.group(1).upper())
+                continue
+            rel_parts = relative.split("/")
+            if (len(rel_parts) == 4 and rel_parts[0] == "docs"
+                    and rel_parts[1] == "work-items"
+                    and rel_parts[3] in {"brief.md", "README.md"}):
+                try:
+                    safe_rel = safe_relative(relative)
+                except ValueError:
+                    continue
+                candidate = root / safe_rel
+                refuse_symlink_components(root, candidate)
+                if candidate.is_file() and not any(
+                    re.match(rf"^{re.escape(kid)}(?:-|$)", rel_parts[2], re.I)
+                    for kid in known_ids
+                ):
+                    folder_match = re.match(r"^((?:FB|EN)-[A-Za-z0-9]+)(?:-|$)", rel_parts[2], re.I)
+                    if folder_match:
+                        link_claims.add(folder_match.group(1).upper())
+    return explicit_claims | link_claims
+
+
+_POINTER_STOPWORDS = frozenset({
+    "see", "read", "refer", "to", "the", "for", "details", "full", "spec",
+    "specification", "brief", "readme", "work", "item", "in", "at", "from",
+    "tracked", "under", "source", "pointer", "stub", "depends", "on",
+    "dependency", "dependencies",
+})
+
+
+def _is_pointer_only_line(text: str, allowed_ids: set[str] | None = None) -> bool:
+    if not re.search(
+        r"(?:docs/work-items/|brief\.md\b|README\.md\b|PROJECT_BOOTSTRAP\.json\b|PROJECT_REQUIREMENTS\.json\b)",
+        text, re.I,
+    ):
+        return False
+    without_links = re.sub(r"\[([^\]]*)\]\([^)]+\)", r"\1", text)
+    without_urls = re.sub(r"https?://\S+", " ", without_links)
+    without_paths = re.sub(
+        r"(?:docs/work-items/[\w./-]+|brief\.md|README\.md|PROJECT_BOOTSTRAP\.json|PROJECT_REQUIREMENTS\.json)",
+        " ",
+        without_urls,
+        flags=re.I,
+    )
+    if allowed_ids is not None:
+        referenced_ids = {
+            m.upper() for m in re.findall(rf"\b({WORK_ITEM_PATTERN})\b", without_paths, re.I)
+        }
+        for folder_id in re.findall(r"docs/work-items/((?:FB|EN)-[A-Za-z0-9]+)(?:-|/|$)", text, re.I):
+            referenced_ids.add(folder_id.upper())
+        if not referenced_ids.issubset(allowed_ids):
+            return False
+    tokens = [tok.lower() for tok in re.findall(r"[A-Za-z0-9_'-]+", without_paths)]
+    return all(tok in _POINTER_STOPWORDS or WORK_ITEM_RE.fullmatch(tok) for tok in tokens)
+
+
+def _is_self_contained_issue_body(body: str, item: dict) -> bool:
+    if _REFUSAL_PROSE_RE.search(body):
+        return False
+    has_summary = bool(re.search(r"(?m)^##+\s+(?:Summary|Problem|Engineering\s+goal)\b", body, re.I))
+    scope_match = re.search(
+        r"(?ms)^##+\s+Scope\b[^\n]*\n(.*?)(?=^##+\s+|\Z)",
+        body, re.I,
+    )
+    ac_match = re.search(
+        r"(?ms)^##+\s+(?:Acceptance(?:\s+Criteria|\s+Summary)?|Verification(?:\s+summary)?)\b[^\n]*\n(.*?)(?=^##+\s+|\Z)",
+        body, re.I,
+    )
+    if not (has_summary and scope_match and ac_match):
+        return False
+    for field_key, section_match in (("scope", scope_match), ("acceptanceCriteria", ac_match)):
+        section_lines = [
+            line.strip() for line in section_match.group(1).splitlines()
+            if line.strip() and not line.strip().startswith("<!--")
+        ]
+        if not section_lines:
+            return False
+        if item[field_key] and all(
+            re.fullmatch(r"[-*]\s*none(?:\s+specified)?\.?", line, re.I)
+            or _is_pointer_only_line(line)
+            for line in section_lines
+        ):
+            return False
+    return True
+
+
+_STUB_HEADING_RE = re.compile(
+    r"^#+\s*(?:"
+    r"Summary|Problem(?:\s*/\s*Opportunity)?|Engineering\s+goal|User\s+Outcomes|"
+    r"Scope|Out\s+of\s+Scope|Non-scope|Business(?:\s*(?:&|/|and)\s*Domain)?\s+Rules|"
+    r"Major\s+Business\s*/\s*Domain\s+Rules|Acceptance\s+(?:Criteria|Summary)|"
+    r"Verification(?:\s+summary)?|Dependencies|Learning\s+Objectives|"
+    r"Open\s+Questions(?:\s*\([^)]*\))?|References|Stable\s+work-item\s+ID|"
+    r"Milestone(?:\s*&\s*Status)?"
+    r")\s*$",
+    re.I,
+)
+
+
+_MANIFEST_METADATA_TOKENS = frozenset({
+    "v1", "v2", "v3", "v2-planned", "v2-candidate",
+    "committed", "planned", "directional", "candidate", "backlog",
+    "approved", "roadmap", "draft", "review", "generated",
+    "current_committed_intent", "candidate_not_approved",
+    "proposed", "not", "for", "implementation",
+})
+
+
+def _is_manifest_metadata_line(line: str, item_id: str) -> bool:
+    if not re.match(
+        r"^(?:\*\*(?:Work Item|Milestone|Target|Status|Disposition)\s*:\*\*|"
+        r"(?:Work Item|Milestone|Target|Status|Disposition)\s*:)",
+        line, re.I,
+    ):
+        return False
+    without_labels = re.sub(
+        r"\*\*?(?:Work Item|Milestone|Target|Status|Disposition)\s*:\*\*?|"
+        r"\b(?:Work Item|Milestone|Target|Status|Disposition)\s*:",
+        " ",
+        line,
+        flags=re.I,
+    )
+    tokens = [tok.lower() for tok in re.findall(r"[A-Za-z0-9_-]+", without_labels)]
+    if not tokens:
+        return False
+    allowed = _MANIFEST_METADATA_TOKENS | {item_id.lower()}
+    return all(tok in allowed for tok in tokens)
+
+
+def _is_safe_unhydrated_stub(existing: dict, item: dict) -> bool:
+    raw_title = (existing.get("title") or "").strip()
+    stripped_title = re.sub(
+        rf"^\s*(?:\[{re.escape(item['id'])}\]|{re.escape(item['id'])})\s*(?:[—–:-]\s*)?",
+        "",
+        raw_title,
+        flags=re.I,
+    ).strip()
+    stripped_title = _LEGACY_REFUSAL_SUFFIX_RE.sub("", stripped_title).strip()
+    if stripped_title and stripped_title.casefold() not in {
+        item["title"].casefold(), item["id"].casefold(),
+    }:
+        return False
+
+    known_lines = {
+        item["title"].casefold(),
+        item["summary"].casefold(),
+        "none.",
+        "none specified.",
+    }
+    for key in (
+        "userOutcomes", "scope", "nonScope", "businessRules",
+        "acceptanceCriteria", "dependencies", "openQuestions",
+    ):
+        for val in item[key]:
+            known_lines.add(val.strip().casefold())
+
+    allowed_pointer_ids = {item["id"].upper()} | {
+        dep.strip().upper() for dep in item["dependencies"] if WORK_ITEM_RE.fullmatch(dep.strip())
+    }
+    body = existing.get("body") or ""
+    for raw_line in body.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if re.fullmatch(r"<!--\s*project-forge-work-item:.*?-->", line, re.I):
+            continue
+        if line.startswith("#"):
+            heading_text = line.lstrip("#").strip()
+            heading_stripped = re.sub(
+                rf"^(?:\[{re.escape(item['id'])}\]|{re.escape(item['id'])})\s*(?:[—–:-]\s*)?",
+                "",
+                heading_text,
+                flags=re.I,
+            ).strip()
+            if (
+                _STUB_HEADING_RE.match(line)
+                or heading_stripped.casefold() in {item["title"].casefold(), item["id"].casefold()}
+            ):
+                continue
+            return False
+        if _is_manifest_metadata_line(line, item["id"]):
+            continue
+        if _is_pointer_only_line(line, allowed_pointer_ids):
+            continue
+        if re.fullmatch(
+            r"(?:this\s+(?:candidate|item|feature|work\s+item)\s+is\s+)?"
+            r"(?:proposed\s+candidate\s*[—–-]?\s*)?not\s+approved\s+for\s+implementation\.?",
+            line, re.I,
+        ):
+            continue
+        unbulleted = re.sub(r"^[-*]\s+", "", line).strip()
+        unbulleted = _LEGACY_REFUSAL_SUFFIX_RE.sub("", unbulleted).strip()
+        if unbulleted.casefold() in known_lines:
+            continue
+        return False
+    return True
+
+
+def sync_issues(root: Path, *, apply: bool = False, overwrite: bool = False) -> dict:
+    root = root.resolve()
+    items = collect_manifest_work_items(root)
+    known_ids = {item["id"] for item in items}
+    repo = github_repository(root) if apply else origin_repository(root)
+    open_issues, remote_observed = (
+        _list_open_repo_issues(root, repo, strict=apply) if repo else ([], False)
+    )
+    issues_by_id: dict[str, list[dict]] = {item_id: [] for item_id in known_ids}
+    for issue in open_issues:
+        claims = _issue_work_item_claims(issue, repo, root, known_ids)
+        if len(claims) > 1:
+            fail(
+                f"Open GitHub Issue #{issue.get('number')} has conflicting work-item claims "
+                f"({', '.join(sorted(claims))}); resolve ambiguity first"
+            )
+        if len(claims) == 1:
+            claimed_id = next(iter(claims))
+            if claimed_id in issues_by_id:
+                issues_by_id[claimed_id].append(issue)
+
+    planned = []
+    counts = {
+        "create": 0, "update": 0, "label-only": 0,
+        "preserved": 0, "unchanged": 0, "conflict": 0,
+    }
+    needed_labels: set[str] = set()
+
+    for item in items:
+        item_id = item["id"]
+        label = item["label"]
+        title, body = render_synced_issue(item)
+        matches = issues_by_id[item_id]
+        if len(matches) > 1:
+            numbers = ", ".join(f"#{row.get('number')}" for row in matches)
+            fail(f"Multiple open GitHub Issues match {item_id} ({numbers}); resolve ambiguity first")
+        existing = matches[0] if matches else None
+        existing_labels = {
+            entry.get("name")
+            for entry in (existing.get("labels") or [])
+            if isinstance(entry, dict) and isinstance(entry.get("name"), str)
+        } if existing else set()
+        stale_milestone_labels = sorted((set(MILESTONE_LABELS) - {label}) & existing_labels)
+        has_label = label in existing_labels and not stale_milestone_labels
+        if existing is None:
+            action = "create"
+            needed_labels.add(label)
+        else:
+            same_title = (existing.get("title") or "") == title
+            same_body = (existing.get("body") or "").rstrip("\r\n") == body.rstrip("\r\n")
+            if same_title and same_body and has_label:
+                action = "unchanged"
+            elif same_title and same_body and not has_label:
+                action = "label-only"
+                needed_labels.add(label)
+            elif overwrite or _is_safe_unhydrated_stub(existing, item):
+                action = "update"
+                needed_labels.add(label)
+            elif _is_self_contained_issue_body(existing.get("body") or "", item):
+                if has_label:
+                    action = "preserved"
+                else:
+                    action = "label-only"
+                    needed_labels.add(label)
+            else:
+                if apply:
+                    fail(
+                        f"Open GitHub Issue #{existing.get('number')} for {item_id} has "
+                        "diverging Issue-owned content; reconcile manually or pass --overwrite"
+                    )
+                action = "conflict"
+        counts[action] += 1
+        effective_title = (
+            (existing.get("title") or title)
+            if existing is not None and action in {"preserved", "label-only"}
+            else title
+        )
+        effective_body = (
+            (existing.get("body") or body)
+            if existing is not None and action in {"preserved", "label-only"}
+            else body
+        )
+        planned.append({
+            "id": item_id,
+            "action": action,
+            "issueNumber": existing.get("number") if existing else None,
+            "url": existing.get("url") if existing else None,
+            "title": effective_title,
+            "labels": [label],
+            "removeLabels": stale_milestone_labels,
+            "body": effective_body,
+        })
+
+    if apply:
+        assert repo is not None
+        for label in sorted(needed_labels):
+            color, description = MILESTONE_LABELS[label]
+            created_label = run(
+                ["gh", "label", "create", label, "--repo", repo,
+                 "--color", color, "--description", description, "--force"],
+                root, timeout=30, check=False,
+            )
+            if created_label.returncode:
+                fail(f"Unable to ensure milestone label {label!r} on {repo}")
+        for entry in planned:
+            if entry["action"] == "create":
+                created = run(
+                    ["gh", "issue", "create", "--repo", repo,
+                     "--title", entry["title"], "--body", entry["body"],
+                     "--label", entry["labels"][0]],
+                    root, timeout=45, check=False,
+                )
+                if created.returncode:
+                    fail(f"Unable to create GitHub Issue for {entry['id']}")
+                url = created.stdout.strip()
+                entry["url"] = url
+                match = re.search(r"/issues/(\d+)", url)
+                if match:
+                    entry["issueNumber"] = int(match.group(1))
+            elif entry["action"] == "update":
+                cmd = [
+                    "gh", "issue", "edit", str(entry["issueNumber"]), "--repo", repo,
+                    "--title", entry["title"], "--body", entry["body"],
+                    "--add-label", entry["labels"][0],
+                ]
+                for stale in entry["removeLabels"]:
+                    cmd.extend(["--remove-label", stale])
+                edited = run(cmd, root, timeout=45, check=False)
+                if edited.returncode:
+                    fail(f"Unable to update GitHub Issue #{entry['issueNumber']} for {entry['id']}")
+            elif entry["action"] == "label-only":
+                cmd = [
+                    "gh", "issue", "edit", str(entry["issueNumber"]), "--repo", repo,
+                    "--add-label", entry["labels"][0],
+                ]
+                for stale in entry["removeLabels"]:
+                    cmd.extend(["--remove-label", stale])
+                edited = run(cmd, root, timeout=45, check=False)
+                if edited.returncode:
+                    fail(f"Unable to sync milestone labels on GitHub Issue #{entry['issueNumber']} for {entry['id']}")
+
+    return {
+        "status": "APPLIED" if apply else "DRY_RUN",
+        "repo": repo,
+        "remoteObserved": remote_observed,
+        "writes": bool(apply and (counts["create"] or counts["update"] or counts["label-only"])),
+        "counts": counts,
+        "items": planned,
+    }
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
+
+    deploy_parser = commands.add_parser("deploy")
+    deploy_parser.add_argument("environment")
+    deploy_parser.add_argument("--root", type=Path, default=Path.cwd())
+    deploy_parser.add_argument("--app-slug")
+    deploy_parser.add_argument("--local-environment")
+    deploy_mode = deploy_parser.add_mutually_exclusive_group(required=True)
+    for mode in ("status", "prepare", "apply"):
+        deploy_mode.add_argument(f"--{mode}", action="store_true")
+    deploy_parser.add_argument("--stop", action="store_true")
+    deploy_parser.add_argument("--no-build", action="store_true")
+    deploy_parser.add_argument("--image")
+    deploy_parser.add_argument("--expected-state")
+    deploy_parser.add_argument("--json", action="store_true")
 
     setup_parser = commands.add_parser("setup")
     setup_mode = setup_parser.add_mutually_exclusive_group()
@@ -1677,23 +8084,81 @@ def build_parser() -> argparse.ArgumentParser:
     setup_parser.add_argument("--json", action="store_true")
     setup_parser.add_argument("--root", type=Path, default=Path.cwd())
 
+    usage_parser = commands.add_parser("usage")
+    usage_parser.add_argument("--days", type=int, default=30)
+    usage_parser.add_argument("--all-workspaces", action="store_true")
+    usage_parser.add_argument("--db", type=Path)
+    usage_parser.add_argument("--json", action="store_true")
+    usage_parser.add_argument("--root", type=Path, default=Path.cwd())
+
     preflight_parser = commands.add_parser("preflight")
     preflight_parser.add_argument("id", nargs="?")
-    preflight_parser.add_argument("--spec", default=".project-forge/spec.md")
+    preflight_parser.add_argument("--spec")
     preflight_parser.add_argument("--json", action="store_true")
     preflight_parser.add_argument("--root", type=Path, default=Path.cwd())
+
+    branch_parser = commands.add_parser("branch")
+    branch_parser.add_argument("id")
+    branch_parser.add_argument("--json", action="store_true")
+    branch_parser.add_argument("--root", type=Path, default=Path.cwd())
+
+    plan_status_parser = commands.add_parser("plan-status")
+    plan_status_parser.add_argument("id")
+    plan_status_parser.add_argument("--json", action="store_true")
+    plan_status_parser.add_argument("--root", type=Path, default=Path.cwd())
+
+    add_review_record_parser(commands)
+
+    copilot_parser = commands.add_parser("copilot-args")
+    copilot_parser.add_argument("role", choices=tuple(COPILOT_ROLE_TIERS))
+    copilot_parser.add_argument("id", nargs="?")
+    copilot_parser.add_argument("--digest-path")
+    copilot_parser.add_argument("--diagnosis-json")
+    copilot_parser.add_argument("--record-launch", action="store_true")
+    copilot_parser.add_argument("--json", action="store_true")
+    copilot_parser.add_argument("--root", type=Path, default=Path.cwd())
+
+    run_review_parser = commands.add_parser("run-review")
+    run_review_parser.add_argument("id")
+    run_review_parser.add_argument("--stream", action="store_true")
+    run_review_parser.add_argument("--json", action="store_true")
+    run_review_parser.add_argument("--root", type=Path, default=Path.cwd())
 
     ship_parser = commands.add_parser("ship")
     ship_parser.add_argument("--id")
     ship_parser.add_argument("--title", required=True)
     ship_parser.add_argument("--base-sha", required=True)
     ship_parser.add_argument("--allow-path", action="append", required=True)
+    ship_parser.add_argument("--doc-impact", choices=("none",))
     ship_parser.add_argument("--risk", choices=("light", "standard", "elevated"), default="standard")
     ship_parser.add_argument("--reviewed-head-sha")
-    ship_parser.add_argument("--prepare-pr", action="store_true")
     ship_parser.add_argument("--close-issue", action="store_true")
     ship_parser.add_argument("--dry-run", action="store_true")
     ship_parser.add_argument("--root", type=Path, default=Path.cwd())
+
+    deliver_parser = commands.add_parser("deliver")
+    deliver_mode = deliver_parser.add_mutually_exclusive_group(required=True)
+    deliver_mode.add_argument("--status", action="store_true")
+    deliver_mode.add_argument("--apply", action="store_true")
+    deliver_mode.add_argument("--cockpit-status", action="store_true")
+    deliver_mode.add_argument("--orchestrate", action="store_true")
+    deliver_parser.add_argument("--phase", choices=ORCHESTRATE_PHASES)
+    deliver_parser.add_argument("--expected-subject")
+    deliver_parser.add_argument("--expected-state", choices=DELIVERY_STATES)
+    deliver_parser.add_argument("--expected-head")
+    deliver_parser.add_argument("--expected-base")
+    deliver_parser.add_argument("--expected-pr-content")
+    deliver_parser.add_argument("--pr", type=int)
+    deliver_parser.add_argument("--work-item")
+    deliver_parser.add_argument("--title")
+    issue_choice = deliver_parser.add_mutually_exclusive_group()
+    issue_choice.add_argument("--close-issue", type=int)
+    issue_choice.add_argument("--keep-issue-open", type=int)
+    deliver_parser.add_argument("--authorize-pr-preparation", action="store_true")
+    deliver_parser.add_argument("--approve-merge", action="store_true")
+    deliver_parser.add_argument("--confirm-cleanup", action="store_true")
+    deliver_parser.add_argument("--json", action="store_true")
+    deliver_parser.add_argument("--root", type=Path, default=Path.cwd())
 
     update_parser = commands.add_parser("update-package")
     update_parser.add_argument("--version")
@@ -1707,7 +8172,164 @@ def build_parser() -> argparse.ArgumentParser:
     migrate_mode.add_argument("--preview", action="store_true")
     migrate_mode.add_argument("--apply", action="store_true")
     migrate_parser.add_argument("--root", type=Path, default=Path.cwd())
+
+    sync_issues_parser = commands.add_parser("sync-issues")
+    sync_issues_mode = sync_issues_parser.add_mutually_exclusive_group()
+    sync_issues_mode.add_argument("--dry-run", action="store_true")
+    sync_issues_mode.add_argument("--apply", action="store_true")
+    sync_issues_parser.add_argument("--overwrite", action="store_true")
+    sync_issues_parser.add_argument("--json", action="store_true")
+    sync_issues_parser.add_argument("--root", type=Path, default=Path.cwd())
     return parser
+
+
+def local_rollout_declaration(root: Path) -> dict:
+    path = root / "LOCAL_ROLLOUT.json"
+    if not path.is_file() or path.is_symlink() or not git(root, "ls-files", "--", path.name):
+        fail("No tracked LOCAL_ROLLOUT.json declares this Project's dedicated enrollment and build.")
+    value = json.loads(path.read_text(encoding="utf-8"))
+    if (not isinstance(value, dict) or set(value) != {"appSlug", "environment", "build"}
+            or any(not isinstance(value[key], str) or not re.fullmatch(r"[a-z0-9][a-z0-9-]*", value[key])
+                   for key in ("appSlug", "environment"))
+            or not isinstance(value["build"], dict)
+            or set(value["build"]) not in ({"context", "dockerfile"}, {"context", "dockerfile", "prepareScript"})
+            or any(not isinstance(item, str) or not item for item in value["build"].values())):
+        fail("Invalid dedicated local rollout declaration.")
+    return value
+
+
+def build_local_rollout_image(root: Path, commit: str, build: dict) -> str:
+    import tarfile
+
+    with external_temp_dir(root) as directory:
+        temp = Path(directory)
+        snapshot = temp / "source"
+        snapshot.mkdir()
+        archive = temp / "source.tar"
+        run(["git", "archive", "--format=tar", "--output", str(archive), commit], root, timeout=120)
+        with tarfile.open(archive, "r:") as source:
+            source.extractall(snapshot, filter="data")
+        prepare = build.get("prepareScript")
+        if prepare:
+            script = snapshot / safe_relative(prepare)
+            if script.resolve() != script or not script.is_file():
+                fail("The declared preparation script is not a regular file in the exact commit snapshot.")
+            run([sys.executable, "-B", str(script)], snapshot, timeout=1200)
+        context = snapshot if build["context"] == "." else snapshot / safe_relative(build["context"])
+        dockerfile = snapshot / safe_relative(build["dockerfile"])
+        if (context.resolve() != context or not context.is_dir()
+                or dockerfile.resolve() != dockerfile or not dockerfile.is_file()
+                or not dockerfile.is_relative_to(context)):
+            fail("The declared Dockerfile and context must be contained in the prepared commit snapshot.")
+        if any(os.environ.get(key) for key in ("DOCKER_HOST", "DOCKER_CONTEXT", "BUILDX_BUILDER")):
+            fail("The dedicated rollout build requires the default local Docker engine.")
+        iid = temp / "image-id"
+        run(["docker", "--context", "default", "build", "--iidfile", str(iid),
+             "-f", str(dockerfile), str(context)], snapshot, timeout=1200)
+        if not iid.is_file() or iid.is_symlink():
+            fail("The declared build did not return an immutable image ID.")
+        image = iid.read_text(encoding="ascii").strip()
+        if not re.fullmatch(r"sha256:[0-9a-f]{64}", image):
+            fail("The declared build returned a malformed image ID.")
+        if run(["docker", "--context", "default", "image", "inspect", "--format", "{{.Id}}", image],
+               snapshot).stdout.strip() != image:
+            fail("The exact built image is not available on the default local Docker engine.")
+        return image
+
+
+def deploy_local(root: Path, args: argparse.Namespace) -> int:
+    if args.environment != "local":
+        fail("Remote deployment is not supported by this workflow; no local fallback was attempted.")
+    if git(root, "rev-parse", "--show-toplevel") != str(root):
+        fail("Run deployment from the exact Project root.")
+    helper = root / "tools/project-forge-deployment/project-forge-deploy.py"
+    if not helper.is_file() or helper.resolve() != helper:
+        fail("The installed Deployment Kit is unavailable; update the Project before retrying.")
+    base = [sys.executable, "-B", str(helper), "local", "https"]
+    declaration = local_rollout_declaration(root) if not args.app_slug else None
+    app_slug = args.app_slug or declaration["appSlug"]
+    environment = args.local_environment or (declaration["environment"] if declaration else "development")
+    scope = ["--owner-repo", github_repository(root), "--app-slug", app_slug,
+             "--environment", environment, "--json"]
+
+    def invoke(action: str, *extra: str) -> tuple[dict, int]:
+        result = run([*base, action, *scope, *extra], root, timeout=1800, check=False)
+        if result.returncode and "invalid choice" in result.stderr and "rollout-" in result.stderr:
+            fail("The installed Deployment Kit does not support dedicated local rollout; update the Project before retrying.")
+        try:
+            response = json.loads(result.stdout)
+        except ValueError:
+            fail(result.stderr.strip()[-1000:] or "The installed Deployment Kit did not return rollout evidence.")
+        if not isinstance(response, dict) or (result.returncode and not response.get("failedStep")):
+            fail("The installed Deployment Kit refused the dedicated local rollout.")
+        return response, result.returncode
+
+    def emit(result: dict) -> None:
+        print(json.dumps(result, indent=None if args.json else 2, sort_keys=True))
+
+    if args.status:
+        commit = git(root, "rev-parse", "HEAD")
+        dirty = bool(git(root, "status", "--porcelain"))
+        evidence, _ = invoke("rollout-status")
+        blockers = list(evidence.get("blockers") or [])
+        if dirty and "dirty-working-tree" not in blockers:
+            blockers.append("dirty-working-tree")
+        evidence.update(
+            sourceCommit=commit,
+            workingTreeClean=not dirty,
+            unbuiltImage=None,
+            blockers=blockers,
+        )
+        emit(evidence)
+        return 0
+    extra: list[str] = []
+    prefix = "rollout-stop" if args.stop else "rollout"
+    if not args.stop:
+        if git(root, "status", "--porcelain"):
+            fail("Deploy requires a clean Project checkout to identify the exact source commit.")
+        commit = git(root, "rev-parse", "HEAD")
+        if args.no_build:
+            if args.image:
+                if not re.fullmatch(r"sha256:[0-9a-f]{64}", args.image):
+                    fail("--no-build requires an exact previously built --image ID.")
+                image = args.image
+            else:
+                recorded = invoke("rollout-status")[0].get("appImage")
+                if not isinstance(recorded, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", recorded):
+                    fail("--no-build requires an exact supplied --image or recorded enrolled image ID.")
+                image = recorded
+        else:
+            if args.expected_state or args.image:
+                fail("Applying an already prepared subject requires --no-build and its exact image.")
+            declaration = declaration or local_rollout_declaration(root)
+            if declaration["appSlug"] != app_slug or declaration["environment"] != environment:
+                fail("The selected enrollment does not match the declared build scope.")
+            committed = json.loads(git(root, "show", f"{commit}:LOCAL_ROLLOUT.json"))
+            if committed != declaration:
+                fail("The rollout declaration changed; retry from a clean commit.")
+            print("Preparing one declared local build and temporary read-only jobs; no runtime or data changes.",
+                  file=sys.stderr, flush=True)
+            image = build_local_rollout_image(root, commit, declaration["build"])
+        extra = ["--image", image, "--source-commit", commit]
+    expected = args.expected_state
+    if args.prepare or expected is None:
+        evidence, _ = invoke(prefix + "-prepare", *extra)
+        if args.prepare:
+            emit(evidence)
+            return 0
+        if not sys.stdin.isatty():
+            fail("Noninteractive apply requires the expected state of a confirmed rollout.")
+        print(json.dumps(evidence, indent=2, sort_keys=True), file=sys.stderr)
+        if input("Type APPLY to confirm these exact effects: ").strip() != "APPLY":
+            fail("Local rollout was not authorized.")
+        expected = evidence.get("expectedState")
+    if not isinstance(expected, str) or not re.fullmatch(r"[0-9a-f]{64}", expected):
+        fail("Local rollout requires an exact confirmation digest.")
+    if not args.stop and (git(root, "rev-parse", "HEAD") != extra[-1] or git(root, "status", "--porcelain")):
+        fail("The Project source changed before apply; prepare and confirm again.")
+    result, code = invoke(prefix + "-apply", *extra, "--expected-state", expected)
+    emit(result)
+    return code
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1719,6 +8341,8 @@ def main(argv: list[str] | None = None) -> int:
         root = args.root.expanduser().resolve()
         if not root.is_dir():
             fail("Selected root directory does not exist")
+        if args.command == "deploy":
+            return deploy_local(root, args)
         if args.command == "setup":
             result = setup(root, apply=args.apply)
             if args.json:
@@ -1728,6 +8352,14 @@ def main(argv: list[str] | None = None) -> int:
                 print("setup " + result["modelRouting"]["mode"] + ": "
                       + ", ".join(item["name"] + "=" + item["status"] for item in entries))
             return 2 if result["status"] == "FAILED" else 0
+        if args.command == "usage":
+            report = _session_store_module(root).analyze_session_store(
+                root, load_registry(root), db_path=args.db, days=args.days,
+                all_workspaces=args.all_workspaces,
+            )
+            print(json.dumps(report, sort_keys=True) if args.json
+                  else _session_store_module(root).format_usage_report(report))
+            return 0
         if args.command == "preflight":
             result = preflight(root, args.id, args.spec)
             print(json.dumps(result, indent=2, sort_keys=True) if args.json else
@@ -1736,21 +8368,113 @@ def main(argv: list[str] | None = None) -> int:
                     or any(item["exitCode"] != 0 for item in result["baselineChecks"])):
                 return 2
             return 0
+        if args.command == "branch":
+            result = branch_work_item(root, args.id)
+            print(json.dumps(result, indent=2, sort_keys=True))
+            return 0
+        if args.command == "plan-status":
+            result = plan_status(root, args.id)
+            print(json.dumps(result, indent=2, sort_keys=True))
+            return 0
+        if args.command == "review-record":
+            result = run_review_record(root, args.id, record=args.record)
+            print(json.dumps(result, indent=2, sort_keys=True))
+            return 0
+        if args.command == "copilot-args":
+            diag_ctx = None
+            if args.diagnosis_json is not None:
+                try:
+                    parsed_diag = json.loads(args.diagnosis_json)
+                except json.JSONDecodeError as exc:
+                    raise ValueError("Invalid --diagnosis-json payload") from exc
+                if not isinstance(parsed_diag, dict):
+                    fail("--diagnosis-json must decode to a JSON object")
+                diag_ctx = parsed_diag
+            result = copilot_command_args(
+                root, args.role, args.id, digest_path=args.digest_path,
+                diagnosis_context=diag_ctx,
+                record_launch=args.record_launch,
+            )
+            print(json.dumps(result, indent=None if args.json else 2, sort_keys=True))
+            return 0
+        if args.command == "run-review":
+            if args.stream:
+                try:
+                    run_review_stream(root, args.id, emit=emit_stream_event)
+                    report = build_cockpit_delivery_report(
+                        root, work_item=args.id, emit=emit_stream_event,
+                    )
+                    emit_stream_event("result", report=report)
+                    return 2 if report["cockpitState"] == "BLOCKED" else 0
+                except (ValueError, OSError, KeyError, TypeError, subprocess.SubprocessError) as exc:
+                    emit_stream_event("error", diagnostic=str(exc))
+                    return 2
+            result = run_review_stream(root, args.id)
+            print(json.dumps(result, indent=2, sort_keys=True))
+            return 0
         if args.command == "ship":
             result = ship(
                 root, selector=args.id, title=args.title, base=args.base_sha,
                 allow_paths=args.allow_path, risk=args.risk,
-                reviewed_head=args.reviewed_head_sha, prepare_pr=args.prepare_pr,
+                reviewed_head=args.reviewed_head_sha,
                 close_issue=args.close_issue, dry_run=args.dry_run,
+                doc_impact=args.doc_impact,
             )
             print(json.dumps(result, indent=2, sort_keys=True))
             return 0
+        if args.command == "deliver":
+            if getattr(args, "cockpit_status", False) or getattr(args, "orchestrate", False):
+                return run_cockpit_delivery_stream(
+                    root,
+                    cockpit_status=args.cockpit_status,
+                    orchestrate=args.orchestrate,
+                    phase=args.phase,
+                    expected_subject=args.expected_subject,
+                    work_item=args.work_item,
+                    pr_number=args.pr,
+                    close_issue=args.close_issue,
+                    keep_issue_open=args.keep_issue_open,
+                    title=args.title,
+                )
+            try:
+                if not confirm_delivery_issue(root, args):
+                    print("PR preparation cancelled.", file=sys.stderr)
+                    return 1
+                extra_kw = {"work_item": args.work_item} if getattr(args, "work_item", None) is not None else {}
+                result = deliver(
+                    root, status=args.status, apply=args.apply,
+                    expected_state=args.expected_state,
+                    expected_head=args.expected_head,
+                    expected_base=args.expected_base,
+                    expected_pr_content=args.expected_pr_content,
+                    pr_number=args.pr,
+                    title=args.title, close_issue=args.close_issue,
+                    keep_issue_open=args.keep_issue_open,
+                    authorize_pr=args.authorize_pr_preparation,
+                    approve_merge=args.approve_merge,
+                    confirm_cleanup=args.confirm_cleanup,
+                    **extra_kw,
+                )
+            except (ValueError, OSError, KeyError, TypeError,
+                    subprocess.SubprocessError) as exc:
+                result = delivery_payload(
+                    "BLOCKED", error=str(exc),
+                    next_action="Resolve the reported input or evidence gap, then request fresh status.",
+                )
+            print(json.dumps(result, indent=2, sort_keys=True))
+            return 2 if result["state"] == "BLOCKED" or result["error"] else 0
         if args.command == "update-package":
             result = update_package(
                 root, version=args.version, tarball=args.tarball,
                 expected_integrity=args.expected_integrity, apply=args.apply,
             )
             print(json.dumps(result, indent=2, sort_keys=True))
+            return 0
+        if args.command == "sync-issues":
+            if args.overwrite and not args.apply:
+                fail("--overwrite requires --apply")
+            result = sync_issues(root, apply=args.apply, overwrite=args.overwrite)
+            print(json.dumps(result, indent=2 if args.json else None, sort_keys=True))
             return 0
         result = migrate_consumer(root, apply=args.apply)
         if args.apply:
@@ -1762,6 +8486,9 @@ def main(argv: list[str] | None = None) -> int:
             if not result["changes"]:
                 print("No migration changes required.")
         return 0
+    except (DocImpactError, ActiveBlockerError) as exc:
+        print(json.dumps(exc.payload, sort_keys=True))
+        return 2
     except (ValueError, OSError, KeyError, TypeError, sqlite3.Error,
             subprocess.SubprocessError) as exc:
         parser.exit(2, f"forge_cli refused: {exc}\n")

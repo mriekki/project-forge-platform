@@ -2,7 +2,7 @@
   "name": "project-forge-work-item-status",
   "displayName": "Project Forge",
   "description": "Native Project Forge Developer Console, work-item status and review-artifact helpers.",
-  "version": "0.8.0",
+  "version": "0.9.0",
   "publisher": "project-forge",
   "license": "UNLICENSED",
   "engines": {
@@ -19,7 +19,8 @@
   ],
   "activationEvents": [
     "workspaceContains:docs/work-items/*",
-    "workspaceContains:.project-forge/spec.md",
+    "workspaceContains:.project-forge/spec*.md",
+    "workspaceContains:.project-forge/blocker*.md",
     "onCommand:projectForge.openReviewArtifact",
     "onLanguageModelTool:projectForge_openReviewArtifact",
     "workspaceContains:.github/project-forge-workspace.json",
@@ -34,11 +35,14 @@
     "onCommand:projectForge.console.stop",
     "onCommand:projectForge.console.restart",
     "onCommand:projectForge.console.debug",
+    "onCommand:projectForge.console.deployLocal",
+    "onCommand:projectForge.console.stopLocal",
     "onCommand:projectForge.console.test",
     "onCommand:projectForge.console.status",
     "onCommand:projectForge.console.setup",
     "onCommand:projectForge.console.pullLatest",
     "onCommand:projectForge.console.gitStatus",
+    "onCommand:projectForge.console.platformRelease",
     "onCommand:projectForge.console.ciStatus",
     "onCommand:projectForge.console.backlog",
     "onCommand:projectForge.console.refresh",
@@ -49,21 +53,22 @@
     "onCommand:projectForge.console.configureGroups",
     "onCommand:projectForge.console.restoreGroups",
     "onCommand:projectForge.console.update",
-    "onCommand:projectForge.console.usageReport",
-    "onCommand:projectForge.console.usageSetup",
+    "onCommand:projectForge.console.usageFlags",
     "onCommand:projectForge.console.testAll",
     "onCommand:projectForge.console.testUnit",
     "onCommand:projectForge.console.testIntegration",
     "onCommand:projectForge.console.testBrowser",
     "onCommand:projectForge.console.testCoverage",
     "onCommand:projectForge.console.testAccessibility",
-    "onCommand:projectForge.console.usageInsights",
-    "onCommand:projectForge.console.usageWatchStart",
-    "onCommand:projectForge.console.usageWatchStop",
     "onCommand:projectForge.console.workflowCheatSheet",
-    "onCommand:projectForge.console.shipPr",
+    "onCommand:projectForge.console.deliver",
+    "onCommand:projectForge.console.copyReview",
     "onCommand:projectForge.console.openSpec",
-    "onCommand:projectForge.console.copyExec",
+    "onCommand:projectForge.console.copyImplementWorkItem",
+    "onCommand:projectForge.console.copyUnblock",
+    "onCommand:projectForge.console.runImplement",
+    "onCommand:projectForge.console.runReview",
+    "onCommand:projectForge.console.runUnblock",
     "onCommand:projectForge.copyPlanCommand"
   ],
   "main": "./extension.js",
@@ -113,8 +118,18 @@
       },
       {
         "command": "projectForge.console.debug",
-        "title": "Project Forge: Debug",
+        "title": "Project Forge: Preview / Debug (F5)",
         "icon": "$(debug-alt)"
+      },
+      {
+        "command": "projectForge.console.deployLocal",
+        "title": "Project Forge: Deploy Local",
+        "icon": "$(cloud-upload)"
+      },
+      {
+        "command": "projectForge.console.stopLocal",
+        "title": "Project Forge: Stop Local",
+        "icon": "$(debug-stop)"
       },
       {
         "command": "projectForge.console.test",
@@ -140,6 +155,11 @@
         "command": "projectForge.console.gitStatus",
         "title": "Project Forge: Git Status",
         "icon": "$(git-branch)"
+      },
+      {
+        "command": "projectForge.console.platformRelease",
+        "title": "Project Forge: Platform Release",
+        "icon": "$(package)"
       },
       {
         "command": "projectForge.console.ciStatus",
@@ -190,14 +210,9 @@
         "icon": "$(cloud-download)"
       },
       {
-        "command": "projectForge.console.usageReport",
-        "title": "Project Forge: Usage Report",
-        "icon": "$(graph)"
-      },
-      {
-        "command": "projectForge.console.usageSetup",
-        "title": "Project Forge: Usage Setup",
-        "icon": "$(gear)"
+        "command": "projectForge.console.usageFlags",
+        "title": "Project Forge: Usage & Cost Flags",
+        "icon": "$(warning)"
       },
       {
         "command": "projectForge.console.testAll",
@@ -230,29 +245,19 @@
         "icon": "$(accessibility)"
       },
       {
-        "command": "projectForge.console.usageInsights",
-        "title": "Project Forge: Usage Insights",
-        "icon": "$(graph)"
-      },
-      {
-        "command": "projectForge.console.usageWatchStart",
-        "title": "Project Forge: Start Usage Watch",
-        "icon": "$(graph)"
-      },
-      {
-        "command": "projectForge.console.usageWatchStop",
-        "title": "Project Forge: Stop Usage Watch",
-        "icon": "$(graph)"
-      },
-      {
         "command": "projectForge.console.workflowCheatSheet",
         "title": "Project Forge: Workflow Cheat Sheet",
         "icon": "$(book)"
       },
       {
-        "command": "projectForge.console.shipPr",
-        "title": "Project Forge: Ship PR",
-        "icon": "$(git-pull-request-create)"
+        "command": "projectForge.console.deliver",
+        "title": "Project Forge: Deliver",
+        "icon": "$(git-pull-request)"
+      },
+      {
+        "command": "projectForge.console.copyReview",
+        "title": "Project Forge: Copy Review Command",
+        "icon": "$(clippy)"
       },
       {
         "command": "projectForge.console.openSpec",
@@ -260,30 +265,61 @@
         "icon": "$(file)"
       },
       {
-        "command": "projectForge.console.copyExec",
-        "title": "Project Forge: Copy /exec Command",
+        "command": "projectForge.console.copyImplementWorkItem",
+        "title": "Project Forge: Copy /implement-work-item Command",
         "icon": "$(clippy)"
       },
       {
+        "command": "projectForge.console.copyUnblock",
+        "title": "Project Forge: Copy /unblock Command",
+        "icon": "$(clippy)"
+      },
+      {
+        "command": "projectForge.console.runImplement",
+        "title": "Project Forge: Run Implementation (Luna)",
+        "icon": "$(play)"
+      },
+      {
+        "command": "projectForge.console.runReview",
+        "title": "Project Forge: Run Independent Review (Terra)",
+        "icon": "$(eye)"
+      },
+      {
+        "command": "projectForge.console.runUnblock",
+        "title": "Project Forge: Run Unblock (Sol)",
+        "icon": "$(terminal)"
+      },
+      {
         "command": "projectForge.copyPlanCommand",
-        "title": "Project Forge: Copy /plan Command",
+        "title": "Project Forge: Copy /plan-work-item Command",
         "icon": "$(clippy)"
       }
     ],
+    "configuration": {
+      "title": "Project Forge Console",
+      "properties": {
+        "projectForge.console.autoOpenSpecs": {
+          "type": "boolean",
+          "default": true,
+          "scope": "resource",
+          "description": "Automatically preview new or changed ticket specs and blockers in trusted workspaces."
+        }
+      }
+    },
     "languageModelTools": [
       {
         "name": "projectForge_openReviewArtifact",
         "displayName": "Open Project Forge Review Artifact",
         "canBeReferencedInPrompt": true,
         "toolReferenceName": "projectForgeReviewArtifact",
-        "userDescription": "Open the primary review artifact at .project-forge/spec.md, or another exact workspace-contained review artifact, using a safe read-only preview.",
-        "modelDescription": "Use immediately before a Project Forge artifact-based human approval gate when the exact review artifact path is known. The primary review artifact is .project-forge/spec.md. Opens only that exact workspace-contained file safely read-only and returns structured presentation evidence. It never approves, edits, commits, or guesses an ambiguous target.",
+        "userDescription": "Open the primary ticket spec at .project-forge/spec-<slug>.md (or the legacy .project-forge/spec.md), or another exact workspace-contained review artifact, using a safe read-only preview.",
+        "modelDescription": "Use immediately before a Project Forge artifact-based human approval gate when the exact review artifact path is known. Ticket specs use .project-forge/spec-<slug>.md; .project-forge/spec.md is legacy. Opens only that exact workspace-contained file safely read-only and returns structured presentation evidence. It never approves, edits, commits, or guesses an ambiguous target.",
         "inputSchema": {
           "type": "object",
           "properties": {
             "path": {
               "type": "string",
-              "description": "Exact workspace-relative or absolute workspace-contained path of the primary review artifact (.project-forge/spec.md). Other exact contained review artifacts are supported; do not infer the path from editor focus."
+              "description": "Exact workspace-relative or absolute workspace-contained path of the ticket spec (.project-forge/spec-<slug>.md; legacy .project-forge/spec.md is supported). Other exact contained review artifacts are supported; do not infer the path from editor focus."
             }
           },
           "required": [

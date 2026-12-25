@@ -24,7 +24,7 @@ INSTALLER = "tools/project-forge-vscode/work-item-status/install.py"
 EXT = "tools/project-forge-vscode/work-item-status/extension/"
 EXT_FILES = ("package.json", "extension.js", "console.js", "console.svg", "README.md")
 USAGE = "tools/project-forge-copilot-usage/"
-USAGE_FILES = ("usage.py", "native.py", "reporting.py", "store.py", "billing.py")
+USAGE_FILES = ("usage.py", "native.py", "reporting.py", "store.py", "billing.py", "session_store.py")
 VERSION = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+")
 SHA = re.compile(r"[0-9a-f]{40}")
 HASH = re.compile(r"[0-9a-f]{64}")
@@ -195,7 +195,7 @@ def usage_status(root: Path, package: dict | None, identity: dict | None) -> dic
     if not exists(root, USAGE + "usage.py"):
         return action("OPTIONAL", "not-applicable", "No installed usage reporter")
     if identity is None or not identity.get("repo"):
-        return action("OPTIONAL", "unverified", "Exact Project identity unavailable; use Usage Setup explicitly")
+        return action("OPTIONAL", "unverified", "Exact Project identity unavailable; select it in the local Forge usage CLI")
     try:
         managed(root, (SELF, *(USAGE + name for name in USAGE_FILES)), package)
         result = python(root, USAGE + "usage.py", "project-status", "--repository", identity["repo"])
@@ -203,8 +203,8 @@ def usage_status(root: Path, package: dict | None, identity: dict | None) -> dic
         if state not in ("registered", "disabled", "declined", "deferred", "not-configured", "not-registered"):
             raise Refused("Unsupported usage state")
         offer = state in ("not-configured", "not-registered")
-        return action("OPTIONAL", state, "Offer explicit Usage Setup, Later or Skip" if offer else
-                      "Preserve local choice/configuration; Usage Setup remains discoverable",
+        return action("OPTIONAL", state, "Configure, defer or skip with the local Forge usage CLI" if offer else
+                      "Preserve local choice/configuration; manage reporting with the local Forge usage CLI",
                       offer=offer, nativeCollection="not-inspected")
     except (Refused, OSError, TypeError, ValueError):
         return action("OPTIONAL", "unverified", "Optional reporting status unavailable; no changes attempted", offer=False)

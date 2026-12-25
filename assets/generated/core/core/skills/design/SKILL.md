@@ -11,4 +11,4 @@ Clarify the desired outcome, users, constraints, existing conventions, and mater
 
 Ask focused questions only where a human decision changes scope or behavior. Separate reversible details from decisions that must be settled first.
 
-Do not edit files or treat this skill as implementation approval. End with a concise decision summary and unresolved questions for `/plan`.
+Do not edit files or treat this skill as implementation approval. End with a concise decision summary and unresolved questions for `/plan-work-item`.

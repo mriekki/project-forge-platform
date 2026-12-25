@@ -12,4 +12,4 @@ Clarify outcomes, constraints, and meaningful alternatives.
 Keep options tied to available evidence.
 Record accepted choices and constraints for planning.
 Do not write code or treat discussion as implementation approval.
-When choices are resolved, use `/plan` to define bounded work.
+When choices are resolved, use `/plan-work-item` to define bounded work.
