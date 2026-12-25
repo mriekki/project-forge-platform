@@ -195,6 +195,49 @@ test('diagnostics identify stage and HTTP status without leaking arbitrary excep
   assert.doesNotMatch(optionalPolicyHoldMessage(new Error('private path')), /private path/);
 });
 
+test('schema-3 bootstrap floor rules qualify routine releases without per-version tuple churn', () => {
+  const v3 = {
+    schemaVersion: 3,
+    qualifiedBootstrapProfiles: [
+      { bootstrapRevision: a, minPackageVersion: '4.36.3', maxPackageVersion: '4.36.4', profiles },
+      { bootstrapRevision: revision, minPackageVersion: '4.36.4', excludedPackageVersions: ['4.36.5'], profiles },
+    ],
+  };
+  assert.deepEqual(validateOptionalPolicy(descriptor('4.36.4'), v3).profiles, profiles);
+  assert.deepEqual(validateOptionalPolicy(descriptor('4.46.0'), v3, descriptor('4.45.0')).profiles, profiles);
+  assert.deepEqual(validateOptionalPolicy(descriptor('5.0.0'), v3, descriptor('4.46.0')).profiles, profiles);
+  assert.throws(() => validateOptionalPolicy(descriptor('4.36.5'), v3));
+  assert.throws(() => validateOptionalPolicy(descriptor('4.36.3'), v3));
+  assert.deepEqual(validateOptionalPolicy(descriptor('4.36.4', profiles, a), v3).profiles, profiles);
+  assert.throws(() => validateOptionalPolicy(descriptor('4.36.5', profiles, a), v3));
+  assert.throws(() => validateOptionalPolicy(descriptor('4.45.0'), v3, descriptor('4.46.0')));
+  for (const bad of [
+    { schemaVersion: 3, qualifiedBootstrapProfiles: [{ bootstrapRevision: revision, minPackageVersion: '4.36.4', profiles }, { bootstrapRevision: revision, minPackageVersion: '4.37.0', profiles }] },
+    { schemaVersion: 3, qualifiedBootstrapProfiles: [{ bootstrapRevision: revision, minPackageVersion: '4.37.0', maxPackageVersion: '4.36.4', profiles }] },
+    { schemaVersion: 3, qualifiedBootstrapProfiles: [{ bootstrapRevision: revision, minPackageVersion: '4.36.4', profiles: [] }] },
+    { schemaVersion: 3, qualifiedBootstrapProfiles: [{ bootstrapRevision: revision, minPackageVersion: '4.36.4', profiles, extra: true }] },
+  ]) {
+    assert.throws(() => validateOptionalPolicy(descriptor('4.46.0'), bad));
+  }
+});
+
+test('transient 503 retries and GitHub contents API raw fallback recover cleanly', async () => {
+  const apiUrl = 'https://api.github.com/repos/' + cp + '/contents/config/optional-generation-approvals.json?ref=' + a;
+  const { fn, calls } = fakeFetch([
+    url => response(url, 'unavailable', { status: 503 }),
+    ref(a),
+    url => response(url, 'unavailable', { status: 503 }),
+    url => response(url, 'unavailable', { status: 503 }),
+    url => response(url, policy()),
+    ref(a),
+  ]);
+  const proof = await verifyLiveOptionalPolicy(descriptor(), {
+    fetchImpl: fn, maxRetries: 1, retryDelayMs: 1, fallbackToApiContents: true,
+  });
+  assert.equal(proof.controlPlaneCommit, a);
+  assert.deepEqual(calls, [refUrl, refUrl, rawUrl(a), rawUrl(a), apiUrl, refUrl]);
+});
+
 test('required CI and existing alignment/health paths invoke the new gate; tests remain offline', async () => {
   const ci = await readFile(new URL('../.github/workflows/ci.yml', import.meta.url), 'utf8');
   const alignment = await readFile(new URL('../scripts/check-chatgpt-contract-alignment.mjs', import.meta.url), 'utf8');
