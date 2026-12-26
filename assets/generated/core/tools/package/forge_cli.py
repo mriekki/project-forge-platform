@@ -1529,6 +1529,9 @@ def review_verdict(issue_aligned: bool | None, findings) -> str:
 
 
 REVIEW_RETRACTION_ID = re.compile(r"retraction-[a-f0-9]{64}")
+REVIEW_OVERRIDE_ID = re.compile(r"override-[a-f0-9]{64}")
+DEFAULT_ACCEPT_RISK_REASON = "Owner accepted residual risk; remaining items deferred to backlog"
+ACCEPT_RISK_HANDSHAKE_SCHEMA = "project-forge-vscode-accept-risk-v1"
 
 
 def persist_review_retraction(root: Path, slug: str, audit: dict) -> None:
@@ -1541,6 +1544,23 @@ def persist_review_retraction(root: Path, slug: str, audit: dict) -> None:
     text = json.dumps(data, indent=2) + "\n"
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     descriptor, temporary = tempfile.mkstemp(prefix=".retraction-", dir=directory)
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8", newline="\n") as stream:
+            stream.write(text)
+        refuse_symlink_components(project_metadata.parent, path)
+        os.replace(temporary, path)
+    finally:
+        Path(temporary).unlink(missing_ok=True)
+
+
+def persist_review_override(root: Path, slug: str, audit_id: str, payload: dict) -> None:
+    project_metadata = receipt_directory(root).parent
+    directory = project_metadata / "review-overrides" / slug
+    path = directory / (audit_id + ".json")
+    refuse_symlink_components(project_metadata.parent, path)
+    text = json.dumps(payload, indent=2, sort_keys=True) + "\n"
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    descriptor, temporary = tempfile.mkstemp(prefix=".override-", dir=directory)
     try:
         with os.fdopen(descriptor, "w", encoding="utf-8", newline="\n") as stream:
             stream.write(text)
@@ -1579,9 +1599,11 @@ def review_record(root: Path, selector: str, submission: dict | None = None) -> 
         previous = json.loads(original[len(prefix):-len(suffix)])
         has_branch = "branch" in previous if isinstance(previous, dict) else False
         has_base = "base" in previous if isinstance(previous, dict) else False
+        owner_head = previous.get("ownerAcceptedHead") if isinstance(previous, dict) else None
         if (not isinstance(previous, dict)
-                or set(previous) - {"branch", "base"} != {"pass", "head", "verdict", "issueAligned", "findings"}
+                or set(previous) - {"branch", "base", "ownerAcceptedHead"} != {"pass", "head", "verdict", "issueAligned", "findings"}
                 or has_branch != has_base
+                or (owner_head is not None and (not isinstance(owner_head, str) or owner_head != previous.get("head")))
                 or (has_branch and (
                     not isinstance(previous["branch"], str)
                     or not previous["branch"].startswith("work/")
@@ -1623,12 +1645,13 @@ def review_record(root: Path, selector: str, submission: dict | None = None) -> 
             or submission["head"] not in allowed_review_heads()):
         fail("Review submission must describe the exact current HEAD or matching ticket branch tip")
     findings = review_findings(submission["findings"])
-    if any(REVIEW_RETRACTION_ID.fullmatch(key) for key in findings):
-        fail("Review retraction audit IDs are reserved")
+    if any(REVIEW_RETRACTION_ID.fullmatch(key) or REVIEW_OVERRIDE_ID.fullmatch(key) for key in findings):
+        fail("Review retraction and override audit IDs are reserved")
     previous_findings = previous.get("findings", [])
     retained = {
         item["id"]: item for item in previous_findings
-        if item["severity"] == "OBSERVATION" and REVIEW_RETRACTION_ID.fullmatch(item["id"])
+        if item["severity"] == "OBSERVATION"
+        and (REVIEW_RETRACTION_ID.fullmatch(item["id"]) or REVIEW_OVERRIDE_ID.fullmatch(item["id"]))
     }
     unresolved = {item["id"]: item for item in previous_findings
                   if item["severity"] in {"BLOCKING", "EVIDENCE GAP"}}
@@ -1758,6 +1781,213 @@ def run_review_record(root: Path, selector: str, *, record: bool) -> dict:
         if not isinstance(submission, dict):
             fail("Review submission must be a JSON object")
     return review_record(root, selector, submission)
+
+
+def accept_review_risk(
+    root: Path, selector: str, *, expected_head: str,
+    confirmation: str, reason: str = "", via: str = "tty",
+) -> dict:
+    if confirmation != "ACCEPT RISK":
+        fail("Exact case-sensitive 'ACCEPT RISK' confirmation is required")
+    if via not in {"tty", "vscode-cockpit"}:
+        fail("Unsupported risk-acceptance channel")
+    slug = spec_slug(selector)
+    receipt = load_receipt(root, slug)
+    if receipt is None:
+        fail(f"No active local delivery receipt for work item {slug}")
+    if receipt.get("risk") != "elevated":
+        fail(f"Work item {slug} is {receipt.get('risk')}; accept-risk applies only to ELEVATED deliveries")
+    head = str(receipt["head"])
+    if not SHA_RE.fullmatch(expected_head) or expected_head != head:
+        fail("Expected HEAD does not match the active delivery receipt; refresh status")
+    if local_branch_sha(root, receipt["branch"]) != head:
+        fail(f"Branch {receipt['branch']} moved from receipt HEAD; re-run ship before accepting risk")
+    relative = f".project-forge/review-{slug}.md"
+    path = root / relative
+    prefix = f"# Review: {slug}\n\n```json\n"
+    suffix = "\n```\n"
+    refuse_symlink_components(root, path)
+    ignored = run(["git", "check-ignore", "-q", "--", relative], root, check=False)
+    if ignored.returncode != 0:
+        fail("Review record must be ignored and untracked before recording Owner risk acceptance")
+    original = path.read_text(encoding="utf-8") if path.exists() else None
+    previous = review_record(root, slug) if original is not None else {"pass": 0, "findings": []}
+    clean_reason = sanitize_failure_text(reason, max_lines=1, max_chars=240).strip() or DEFAULT_ACCEPT_RISK_REASON
+    overridden: list[dict] = []
+    updated_findings: list[dict] = []
+    for item in previous.get("findings", []):
+        if item["severity"] in {"BLOCKING", "EVIDENCE GAP"}:
+            overridden.append({**item, "reviewedHead": previous.get("head")})
+            ev = json.dumps(
+                {"head": head, "reviewedHead": previous.get("head"), "originalFinding": item, "via": via},
+                sort_keys=True,
+            )
+            obs_id = "override-" + sha256((ev + "\n" + clean_reason).encode("utf-8"))
+            updated_findings.append({
+                "id": obs_id,
+                "severity": "OBSERVATION",
+                "category": item["category"],
+                "path": item["path"],
+                "evidence": ev,
+                "remedy": clean_reason,
+            })
+        elif item["severity"] in {"OBSERVATION", "NON-BLOCKING"}:
+            updated_findings.append(item)
+    if not overridden:
+        ev = json.dumps(
+            {"head": head, "priorPass": previous.get("pass", 0), "via": via},
+            sort_keys=True,
+        )
+        obs_id = "override-" + sha256((ev + "\n" + clean_reason).encode("utf-8"))
+        if not any(f["id"] == obs_id for f in updated_findings):
+            updated_findings.append({
+                "id": obs_id,
+                "severity": "OBSERVATION",
+                "category": "other",
+                "path": receipt.get("spec", {}).get("path") if isinstance(receipt.get("spec"), dict) else relative,
+                "evidence": ev,
+                "remedy": clean_reason,
+            })
+    audit_payload = {
+        "schemaVersion": 1,
+        "workItem": slug,
+        "branch": receipt["branch"],
+        "base": receipt["base"],
+        "head": head,
+        "via": via,
+        "reason": clean_reason,
+        "priorPass": previous.get("pass", 0),
+        "overriddenFindings": overridden,
+        "recordedAt": datetime.now(timezone.utc).isoformat(),
+    }
+    audit_id = "override-" + sha256(json.dumps(audit_payload, sort_keys=True).encode("utf-8"))
+    record = {
+        "pass": int(previous.get("pass", 0)) + 1,
+        "head": head,
+        "branch": receipt["branch"],
+        "base": receipt["base"],
+        "ownerAcceptedHead": head,
+        "verdict": "READY",
+        "issueAligned": True,
+        "findings": updated_findings,
+    }
+    text = prefix + json.dumps(record, indent=2) + suffix
+    if len(text.encode("utf-8")) > REVIEW_RECORD_LIMIT:
+        fail("Review record is too large")
+    path.parent.mkdir(mode=0o700, exist_ok=True)
+    descriptor, temporary = tempfile.mkstemp(prefix=".review-", dir=path.parent)
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8", newline="\n") as stream:
+            stream.write(text)
+        refuse_symlink_components(root, path)
+        current_raw = path.read_text(encoding="utf-8") if path.exists() else None
+        if current_raw != original or local_branch_sha(root, receipt["branch"]) != head:
+            fail("Review record or branch HEAD moved; reload status before accepting risk")
+        persist_review_override(root, slug, audit_id, audit_payload)
+        os.replace(temporary, path)
+    finally:
+        Path(temporary).unlink(missing_ok=True)
+    return {"path": relative, "ignored": True, "auditId": audit_id, **record}
+
+
+def _open_controlling_tty():
+    if not sys.stdin.isatty():
+        fail("Interactive terminal required; AI sessions cannot invoke accept-risk")
+    if os.name == "posix":
+        try:
+            tty_stream = open("/dev/tty", "r+", encoding="utf-8")
+        except OSError as exc:
+            raise ValueError("Interactive terminal required; AI sessions cannot invoke accept-risk") from exc
+        if not os.isatty(tty_stream.fileno()):
+            tty_stream.close()
+            fail("Interactive terminal required; AI sessions cannot invoke accept-risk")
+        return tty_stream, True
+    if not sys.stderr.isatty():
+        fail("Interactive terminal required; AI sessions cannot invoke accept-risk")
+    return None, False
+
+
+def run_interactive_accept_risk(root: Path, selector: str) -> dict:
+    tty_stream, owns_tty = _open_controlling_tty()
+    try:
+        slug = spec_slug(selector)
+        receipt = load_receipt(root, slug)
+        if receipt is None:
+            fail(f"No active local delivery receipt for work item {slug}")
+        if receipt.get("risk") != "elevated":
+            fail(f"Work item {slug} is {receipt.get('risk')}; accept-risk applies only to ELEVATED deliveries")
+        head = str(receipt["head"])
+        relative = f".project-forge/review-{slug}.md"
+        rec = review_record(root, slug) if (root / relative).exists() else {"pass": 0, "findings": []}
+        rec_head = rec.get("head")
+        blockers = [
+            f"{item['id']}@{str(rec_head)[:12]}" if rec_head and rec_head != head else item["id"]
+            for item in rec.get("findings", [])
+            if item["severity"] in {"BLOCKING", "EVIDENCE GAP"}
+        ]
+        summary = (
+            f"Work item: {slug} ({receipt['branch']})\n"
+            f"Exact HEAD: {head}\n"
+            f"Review pass: {rec.get('pass', 0)} | Unresolved blockers: {', '.join(blockers) if blockers else 'none (unreviewed ELEVATED HEAD)'}\n"
+        )
+        prompt_confirm = f"Type ACCEPT RISK to override review blockers at {head[:12]}: "
+        prompt_reason = f"Optional reason [{DEFAULT_ACCEPT_RISK_REASON}]: "
+        if tty_stream is not None:
+            tty_stream.write(summary)
+            tty_stream.write(prompt_confirm)
+            tty_stream.flush()
+            typed = tty_stream.readline()
+            if not typed:
+                fail("Owner risk acceptance cancelled")
+            if typed.rstrip("\r\n") != "ACCEPT RISK":
+                fail("Owner risk acceptance cancelled: exact case-sensitive 'ACCEPT RISK' required")
+            tty_stream.write(prompt_reason)
+            tty_stream.flush()
+            note = tty_stream.readline().rstrip("\r\n")
+        else:
+            print(summary, end="", file=sys.stderr, flush=True)
+            typed = input(prompt_confirm)
+            if typed != "ACCEPT RISK":
+                fail("Owner risk acceptance cancelled: exact case-sensitive 'ACCEPT RISK' required")
+            note = input(prompt_reason)
+        return accept_review_risk(
+            root, slug, expected_head=head, confirmation="ACCEPT RISK",
+            reason=note, via="tty",
+        )
+    finally:
+        if owns_tty and tty_stream is not None:
+            tty_stream.close()
+
+
+def _consume_accept_risk_handshake(
+    handshake_path: Path, *, expected_subject: str, expected_head: str,
+) -> tuple[str, str]:
+    if handshake_path.is_symlink() or not handshake_path.is_file():
+        fail("Valid one-time UI confirmation handshake file is required")
+    temp_root = Path(tempfile.gettempdir()).resolve()
+    resolved = handshake_path.resolve()
+    if not resolved.is_relative_to(temp_root):
+        fail("Handshake file must reside in the system temporary directory")
+    if os.name == "posix":
+        mode = stat.S_IMODE(resolved.lstat().st_mode)
+        if mode & 0o077:
+            resolved.unlink(missing_ok=True)
+            fail("Handshake file permissions must be owner-only (0600)")
+    try:
+        raw = resolved.read_bytes()
+    finally:
+        resolved.unlink(missing_ok=True)
+    if len(raw) > 4096:
+        fail("Handshake payload is too large")
+    payload = json.loads(raw.decode("utf-8"))
+    if (not isinstance(payload, dict)
+            or payload.get("schema") != ACCEPT_RISK_HANDSHAKE_SCHEMA
+            or payload.get("subject") != expected_subject
+            or payload.get("head") != expected_head
+            or payload.get("confirmation") != "ACCEPT RISK"
+            or not isinstance(payload.get("reason", ""), str)):
+        fail("Invalid or stale UI risk-acceptance handshake")
+    return "ACCEPT RISK", payload.get("reason", "")
 
 
 def receipt_path(root: Path, slug: str) -> Path:
@@ -1915,6 +2145,7 @@ WORKER_DENY_TOOLS = (
     "shell(git push)", "shell(gh pr)", "shell(gh workflow)", "shell(npm publish)",
 )
 REVIEW_DENY_TOOLS = ("write", *WORKER_DENY_TOOLS)
+REVIEW_PROMPT_FLAGS = ("--allow-all-tools", "--allow-all-paths")
 DIAGNOSE_RELEASE_DENY_TOOLS = (*REVIEW_DENY_TOOLS, "read", "shell", "url", "memory")
 DIAGNOSE_RELEASE_FLAGS = (
     "--no-custom-instructions",
@@ -2403,7 +2634,7 @@ def is_carry_forward_doc_or_test_path(path: str) -> bool:
 
 def is_carry_forward_ready(root: Path, rec: dict, receipt: dict) -> bool:
     try:
-        if rec.get("verdict") != "READY" or not (root / ".git").exists():
+        if rec.get("verdict") != "READY" or rec.get("ownerAcceptedHead") or not (root / ".git").exists():
             return False
         review_head = rec.get("head")
         receipt_head = receipt.get("head")
@@ -2489,7 +2720,10 @@ def receipt_review_state(root: Path, receipt: dict) -> dict:
         "ready": ready,
         "path": relative,
     }
-    if carried_forward and isinstance(head, str):
+    if head_match and isinstance(rec.get("ownerAcceptedHead"), str):
+        state["ownerAcceptedHead"] = rec["ownerAcceptedHead"]
+        state["summary"] = f"READY (owner override at {head[:12]})"
+    elif carried_forward and isinstance(head, str):
         state["carriedFromHead"] = head
         state["summary"] = (
             f"READY (carried forward from {head[:12]} across docs/test-only delta)"
@@ -2668,6 +2902,8 @@ def clear_completed_ticket_artifacts(root: Path, slug: str) -> None:
         if path.exists() and not path.is_file():
             fail(f"Completed ticket failure digest must be a regular file: {path.name}")
 
+    # Note: project_metadata / "review-overrides" / slug is intentionally retained
+    # across delivery finalization as a durable local Owner override audit trail.
     for path in untracked + retraction_files:
         path.unlink(missing_ok=True)
     if retractions.is_dir():
@@ -2912,7 +3148,11 @@ def copilot_command_args(
         else REVIEW_DENY_TOOLS if mode == "prompt"
         else WORKER_DENY_TOOLS
     )
-    extra_flags = DIAGNOSE_RELEASE_FLAGS if role == "diagnose-release" else ()
+    extra_flags = (
+        DIAGNOSE_RELEASE_FLAGS if role == "diagnose-release"
+        else REVIEW_PROMPT_FLAGS if role == "review"
+        else ()
+    )
     flag = "-p" if mode == "prompt" else "-i"
     args = [
         "--session-id", session_id,
@@ -3734,6 +3974,7 @@ DELIVERY_STATES = (
 ORCHESTRATE_PHASES = (
     "prepare-pr", "push-pr", "watch-ci", "rerun-ci",
     "merge-and-cleanup", "merge-only", "cleanup", "cleanup-merged", "rebase",
+    "accept-risk",
 )
 PR_VIEW_FIELDS = (
     "number,url,state,isCrossRepository,baseRefName,baseRefOid,headRefName,"
@@ -6218,17 +6459,13 @@ def build_cockpit_delivery_report(
     elif state == "AWAITING_REVIEW":
         if review and review.get("verdict") == "CHANGES REQUIRED" and review.get("currentHeadMatch"):
             headline = f"Review requested changes for {label}"
-            detail = f"Address blocking findings in {review['path']} and re-run ship."
+            detail = f"Address blocking findings in {review['path']} and re-run ship, or accept residual risk as Owner."
             action = (
                 {"id": "copilot-fix-review", "label": f"⚡ Address Review Findings ({models['fast_exec']})"}
                 if copilot_info["available"] else
                 {"id": "copy-fix-review", "label": "Copy Review-Fix Prompt"}
             )
-            secondary_action = (
-                {"id": "run-review", "label": f"Re-run Review ({models['review']})"}
-                if copilot_info["available"] else
-                {"id": "copy-review", "label": f'Copy "/review-work-item {selected_slug}"'}
-            )
+            secondary_action = {"id": "accept-risk", "label": "Accept Risk (Owner Override)"}
         else:
             headline = f"Awaiting independent review for {label} (ELEVATED)"
             detail = (
@@ -6237,9 +6474,10 @@ def build_cockpit_delivery_report(
             )
             if copilot_info["available"]:
                 action = {"id": "run-review", "label": f"Run Independent Review ({models['review']})"}
-                secondary_action = {"id": "copy-review", "label": f'Copy "/review-work-item {selected_slug}"'}
             else:
                 action = {"id": "copy-review", "label": f'Copy "/review-work-item {selected_slug}"'}
+            if subject:
+                secondary_action = {"id": "accept-risk", "label": "Accept Risk (Owner Override)"}
     elif state == "NEEDS_REBASE":
         headline = f"origin/main advanced — Sync {subject['branch']} before {'merging' if pr_num else 'opening PR'}"
         detail = (
@@ -6336,8 +6574,8 @@ def orchestrate_delivery(
     root: Path, *, phase: str, expected_subject: str,
     work_item: str | None = None, pr_number: int | None = None,
     close_issue: int | None = None, keep_issue_open: int | None = None,
-    title: str | None = None, source: bool = False,
-    source_validator=None, emit=None,
+    title: str | None = None, handshake_file: Path | None = None,
+    source: bool = False, source_validator=None, emit=None,
     poll_interval: float = 8.0, timeout_seconds: float = 2700.0,
 ) -> dict:
     if phase not in ORCHESTRATE_PHASES:
@@ -6396,6 +6634,25 @@ def orchestrate_delivery(
     if receipt is None:
         fail(f"Receipt for {slug} is no longer present")
     cur_pr_num = subject["pr"]["number"] if subject.get("pr") else pr_number
+
+    if phase == "accept-risk":
+        if before["cockpitState"] != "AWAITING_REVIEW":
+            fail("Risk acceptance applies only while awaiting review")
+        if handshake_file is None:
+            fail("UI confirmation handshake file is required for accept-risk orchestration")
+        confirmation, reason = _consume_accept_risk_handshake(
+            Path(handshake_file), expected_subject=expected_subject, expected_head=receipt["head"],
+        )
+        if emit:
+            emit("progress", phase="accept_risk")
+            emit("substep", message=f"Recording Owner risk acceptance at {receipt['head'][:12]}…")
+        accept_review_risk(
+            root, slug, expected_head=receipt["head"],
+            confirmation=confirmation, reason=reason, via="vscode-cockpit",
+        )
+        return build_cockpit_delivery_report(
+            root, work_item=slug, pr_number=cur_pr_num, source=source, emit=emit,
+        )
 
     if phase == "rebase":
         if before["cockpitState"] != "NEEDS_REBASE":
@@ -6561,7 +6818,8 @@ def run_cockpit_delivery_stream(
     phase: str | None = None, expected_subject: str | None = None,
     work_item: str | None = None, pr_number: int | None = None,
     close_issue: int | None = None, keep_issue_open: int | None = None,
-    title: str | None = None, source: bool = False, source_validator=None,
+    title: str | None = None, handshake_file: Path | None = None,
+    source: bool = False, source_validator=None,
 ) -> int:
     try:
         if cockpit_status:
@@ -6576,7 +6834,8 @@ def run_cockpit_delivery_stream(
                 root, phase=phase, expected_subject=expected_subject,
                 work_item=work_item, pr_number=pr_number,
                 close_issue=close_issue, keep_issue_open=keep_issue_open,
-                title=title, source=source, source_validator=source_validator,
+                title=title, handshake_file=handshake_file,
+                source=source, source_validator=source_validator,
                 emit=emit_stream_event,
             )
         else:
@@ -6868,6 +7127,44 @@ def rollback_package_apply(root: Path, before: set[str]) -> None:
         fail("Package rollback left repository changes")
 
 
+def incoming_workflow_rules(package_root: Path) -> str | None:
+    def package_file(relative: str) -> Path:
+        relative = safe_relative(relative)
+        path = package_root / relative
+        refuse_symlink_components(package_root, path)
+        if not path.is_file():
+            fail("Verified package is missing workflow asset: " + relative)
+        return path
+
+    components = json.loads(package_file("assets/components.json").read_text(encoding="utf-8"))
+    core = components["components"]["core"]
+    descriptor = json.loads(package_file(core["descriptor"]).read_text(encoding="utf-8"))
+    matches = [
+        item["source"] for item in descriptor["mappings"]
+        if item.get("destination") == ".github/instructions/project-forge-workflow.instructions.md"
+    ]
+    if len(matches) != 1:
+        fail("Verified package must map exactly one workflow instruction")
+    source = package_file(safe_relative(core["sourceRoot"]) + "/" + safe_relative(matches[0]))
+    text = source.read_text(encoding="utf-8")
+    start = "<!-- project-forge:workflow-rules:start -->"
+    end = "<!-- project-forge:workflow-rules:end -->"
+    policy_format = descriptor.get("workflowPolicyFormat")
+    if policy_format is None and start not in text and end not in text:
+        return None
+    if type(policy_format) is not int or policy_format != 1:
+        fail("Verified package contains unsupported workflow policy format")
+    if text.count(start) != 1 or text.count(end) != 1 or text.index(start) >= text.index(end):
+        fail("Verified package contains invalid workflow policy markers")
+    rules = text[text.index(start):text.index(end) + len(end)]
+    required = ("Constitution #1/#2/#6", "## Ticket Coverage", "Permanent Docs Impact:",
+                "60 lines", "LIGHT", "STANDARD", "ELEVATED", "preflight", "branch",
+                "ship", "deliver", "/review-work-item", "$review-work-item", "Default Off")
+    if any(token not in rules for token in required):
+        fail("Verified package contains invalid workflow policy content")
+    return rules
+
+
 def update_package(root: Path, *, version: str | None = None,
                    tarball: Path | None = None,
                    expected_integrity: str | None = None,
@@ -6950,23 +7247,33 @@ def update_package(root: Path, *, version: str | None = None,
         cli = holder / "node_modules/@mriekki/project-forge/bin/project-forge.mjs"
         if not cli.is_file() or cli.is_symlink():
             fail("Verified archive is missing the package CLI")
+        rules = incoming_workflow_rules(cli.parent.parent)
+        legacy_workflow = rules is None
+        workflow_rules = LEGACY_WORKFLOW_RULES if legacy_workflow else rules
         command = [node, str(cli), "update", "--root", str(root)]
         if not apply:
             operation = run(command, root, timeout=900, check=False)
             if operation.returncode:
                 fail("Package update command failed: " + (operation.stdout + operation.stderr)[-2000:])
             planned_instructions = sorted(
-                unmanaged_instruction_updates(root, create_agents_if_missing=False)
+                unmanaged_instruction_updates(
+                    root, create_agents_if_missing=False, workflow_rules=workflow_rules,
+                    legacy_workflow=legacy_workflow,
+                )
             )
             planned_archive = archive_legacy_root_spec(root, apply=False)
             return {
                 "status": "PREVIEW", "version": version, "integrity": observed,
                 "outputTail": (operation.stdout + operation.stderr).strip()[-2000:],
                 "unmanagedUpdates": planned_instructions,
+                "workflowProjection": "verified" if rules is not None else "legacy-predecessor",
                 "archivedLegacySpec": planned_archive,
                 "writes": False,
             }
-        unmanaged_instruction_updates(root, create_agents_if_missing=False)
+        instruction_updates = unmanaged_instruction_updates(
+            root, create_agents_if_missing=False, workflow_rules=workflow_rules,
+            legacy_workflow=legacy_workflow,
+        )
         archive_legacy_root_spec(root, apply=False)
         before = tracked_path_set(root)
         command.append("--apply")
@@ -6975,14 +7282,11 @@ def update_package(root: Path, *, version: str | None = None,
             if operation.returncode:
                 fail("Package update command failed: " + (operation.stdout + operation.stderr)[-2000:])
             write_bootstrap_integrity(root, version, observed)
-            instruction_updates = unmanaged_instruction_updates(
-                root, create_agents_if_missing=False,
-            )
             for relative, (_, updated_text) in sorted(instruction_updates.items()):
                 target_path = root / relative
                 refuse_symlinks(target_path)
                 target_path.parent.mkdir(parents=True, exist_ok=True)
-                target_path.write_text(updated_text, encoding="utf-8")
+                target_path.write_bytes(updated_text.encode("utf-8"))
             check_path = root / "tools/project-forge-package/check-managed-baselines.py"
             if check_path.is_file():
                 check_result = run(
@@ -7003,20 +7307,38 @@ def update_package(root: Path, *, version: str | None = None,
             "status": "APPLIED", "version": version, "integrity": observed,
             "outputTail": (operation.stdout + operation.stderr).strip()[-2000:],
             "unmanagedUpdates": sorted(instruction_updates),
+            "workflowProjection": "verified" if rules is not None else "legacy-predecessor",
             "archivedLegacySpec": archived_spec,
             "writes": True,
         }
 
 
+LEGACY_WORKFLOW_RULES = """<!-- project-forge:workflow-rules:start -->
+Before any work, read and follow the same rules as Copilot in `.github/instructions/project-forge-workflow.instructions.md`.
+For `src/`, `web/`, or `tests/`, follow applicable `.github/instructions/{backend,frontend,tests}.instructions.md`.
+<!-- project-forge:workflow-rules:end -->"""
+
+LEGACY_COPILOT_INSTRUCTIONS = """# Copilot Instructions
+
+Follow `AGENTS.md` and the installed package's workflow rules in `.github/instructions/project-forge-workflow.instructions.md`.
+"""
+
 WORKFLOW_V2 = """# Project Instructions
 
 ## Workflow v2
-Constitution #1/#2/#6: one-owner home default; smallest conventional solution; no OS/process/lock ceremony for disposable or localhost DX without concrete risk.
-Run `python3 tools/project-forge-core/forge_cli.py preflight [<ID>]` before bounded work and `branch <ID>` for `work/<slug>`.
-Use `/design`, `/plan-work-item <ID>` (`.project-forge/spec-<slug>.md`, max 120 lines), `/implement-work-item [<ID>]`, `/unblock [<ID>]`, `/review-work-item [<ID>]` (`ELEVATED` or requested), and `/learn`.
-Keep ordinary feature work focused on its Issue or brief and named code; do not inspect `docs/project-forge/*.md`.
-Run the declared test command, use `forge_cli.py ship` for scoped local commits/receipts, and use `forge_cli.py deliver` for separate PR and merge gates.
-F5 `dev-loopback` is the fast local path; `:18443` is the shared HTTPS path.
+<!-- project-forge:workflow-rules:start -->
+Constitution #1/#2/#6: one-owner home default; smallest conventional solution; no OS/process/lock ceremony for disposable/localhost DX without concrete risk.
+
+Use configured work-item authority and repository-owned commands. Run `forge_cli.py preflight [<ID>]` and `branch <ID>` before bounded work.
+Ordinary features do not read `docs/project-forge/*.md`. Tests use isolated data; preserve `CORE_BASELINE.json` and `PROJECT_FORGE_BASELINE.json`.
+Use `/design` or `$design`, `/plan-work-item` or `$plan-work-item`, `/implement-work-item` or `$implement-work-item`, `/unblock` or `$unblock`, `/review-work-item` or `$review-work-item`, and `/learn` or `$learn`.
+Plans use `.project-forge/spec-<slug>.md` (60 lines max), `## Ticket Coverage` and `Permanent Docs Impact:`. Cover the full ticket or obtain explicit partial-slice consent. Stop for **Approve Spec**; implementation requires genuine approval. Do not automatically create a background chat.
+**LIGHT / STANDARD:** focused or structured self-review; scoped preparation and green CI. **ELEVATED:** explicit plan approval, a fresh-context `/review-work-item`, and meaningful pre-PR acceptance.
+Use `forge_cli.py ship` for scoped local validation and commit, then `deliver --status` and one explicitly approved transition at a time.
+Every merge requires explicit approval of the exact PR head and current base. Merge never authorizes release, publication, Production deployment, or destructive work.
+`/retro` is optional and Default Off. Suggest only after explicit Developer opt-in; before analysis offer **Run retro / Defer until delivery completes / Skip**. Consent to analyze is not approval to write.
+Keep context narrow; use RTK if present and recover raw evidence when needed. For `src/`, `web/`, or `tests/`, follow applicable existing `.github/instructions/{backend,frontend,tests}.instructions.md`.
+<!-- project-forge:workflow-rules:end -->
 
 ## Project stack and commands
 """
@@ -7027,7 +7349,7 @@ Follow `AGENTS.md` and `WORKFLOW.md`.
 
 - Load only the active GitHub Issue, `brief.md`, or enabler `README.md` and named code; skip `docs/project-forge/*.md` during ordinary feature work.
 - Run `python3 tools/project-forge-core/forge_cli.py preflight [<ID>]` and `branch <ID>` before bounded work.
-- Use Workflow v2 skills (`/design`, `/plan-work-item`, `/implement-work-item`, `/unblock`, `/review-work-item`, `/learn`) with `.project-forge/spec-<slug>.md` (max 120 lines).
+- Use Workflow v2 skills (`/design`, `/plan-work-item`, `/implement-work-item`, `/unblock`, `/review-work-item`, `/learn`) with `.project-forge/spec-<slug>.md` (max 60 lines; the compatibility guard remains 120 lines).
 - Use `forge_cli.py ship` for scoped local commits and `forge_cli.py deliver` for separate PR and merge gates; use scoped `.github/instructions/*` files rather than global prose.
 - Never silently slice scope, switch models mid-session, merge, deploy, or run destructive Git actions without the human gate.
 """
@@ -7046,7 +7368,7 @@ def has_retired_workflow_tokens(text: str) -> bool:
 
 _MANAGED_INSTRUCTION_LINES = frozenset(
     line.strip()
-    for block in (WORKFLOW_V2, COPILOT_INSTRUCTIONS_V2)
+    for block in (WORKFLOW_V2, COPILOT_INSTRUCTIONS_V2, LEGACY_WORKFLOW_RULES, LEGACY_COPILOT_INSTRUCTIONS)
     for line in block.splitlines()
     if line.strip()
 )
@@ -7185,43 +7507,65 @@ def word_count(text: str) -> int:
     return len(re.findall(r"\b[\w'-]+\b", text))
 
 
-def migrate_agents(path: Path) -> str:
+def migrate_agents(path: Path, *, workflow_rules: str | None = None) -> str:
     refuse_symlinks(path)
-    previous = path.read_text(encoding="utf-8") if path.is_file() else ""
-    preserved = preserved_project_lines(previous)
-    result = WORKFLOW_V2 + ("\n".join(preserved) + "\n" if preserved else "_Declare the local stack and test command here._\n")
+    previous = path.read_bytes().decode("utf-8") if path.is_file() else ""
+    rules = workflow_rules if workflow_rules is not None else WORKFLOW_V2.split(
+        "## Workflow v2\n", 1
+    )[1].split("\n\n## Project stack and commands", 1)[0]
+    start = "<!-- project-forge:workflow-rules:start -->"
+    end = "<!-- project-forge:workflow-rules:end -->"
+    newline = "\r\n" if "\r\n" in previous else "\n"
+    rendered = rules.replace("\n", newline)
+    if start in previous or end in previous:
+        if previous.count(start) != 1 or previous.count(end) != 1 or previous.index(start) >= previous.index(end):
+            fail("AGENTS.md contains invalid workflow policy markers")
+        result = previous[:previous.index(start)] + rendered + previous[previous.index(end) + len(end):]
+    elif re.search(r"(?m)^## Workflow v2\r?$", previous) and re.search(
+        r"(?m)^## Project stack and commands\r?$", previous
+    ):
+        workflow = re.search(r"(?m)^## Workflow v2\r?\n", previous)
+        stack = re.search(r"(?m)^## Project stack and commands\r?$", previous)
+        if workflow is None or stack is None or workflow.end() > stack.start():
+            fail("AGENTS.md contains invalid workflow sections")
+        result = previous[:workflow.end()] + rendered + newline + newline + previous[stack.start():]
+    else:
+        preserved = preserved_project_lines(previous)
+        header = "# Project Instructions\n\n## Workflow v2\n" + rules + "\n\n## Project stack and commands\n"
+        result = header + ("\n".join(preserved) + "\n" if preserved else "_Declare the local stack and test command here._\n")
     if word_count(result) > 300:
         fail("Aligned AGENTS.md would exceed 300 words while retaining project commands")
     return result
 
 
-def migrate_copilot_instructions(path: Path) -> str:
+def migrate_copilot_instructions(path: Path, *, legacy_workflow: bool = False) -> str:
     refuse_symlinks(path)
     previous = path.read_text(encoding="utf-8") if path.is_file() else ""
     preserved = preserved_project_lines(previous)
     suffix = "\n## Project commands\n" + "\n".join(preserved) + "\n" if preserved else ""
-    result = COPILOT_INSTRUCTIONS_V2 + suffix
+    result = (LEGACY_COPILOT_INSTRUCTIONS if legacy_workflow else COPILOT_INSTRUCTIONS_V2) + suffix
     if word_count(result) > 300:
         fail("Aligned .github/copilot-instructions.md would exceed 300 words while retaining project commands")
     return result
 
 
 def unmanaged_instruction_updates(
-    root: Path, *, create_agents_if_missing: bool = True,
+    root: Path, *, create_agents_if_missing: bool = True, workflow_rules: str | None = None,
+    legacy_workflow: bool = False,
 ) -> dict[str, tuple[str | None, str]]:
     updates: dict[str, tuple[str | None, str]] = {}
     agents_path = root / "AGENTS.md"
     refuse_symlinks(agents_path)
-    if create_agents_if_missing or agents_path.is_file():
-        old_agents = agents_path.read_text(encoding="utf-8") if agents_path.is_file() else None
-        new_agents = migrate_agents(agents_path)
+    if (create_agents_if_missing or agents_path.is_file()) and (workflow_rules is not None or create_agents_if_missing):
+        old_agents = agents_path.read_bytes().decode("utf-8") if agents_path.is_file() else None
+        new_agents = migrate_agents(agents_path, workflow_rules=workflow_rules)
         if old_agents != new_agents:
             updates["AGENTS.md"] = (old_agents, new_agents)
     copilot_path = root / ".github/copilot-instructions.md"
     refuse_symlinks(copilot_path)
     if copilot_path.is_file():
         old_copilot = copilot_path.read_text(encoding="utf-8")
-        new_copilot = migrate_copilot_instructions(copilot_path)
+        new_copilot = migrate_copilot_instructions(copilot_path, legacy_workflow=legacy_workflow)
         if old_copilot != new_copilot:
             updates[".github/copilot-instructions.md"] = (old_copilot, new_copilot)
     return updates
@@ -8109,6 +8453,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     add_review_record_parser(commands)
 
+    accept_risk_parser = commands.add_parser("accept-risk")
+    accept_risk_parser.add_argument("id")
+    accept_risk_parser.add_argument("--root", type=Path, default=Path.cwd())
+
     copilot_parser = commands.add_parser("copilot-args")
     copilot_parser.add_argument("role", choices=tuple(COPILOT_ROLE_TIERS))
     copilot_parser.add_argument("id", nargs="?")
@@ -8157,6 +8505,7 @@ def build_parser() -> argparse.ArgumentParser:
     deliver_parser.add_argument("--authorize-pr-preparation", action="store_true")
     deliver_parser.add_argument("--approve-merge", action="store_true")
     deliver_parser.add_argument("--confirm-cleanup", action="store_true")
+    deliver_parser.add_argument("--handshake-file", type=Path)
     deliver_parser.add_argument("--json", action="store_true")
     deliver_parser.add_argument("--root", type=Path, default=Path.cwd())
 
@@ -8380,6 +8729,10 @@ def main(argv: list[str] | None = None) -> int:
             result = run_review_record(root, args.id, record=args.record)
             print(json.dumps(result, indent=2, sort_keys=True))
             return 0
+        if args.command == "accept-risk":
+            result = run_interactive_accept_risk(root, args.id)
+            print(json.dumps(result, indent=2, sort_keys=True))
+            return 0
         if args.command == "copilot-args":
             diag_ctx = None
             if args.diagnosis_json is not None:
@@ -8435,6 +8788,7 @@ def main(argv: list[str] | None = None) -> int:
                     close_issue=args.close_issue,
                     keep_issue_open=args.keep_issue_open,
                     title=args.title,
+                    handshake_file=getattr(args, "handshake_file", None),
                 )
             try:
                 if not confirm_delivery_issue(root, args):

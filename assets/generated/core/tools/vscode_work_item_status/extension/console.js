@@ -267,6 +267,7 @@ const DELIVERY_PHASE_LABELS = {
   cleanup: 'Fast-forwarding main, pruning merged branch & archiving spec…',
   rebase: 'Syncing branch with origin/main & re-running validations…',
   review: 'Streaming independent review (Terra)…',
+  accept_risk: 'Recording Owner risk acceptance…',
 };
 
 function createEventParser(onEvent) {
@@ -377,9 +378,11 @@ function sanitizeDeliveryViewReport(report) {
       }))
     : [];
   const rev = report.review;
-  const readyLabel = rev?.carriedForward && rev?.head
-    ? `READY ✓ (carried from ${String(rev.head).slice(0, 10)})`
-    : 'READY ✓';
+  const readyLabel = rev?.ownerAcceptedHead
+    ? `READY ✓ (owner override @ ${String(rev.ownerAcceptedHead).slice(0, 10)})`
+    : rev?.carriedForward && rev?.head
+      ? `READY ✓ (carried from ${String(rev.head).slice(0, 10)})`
+      : 'READY ✓';
   const riskText = report.risk
     ? (report.risk === 'elevated'
         ? `elevated · ${rev?.ready ? readyLabel : rev?.verdict ? `${rev.verdict}${rev.currentHeadMatch ? '' : ' (stale HEAD)'}` : 'awaiting review'}`
@@ -822,20 +825,29 @@ async function openDeliveryCockpit({
     if(prev) prev.cancel();
   };
 
-  function runStream(subcommandArgs, startMessage, onCompleteReport) {
+  function runStream(subcommandArgs, startMessage, onCompleteReport, onCleanup) {
     stopActive();
     let child = null;
     let timer = null;
+    const cleanupOnce = () => {
+      if(typeof onCleanup === 'function') {
+        const fn = onCleanup;
+        onCleanup = null;
+        try { fn(); } catch {}
+      }
+    };
     const token = {
       cancel() {
         clearTimeout(timer);
         if(child && !child.killed) child.kill();
+        cleanupOnce();
       },
     };
     activeRun = token;
     post({type:'start', message:startMessage});
 
     const fail = msg => {
+      cleanupOnce();
       if(activeRun !== token) return;
       stopActive();
       currentReport = null;
@@ -892,6 +904,7 @@ async function openDeliveryCockpit({
         });
         child.on('error', () => fail('Failed to launch Python delivery runner.'));
         child.on('close', code => {
+          cleanupOnce();
           if(activeRun !== token) return;
           clearTimeout(timer);
           try {
@@ -955,6 +968,62 @@ async function openDeliveryCockpit({
     if(actionId === 'copy-review' && slug) {
       await vscode.env.clipboard.writeText('/review-work-item ' + slug);
       post({type:'activity', message:`Copied "/review-work-item ${slug}" to clipboard.`, kind:'info'});
+      return;
+    }
+
+    if(actionId === 'accept-risk' && slug && report.deliverySubject?.head) {
+      const fullHead = String(report.deliverySubject.head);
+      const shortHead = fullHead.slice(0, 12);
+      const typed = await vscode.window.showInputBox({
+        prompt: `Type ACCEPT RISK to accept residual review risk on HEAD ${shortHead}`,
+        placeHolder: 'ACCEPT RISK',
+        ignoreFocusOut: true,
+      });
+      if(typed === undefined) {
+        post({type:'activity', message:'Owner risk acceptance cancelled.', kind:'info'});
+        return;
+      }
+      if(typed !== 'ACCEPT RISK') {
+        post({type:'error', message:'Cancelled: exact case-sensitive "ACCEPT RISK" is required.'});
+        return;
+      }
+      const note = await vscode.window.showInputBox({
+        prompt: 'Optional reason for accepting residual risk (Enter for default)',
+        placeHolder: 'Owner accepted residual risk; remaining items deferred to backlog',
+        ignoreFocusOut: true,
+      });
+      if(note === undefined) {
+        post({type:'activity', message:'Owner risk acceptance cancelled.', kind:'info'});
+        return;
+      }
+      const handshakePath = path.join(
+        os.tmpdir(),
+        `pf-accept-risk-${randomBytes(12).toString('hex')}.json`,
+      );
+      fs.writeFileSync(
+        handshakePath,
+        JSON.stringify({
+          schema: 'project-forge-vscode-accept-risk-v1',
+          subject: report.subject,
+          head: fullHead,
+          confirmation: typed,
+          reason: String(note || '').trim(),
+        }),
+        {encoding: 'utf8', mode: 0o600},
+      );
+      runStream(
+        [
+          'deliver', '--orchestrate', '--phase', 'accept-risk',
+          '--expected-subject', report.subject,
+          '--work-item', slug,
+          '--handshake-file', handshakePath,
+        ],
+        `Recording Owner risk acceptance at ${shortHead}…`,
+        null,
+        () => {
+          try { fs.unlinkSync(handshakePath); } catch {}
+        },
+      );
       return;
     }
 

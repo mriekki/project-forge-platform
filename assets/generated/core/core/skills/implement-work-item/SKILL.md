@@ -25,4 +25,4 @@ Next step: Open + New Chat -> Sol (gpt-6.2-sol) and paste: /unblock <ID>
 The Console copy action provides the same command.
 
 Run focused checks, inspect the complete diff, and report exact outcomes. When changed paths include frontend UI files (`*.tsx`, `*.jsx`, `*.css`) and `preflight` `declaredCommands` reports a `browser` or `loopback` command, run a bounded headless Playwright or `dev-loopback` render check before `ship`. Use `forge_cli.py ship` for scoped delivery evidence. Stop and request a revised plan before a material scope or design change. No implicit release, Production, PR, or merge authority.
-After `ship` succeeds, end with its exact `nextSteps` bullets verbatim — do not restate abstract review or qualification prose.
+After `ship` succeeds, end with its exact `nextSteps` bullets verbatim — do not restate abstract review or qualification prose. Never invoke, pipe, or automate `accept-risk` or `--phase accept-risk`; if residual review risk is accepted by the Owner, point to Delivery Cockpit **Accept Risk (Owner Override)** or interactive `accept-risk`.

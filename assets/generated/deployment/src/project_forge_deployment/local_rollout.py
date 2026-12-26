@@ -241,9 +241,9 @@ def prepare(identity: dict[str, Any], image: str, commit: str) -> dict[str, Any]
 def _prepare_under_lock(identity: dict[str, Any], image: str, commit: str) -> dict[str, Any]:
     docker, spec, state, running = _load(identity)
     migrated = _migrated_stopped_record(state)
-    prior = _runtime_spec(state)
     stopped_backup = migrated["backup"] if migrated is not None else None
     before = auth._verify_enrolled_custody(docker, spec, state, running=running, backup=stopped_backup)
+    prior = _runtime_spec(docker, spec, state, before[0])
     auth._verify_rollout_caddy_config(docker, state)
     target, supported, target_handlers = _read_schema(
         auth._observe_rollout_schema(docker, spec, state, image, live=False), target=True,
@@ -301,23 +301,88 @@ def _prepare_under_lock(identity: dict[str, Any], image: str, commit: str) -> di
     return {**plan, "expectedState": auth._state_snapshot_hash(plan)}
 
 
-def _runtime_spec(state: dict[str, Any]) -> dict[str, Any]:
-    contract = state["persistence"]["maintenanceContract"]
+def _runtime_environment(entries: Any) -> dict[str, str]:
+    if not isinstance(entries, list):
+        raise DeploymentKitError("The exact enrolled runtime environment evidence is malformed or unsafe.")
+    result: dict[str, str] = {}
+    for entry in entries:
+        if not isinstance(entry, str) or "=" not in entry:
+            raise DeploymentKitError("The exact enrolled runtime environment evidence is malformed or unsafe.")
+        name, value = entry.split("=", 1)
+        try:
+            auth._parse_environment([(name, value)])
+        except DeploymentKitError:
+            raise DeploymentKitError(
+                "The exact enrolled runtime environment evidence is malformed or unsafe."
+            ) from None
+        if name in result or auth._is_inline_secret_environment_key(name):
+            raise DeploymentKitError("The exact enrolled runtime environment evidence is malformed or unsafe.")
+        result[name] = value
+    return result
+
+
+def _runtime_spec(
+    docker: str, identity: dict[str, Any], state: dict[str, Any], app_container_id: str,
+) -> dict[str, Any]:
+    persistence = state.get("persistence")
+    contract = persistence.get("maintenanceContract") if isinstance(persistence, dict) else None
+    image_environment_entries = (
+        contract.get("imageEnvironment", []) if isinstance(contract, dict) else None
+    )
+    if (
+        not isinstance(contract, dict)
+        or not isinstance(image_environment_entries, list)
+        or not isinstance(state.get("environmentVariableNames"), list)
+        or any(not isinstance(name, str) for name in state["environmentVariableNames"])
+        or len(set(state["environmentVariableNames"])) != len(state["environmentVariableNames"])
+    ):
+        raise DeploymentKitError("The exact enrolled runtime settings or mounted material changed.")
+    app = auth._enrollment_app(docker, identity, state)
+    if app.get("Id") != app_container_id:
+        raise DeploymentKitError("The custody-verified enrolled app changed before runtime reconstruction.")
+    observed_environment = _runtime_environment(app.get("Config", {}).get("Env"))
+    image_environment = _runtime_environment(image_environment_entries)
+    recorded_names = set(state["environmentVariableNames"])
+    client_id_key = "ProjectForge__Authentication__Google__ClientId"
+    secret_file_key = "ProjectForge__Authentication__Google__ClientSecretFile"
+    derived_environment = auth._enrollment_environment(state)
+    if client_id_key not in recorded_names or secret_file_key not in recorded_names:
+        raise DeploymentKitError("The exact enrolled runtime settings or mounted material changed.")
+    controlled_names = (
+        auth._FORBIDDEN_ENVIRONMENT_KEYS
+        | set(derived_environment)
+        | {"ASPNETCORE_URLS", secret_file_key}
+    )
+    environment_variables = {
+        name: observed_environment[name]
+        for name in recorded_names - controlled_names
+        if name in observed_environment
+    }
+    if len(environment_variables) != len(recorded_names - controlled_names):
+        raise DeploymentKitError("The exact enrolled runtime environment evidence is incomplete.")
+    environment_variables[client_id_key] = contract.get("clientId")
+    secret_file_path = state.get("secretFileContainerPath")
+    if not isinstance(secret_file_path, str):
+        raise DeploymentKitError("The exact enrolled runtime settings or mounted material changed.")
+    environment_variables[secret_file_key] = secret_file_path
     spec = auth.normalize_local_https_auth_spec(
         owner_repo=state["ownerRepo"], environment=state["environment"], app_slug=state["appSlug"],
         image=state["appImage"], runtime_port=state["runtimePort"], health_path=state["healthPath"],
-        run_as=state["runAs"], environment_variables={
-            key: value for key, value in state["environmentVariables"].items()
-            if key not in auth._FORBIDDEN_ENVIRONMENT_KEYS
-        },
+        run_as=auth._AUTH_UID_GID, environment_variables=environment_variables,
         read_only_mounts=state["readOnlyMounts"], require_persistence_initialization=True,
         enrollment_phase="serve", existing_subnets=state["appNetworkSubnets"],
     )
-    spec.update(dockerEngineId=state["dockerEngineId"], enrollmentEntryPoint=contract["entrypoint"],
-                enrollmentArgs=contract["serveArgs"])
-    spec["environmentVariables"].update(auth._enrollment_environment(state))
+    spec.update(
+        workspaceIdentity=state["workspaceIdentity"], dockerContext=state["dockerContext"],
+        dockerEngineId=state["dockerEngineId"], enrollmentEntryPoint=contract["entrypoint"],
+        enrollmentArgs=contract["serveArgs"],
+    )
+    spec["environmentVariables"].update(derived_environment)
     auth._bind_persistence_database_path(spec, state)
     auth._bind_networks(spec, state["appNetworkSubnets"])
+    effective_environment = {**image_environment, **spec["environmentVariables"]}
+    if effective_environment != observed_environment:
+        raise DeploymentKitError("The exact enrolled runtime environment changed.")
     if spec["specSha256"] != state["specSha256"] or auth.snapshot_material(spec) != state["materialSnapshot"]:
         raise DeploymentKitError("The exact enrolled runtime settings or mounted material changed.")
     return spec
@@ -367,7 +432,7 @@ def apply(identity: dict[str, Any], image: str, commit: str, expected_state: str
             docker, spec, state, running = _load(identity)
             if auth._state_snapshot_hash(state) != plan["stateSnapshot"]:
                 raise DeploymentKitError("The confirmed enrollment state changed.")
-            prior = _runtime_spec(state)
+            prior = _runtime_spec(docker, spec, state, plan["appContainerId"])
             completed.append(step)
             step = "verify_health"
             if running and state["appImage"] == image and not plan["backupRequired"]:
@@ -449,8 +514,8 @@ def apply(identity: dict[str, Any], image: str, commit: str, expected_state: str
                 completed.append(step)
 
             step = "start_serving"
-            runtime = _runtime_spec(state)
             cid, _, _ = auth._verify_enrolled_custody(docker, spec, state, running=False)
+            runtime = _runtime_spec(docker, spec, state, cid)
             result = auth._resume_stopped_enrollment_under_lock(docker, runtime, state, cid, rollout=True)
             completed.append(step)
             step = "verify_health"
