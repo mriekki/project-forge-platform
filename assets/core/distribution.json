@@ -1,5 +1,6 @@
 {
   "name": "greenfield-workspace",
+  "workflowPolicyFormat": 1,
   "profileSource": "profiles/greenfield/project-forge-workspace.json",
   "profileDestination": ".github/project-forge-workspace.json",
   "mappings": [
@@ -196,18 +197,6 @@
       "destination": "tools/project-forge-setup/maintenance.py"
     },
     {
-      "source": "core/codex/explicit-only.openai.yaml",
-      "destination": ".agents/skills/define-feature/agents/openai.yaml"
-    },
-    {
-      "source": "core/codex/explicit-only.openai.yaml",
-      "destination": ".agents/skills/grill-me/agents/openai.yaml"
-    },
-    {
-      "source": "core/codex/explicit-only.openai.yaml",
-      "destination": ".agents/skills/refine-requirements/agents/openai.yaml"
-    },
-    {
       "source": "core/skills/start-work/SKILL.md",
       "destination": ".agents/skills/start-work/SKILL.md"
     },
@@ -224,32 +213,12 @@
       "destination": ".agents/skills/setup/agents/openai.yaml"
     },
     {
-      "source": "core/codex/explicit-only.openai.yaml",
-      "destination": ".agents/skills/build/agents/openai.yaml"
-    },
-    {
-      "source": "core/codex/explicit-only.openai.yaml",
-      "destination": ".agents/skills/run/agents/openai.yaml"
-    },
-    {
-      "source": "core/codex/explicit-only.openai.yaml",
-      "destination": ".agents/skills/export-requirements/agents/openai.yaml"
-    },
-    {
-      "source": "core/codex/explicit-only.openai.yaml",
-      "destination": ".agents/skills/replatform/agents/openai.yaml"
-    },
-    {
       "source": "core/skills/progress/SKILL.md",
       "destination": ".agents/skills/progress/SKILL.md"
     },
     {
       "source": "core/codex/explicit-only.openai.yaml",
       "destination": ".agents/skills/progress/agents/openai.yaml"
-    },
-    {
-      "source": "core/codex/explicit-only.openai.yaml",
-      "destination": ".agents/skills/next-step/agents/openai.yaml"
     },
     {
       "source": "core/skills/deliver/SKILL.md",
@@ -260,32 +229,12 @@
       "destination": ".agents/skills/deliver/agents/openai.yaml"
     },
     {
-      "source": "core/codex/explicit-only.openai.yaml",
-      "destination": ".agents/skills/work-item-status/agents/openai.yaml"
-    },
-    {
-      "source": "core/codex/explicit-only.openai.yaml",
-      "destination": ".agents/skills/cleanup-branches/agents/openai.yaml"
-    },
-    {
-      "source": "core/codex/explicit-only.openai.yaml",
-      "destination": ".agents/skills/pull-latest/agents/openai.yaml"
-    },
-    {
       "source": "core/skills/project-forge-update/SKILL.md",
       "destination": ".agents/skills/project-forge-update/SKILL.md"
     },
     {
       "source": "core/codex/explicit-only.openai.yaml",
       "destination": ".agents/skills/project-forge-update/agents/openai.yaml"
-    },
-    {
-      "source": "core/codex/explicit-only.openai.yaml",
-      "destination": ".agents/skills/upstream-fix/agents/openai.yaml"
-    },
-    {
-      "source": "core/codex/explicit-only.openai.yaml",
-      "destination": ".agents/skills/wait-what/agents/openai.yaml"
     },
     {
       "source": "core/skills/deployment-readiness/SKILL.md",
@@ -320,18 +269,6 @@
       "destination": ".agents/skills/coach/agents/openai.yaml"
     },
     {
-      "source": "core/codex/explicit-only.openai.yaml",
-      "destination": ".agents/skills/db-lab/agents/openai.yaml"
-    },
-    {
-      "source": "core/codex/explicit-only.openai.yaml",
-      "destination": ".agents/skills/system-lab/agents/openai.yaml"
-    },
-    {
-      "source": "core/codex/explicit-only.openai.yaml",
-      "destination": ".agents/skills/docs/agents/openai.yaml"
-    },
-    {
       "source": "core/skills/code-walkthrough/SKILL.md",
       "destination": ".agents/skills/code-walkthrough/SKILL.md"
     },
@@ -346,18 +283,6 @@
     {
       "source": "core/codex/explicit-only.openai.yaml",
       "destination": ".agents/skills/learning-review/agents/openai.yaml"
-    },
-    {
-      "source": "core/codex/explicit-only.openai.yaml",
-      "destination": ".agents/skills/ux-review/agents/openai.yaml"
-    },
-    {
-      "source": "core/codex/explicit-only.openai.yaml",
-      "destination": ".agents/skills/review-user-feedback/agents/openai.yaml"
-    },
-    {
-      "source": "core/codex/explicit-only.openai.yaml",
-      "destination": ".agents/skills/manage-backlog/agents/openai.yaml"
     },
     {
       "source": "core/skills/brainstorm/SKILL.md",
@@ -522,31 +447,51 @@
   ],
   "retiredPaths": [
     ".agents/skills/build/SKILL.md",
+    ".agents/skills/build/agents/openai.yaml",
     ".agents/skills/cleanup-branches/SKILL.md",
+    ".agents/skills/cleanup-branches/agents/openai.yaml",
     ".agents/skills/db-lab/SKILL.md",
+    ".agents/skills/db-lab/agents/openai.yaml",
     ".agents/skills/define-feature/SKILL.md",
+    ".agents/skills/define-feature/agents/openai.yaml",
     ".agents/skills/docs/SKILL.md",
+    ".agents/skills/docs/agents/openai.yaml",
     ".agents/skills/exec/SKILL.md",
     ".agents/skills/exec/agents/openai.yaml",
     ".agents/skills/export-requirements/SKILL.md",
+    ".agents/skills/export-requirements/agents/openai.yaml",
     ".agents/skills/grill-me/SKILL.md",
+    ".agents/skills/grill-me/agents/openai.yaml",
     ".agents/skills/manage-backlog/SKILL.md",
+    ".agents/skills/manage-backlog/agents/openai.yaml",
     ".agents/skills/next-step/SKILL.md",
+    ".agents/skills/next-step/agents/openai.yaml",
     ".agents/skills/plan/SKILL.md",
     ".agents/skills/plan/agents/openai.yaml",
     ".agents/skills/pull-latest/SKILL.md",
+    ".agents/skills/pull-latest/agents/openai.yaml",
     ".agents/skills/refine-requirements/SKILL.md",
+    ".agents/skills/refine-requirements/agents/openai.yaml",
     ".agents/skills/replatform/SKILL.md",
+    ".agents/skills/replatform/agents/openai.yaml",
     ".agents/skills/review-user-feedback/SKILL.md",
+    ".agents/skills/review-user-feedback/agents/openai.yaml",
     ".agents/skills/review/SKILL.md",
     ".agents/skills/review/agents/openai.yaml",
     ".agents/skills/run/SKILL.md",
+    ".agents/skills/run/agents/openai.yaml",
     ".agents/skills/system-lab/SKILL.md",
+    ".agents/skills/system-lab/agents/openai.yaml",
     ".agents/skills/upstream-fix/SKILL.md",
+    ".agents/skills/upstream-fix/agents/openai.yaml",
     ".agents/skills/ux-review/SKILL.md",
+    ".agents/skills/ux-review/agents/openai.yaml",
     ".agents/skills/wait-what/SKILL.md",
+    ".agents/skills/wait-what/agents/openai.yaml",
     ".agents/skills/web-guidance/SKILL.md",
+    ".agents/skills/web-guidance/agents/openai.yaml",
     ".agents/skills/work-item-status/SKILL.md",
+    ".agents/skills/work-item-status/agents/openai.yaml",
     ".github/instructions/project-forge-local-development.instructions.md",
     ".github/skills/build/SKILL.md",
     ".github/skills/cleanup-branches/SKILL.md",

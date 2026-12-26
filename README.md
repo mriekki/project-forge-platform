@@ -88,8 +88,9 @@ A generated project is self-contained for normal development. The normal worksta
 clone repository
 → open generated VS Code workspace
 → /setup
-→ /progress or /next-step
-→ /start-work <ID>
+→ /progress
+→ /plan-work-item <ID>
+→ /implement-work-item <ID>
 ```
 
 Project Forge supports independent workspace instances on multiple developer computers. Git/GitHub is the shared source boundary; local databases, credentials, SSH keys/trust, Docker state, and readiness stay workstation-local.
@@ -98,9 +99,9 @@ On Windows, Project Forge defaults compatible development to **WSL2 with Ubuntu*
 
 ## Codex and Copilot in VS Code
 
-Project Forge uses **one canonical Core skill source** for both AI coding assistants. GitHub Copilot discovers installed skills under `.github/skills/`, invoked with `/brainstorm`, `/start-work`, or `/deliver`. Native OpenAI Codex discovers the corresponding `.agents/skills/` copies, invoked via `/skills` or `$brainstorm`, `$start-work`, and `$deliver`. Both read the repository's `AGENTS.md` and preserve the same authoritative work-item system and meaningful human approvals. Codex remains optional; the exact package/profile must include the Codex files before use, and file checks do not prove the extension actually ran.
+Project Forge uses **one canonical Core skill source** for both AI coding assistants. GitHub Copilot discovers installed skills under `.github/skills/`, invoked with `/plan-work-item`, `/implement-work-item`, or `/review-work-item`. Native OpenAI Codex discovers the corresponding `.agents/skills/` copies, invoked via `/skills` or `$plan-work-item`, `$implement-work-item`, and `$review-work-item`. Both follow `AGENTS.md` and preserve the same authoritative work-item system and human approvals. Codex remains optional; the exact package/profile must include the Codex files before use, and file checks do not prove the extension actually ran.
 
-ChatGPT is particularly suited to brainstorming and cross-repository Issue coordination; Codex and Copilot are alternative code execution surfaces where their real tool access permits. GitHub Issues, plans, PRs and CI are the durable handoff. A native Codex `$reviewer` skill fallback can read the existing Reviewer policy without implying a native subagent. Follow `docs/project-forge/CODEX_EXECUTION_SURFACE.md` when present. Plus/Codex limits depend on account, model, task complexity and current usage policy; no unlimited usage is implied.
+ChatGPT is particularly suited to brainstorming and cross-repository Issue coordination; Codex and Copilot are alternative code execution surfaces where their real tool access permits. GitHub Issues, plans, PRs and CI are the durable handoff. A native Codex `$reviewer` skill fallback can read the existing Reviewer policy without implying a native subagent. Plus/Codex limits depend on account, model, task complexity and current usage policy; no unlimited usage is implied.
 
 ## Public ChatGPT contract
 

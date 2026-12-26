@@ -1,10 +1,10 @@
 {
   "schemaVersion": 2,
   "package": "@mriekki/project-forge",
-  "version": "4.46.0",
+  "version": "4.47.0",
   "components": {
     "core": {
-      "revision": "85ceef9000bb370261124ef9813830e3d43301f4",
+      "revision": "a031fb85c2798a1c5095e919a2fa69147b30f065",
       "distribution": "greenfield-workspace",
       "files": [
         {
@@ -35,7 +35,7 @@
         {
           "source": "core/instructions/project-forge-workflow.instructions.md",
           "destination": ".github/instructions/project-forge-workflow.instructions.md",
-          "sha256": "10db526e68752666b89c1fec095c2c9644f4b5c8282701d3a2d5596f1cc79843"
+          "sha256": "f6bd1b2d8f02ff770beee4ffae332c68d17ca22fa6382537ab02d3bc94781ec0"
         },
         {
           "source": "core/instructions/project-forge-docs.instructions.md",
@@ -105,7 +105,7 @@
         {
           "source": "core/process/PROJECT_FORGE_ENGINEERING_GUIDE.md",
           "destination": "docs/project-forge/PROJECT_FORGE_ENGINEERING_GUIDE.md",
-          "sha256": "c5f4989f081c963292c2da6fd5d94626ea21c7a4227b058d0b574f8d751b0384"
+          "sha256": "bc14f9e41cf9af7d540f50c897146d6401aee0f81382db4ee0e38c007497ebd1"
         },
         {
           "source": "core/process/LOCAL_DEVELOPMENT_COMMANDS.md",
@@ -210,7 +210,7 @@
         {
           "source": "tools/vscode_work_item_status/extension/console.js",
           "destination": "tools/project-forge-vscode/work-item-status/extension/console.js",
-          "sha256": "b23e8a60a4f821b3cb3d4b5688e80cb1cd84417d677d9350e837f99a2a5c7fed"
+          "sha256": "e39e740c251fb52c4ccc4afd043e97be75d89af5b77e09dadc4ac0f241236ede"
         },
         {
           "source": "tools/vscode_work_item_status/extension/console.svg",
@@ -253,21 +253,6 @@
           "sha256": "b8f4f0322a77cbb6fddf9699b0657ac97f2d3a8b51ab2aac336dc1b6950dd00f"
         },
         {
-          "source": "core/codex/explicit-only.openai.yaml",
-          "destination": ".agents/skills/define-feature/agents/openai.yaml",
-          "sha256": "a1499d95abd8447558c535fe5554adcc3c9b988a0a39264a6283d430effe1e94"
-        },
-        {
-          "source": "core/codex/explicit-only.openai.yaml",
-          "destination": ".agents/skills/grill-me/agents/openai.yaml",
-          "sha256": "a1499d95abd8447558c535fe5554adcc3c9b988a0a39264a6283d430effe1e94"
-        },
-        {
-          "source": "core/codex/explicit-only.openai.yaml",
-          "destination": ".agents/skills/refine-requirements/agents/openai.yaml",
-          "sha256": "a1499d95abd8447558c535fe5554adcc3c9b988a0a39264a6283d430effe1e94"
-        },
-        {
           "source": "core/skills/start-work/SKILL.md",
           "destination": ".agents/skills/start-work/SKILL.md",
           "sha256": "0b98fce550f27bb0469796508790626dc886249f7c10c98db34bb2108f65efe2"
@@ -288,26 +273,6 @@
           "sha256": "a1499d95abd8447558c535fe5554adcc3c9b988a0a39264a6283d430effe1e94"
         },
         {
-          "source": "core/codex/explicit-only.openai.yaml",
-          "destination": ".agents/skills/build/agents/openai.yaml",
-          "sha256": "a1499d95abd8447558c535fe5554adcc3c9b988a0a39264a6283d430effe1e94"
-        },
-        {
-          "source": "core/codex/explicit-only.openai.yaml",
-          "destination": ".agents/skills/run/agents/openai.yaml",
-          "sha256": "a1499d95abd8447558c535fe5554adcc3c9b988a0a39264a6283d430effe1e94"
-        },
-        {
-          "source": "core/codex/explicit-only.openai.yaml",
-          "destination": ".agents/skills/export-requirements/agents/openai.yaml",
-          "sha256": "a1499d95abd8447558c535fe5554adcc3c9b988a0a39264a6283d430effe1e94"
-        },
-        {
-          "source": "core/codex/explicit-only.openai.yaml",
-          "destination": ".agents/skills/replatform/agents/openai.yaml",
-          "sha256": "a1499d95abd8447558c535fe5554adcc3c9b988a0a39264a6283d430effe1e94"
-        },
-        {
           "source": "core/skills/progress/SKILL.md",
           "destination": ".agents/skills/progress/SKILL.md",
           "sha256": "845f4d859283375bd4652b15077710c50cdf06ae653f88580cb036bbc6c65726"
@@ -315,11 +280,6 @@
         {
           "source": "core/codex/explicit-only.openai.yaml",
           "destination": ".agents/skills/progress/agents/openai.yaml",
-          "sha256": "a1499d95abd8447558c535fe5554adcc3c9b988a0a39264a6283d430effe1e94"
-        },
-        {
-          "source": "core/codex/explicit-only.openai.yaml",
-          "destination": ".agents/skills/next-step/agents/openai.yaml",
           "sha256": "a1499d95abd8447558c535fe5554adcc3c9b988a0a39264a6283d430effe1e94"
         },
         {
@@ -333,21 +293,6 @@
           "sha256": "a1499d95abd8447558c535fe5554adcc3c9b988a0a39264a6283d430effe1e94"
         },
         {
-          "source": "core/codex/explicit-only.openai.yaml",
-          "destination": ".agents/skills/work-item-status/agents/openai.yaml",
-          "sha256": "a1499d95abd8447558c535fe5554adcc3c9b988a0a39264a6283d430effe1e94"
-        },
-        {
-          "source": "core/codex/explicit-only.openai.yaml",
-          "destination": ".agents/skills/cleanup-branches/agents/openai.yaml",
-          "sha256": "a1499d95abd8447558c535fe5554adcc3c9b988a0a39264a6283d430effe1e94"
-        },
-        {
-          "source": "core/codex/explicit-only.openai.yaml",
-          "destination": ".agents/skills/pull-latest/agents/openai.yaml",
-          "sha256": "a1499d95abd8447558c535fe5554adcc3c9b988a0a39264a6283d430effe1e94"
-        },
-        {
           "source": "core/skills/project-forge-update/SKILL.md",
           "destination": ".agents/skills/project-forge-update/SKILL.md",
           "sha256": "c44cdcb71da8be35fadc1c26bb40cf6262dfd708efed097ed48c7680d98ba387"
@@ -355,16 +300,6 @@
         {
           "source": "core/codex/explicit-only.openai.yaml",
           "destination": ".agents/skills/project-forge-update/agents/openai.yaml",
-          "sha256": "a1499d95abd8447558c535fe5554adcc3c9b988a0a39264a6283d430effe1e94"
-        },
-        {
-          "source": "core/codex/explicit-only.openai.yaml",
-          "destination": ".agents/skills/upstream-fix/agents/openai.yaml",
-          "sha256": "a1499d95abd8447558c535fe5554adcc3c9b988a0a39264a6283d430effe1e94"
-        },
-        {
-          "source": "core/codex/explicit-only.openai.yaml",
-          "destination": ".agents/skills/wait-what/agents/openai.yaml",
           "sha256": "a1499d95abd8447558c535fe5554adcc3c9b988a0a39264a6283d430effe1e94"
         },
         {
@@ -408,21 +343,6 @@
           "sha256": "a1499d95abd8447558c535fe5554adcc3c9b988a0a39264a6283d430effe1e94"
         },
         {
-          "source": "core/codex/explicit-only.openai.yaml",
-          "destination": ".agents/skills/db-lab/agents/openai.yaml",
-          "sha256": "a1499d95abd8447558c535fe5554adcc3c9b988a0a39264a6283d430effe1e94"
-        },
-        {
-          "source": "core/codex/explicit-only.openai.yaml",
-          "destination": ".agents/skills/system-lab/agents/openai.yaml",
-          "sha256": "a1499d95abd8447558c535fe5554adcc3c9b988a0a39264a6283d430effe1e94"
-        },
-        {
-          "source": "core/codex/explicit-only.openai.yaml",
-          "destination": ".agents/skills/docs/agents/openai.yaml",
-          "sha256": "a1499d95abd8447558c535fe5554adcc3c9b988a0a39264a6283d430effe1e94"
-        },
-        {
           "source": "core/skills/code-walkthrough/SKILL.md",
           "destination": ".agents/skills/code-walkthrough/SKILL.md",
           "sha256": "8ec0b661f681f7315adae3d9e81ba12647e4679a1d824d3a0c62e91e480044e8"
@@ -443,21 +363,6 @@
           "sha256": "a1499d95abd8447558c535fe5554adcc3c9b988a0a39264a6283d430effe1e94"
         },
         {
-          "source": "core/codex/explicit-only.openai.yaml",
-          "destination": ".agents/skills/ux-review/agents/openai.yaml",
-          "sha256": "a1499d95abd8447558c535fe5554adcc3c9b988a0a39264a6283d430effe1e94"
-        },
-        {
-          "source": "core/codex/explicit-only.openai.yaml",
-          "destination": ".agents/skills/review-user-feedback/agents/openai.yaml",
-          "sha256": "a1499d95abd8447558c535fe5554adcc3c9b988a0a39264a6283d430effe1e94"
-        },
-        {
-          "source": "core/codex/explicit-only.openai.yaml",
-          "destination": ".agents/skills/manage-backlog/agents/openai.yaml",
-          "sha256": "a1499d95abd8447558c535fe5554adcc3c9b988a0a39264a6283d430effe1e94"
-        },
-        {
           "source": "core/skills/brainstorm/SKILL.md",
           "destination": ".agents/skills/brainstorm/SKILL.md",
           "sha256": "a826df785164e1e391b741a748147ea30e4bf25b2d9bb4e3babf4dff62b9716a"
@@ -470,7 +375,7 @@
         {
           "source": "core/codex/reviewer/SKILL.md",
           "destination": ".agents/skills/reviewer/SKILL.md",
-          "sha256": "a05dc115589ae254b8b011b66eb2f68d149f32ad645ea2a0cd4bb7b8d7fdd3b1"
+          "sha256": "9f136da73a77205968b03951a434ed22c6e6a6c6913880e6625bf5b558d227cc"
         },
         {
           "source": "core/codex/explicit-only.openai.yaml",
@@ -565,7 +470,7 @@
         {
           "source": "tools/package/forge_cli.py",
           "destination": "tools/project-forge-core/forge_cli.py",
-          "sha256": "0f07a3960f97489b2722fdb8b8252627bf3f4168c2ab20fe3798b78263e9f83c"
+          "sha256": "942e74ed39b642d70aef2aee043ffc39e7d794bd1ba353ea5fe4f636b1a4d176"
         },
         {
           "source": "core/skills/design/SKILL.md",
@@ -585,12 +490,12 @@
         {
           "source": "core/skills/plan-work-item/SKILL.md",
           "destination": ".github/skills/plan-work-item/SKILL.md",
-          "sha256": "95666e0b16ec5d08534bdedade3e1becf3aa37a60053924955cadc6cdc02f3f4"
+          "sha256": "bbcaeb017959787729cd92930ed6fa2d96c05cb255ede265acd82a16ee9d2f3a"
         },
         {
           "source": "core/skills/plan-work-item/SKILL.md",
           "destination": ".agents/skills/plan-work-item/SKILL.md",
-          "sha256": "95666e0b16ec5d08534bdedade3e1becf3aa37a60053924955cadc6cdc02f3f4"
+          "sha256": "bbcaeb017959787729cd92930ed6fa2d96c05cb255ede265acd82a16ee9d2f3a"
         },
         {
           "source": "core/codex/explicit-only.openai.yaml",
@@ -600,12 +505,12 @@
         {
           "source": "core/skills/implement-work-item/SKILL.md",
           "destination": ".github/skills/implement-work-item/SKILL.md",
-          "sha256": "b8b13e61c433f13c62b1e5656e7e6610fb7d8988a67bf701e31e757fe40e7580"
+          "sha256": "f2613eb3625280150de33564641fce51641f7bbdf2de2ff2fbf6a225a2203c00"
         },
         {
           "source": "core/skills/implement-work-item/SKILL.md",
           "destination": ".agents/skills/implement-work-item/SKILL.md",
-          "sha256": "b8b13e61c433f13c62b1e5656e7e6610fb7d8988a67bf701e31e757fe40e7580"
+          "sha256": "f2613eb3625280150de33564641fce51641f7bbdf2de2ff2fbf6a225a2203c00"
         },
         {
           "source": "core/codex/explicit-only.openai.yaml",
@@ -630,12 +535,12 @@
         {
           "source": "core/skills/review-work-item/SKILL.md",
           "destination": ".github/skills/review-work-item/SKILL.md",
-          "sha256": "895739e654620e24b707b0db18de15e9013921fc080e6a5b42656ed7c4461374"
+          "sha256": "1b122dfeee69b2b34800f53563378274dd50d3568927a5ad4068765b903e7f95"
         },
         {
           "source": "core/skills/review-work-item/SKILL.md",
           "destination": ".agents/skills/review-work-item/SKILL.md",
-          "sha256": "895739e654620e24b707b0db18de15e9013921fc080e6a5b42656ed7c4461374"
+          "sha256": "1b122dfeee69b2b34800f53563378274dd50d3568927a5ad4068765b903e7f95"
         },
         {
           "source": "core/codex/explicit-only.openai.yaml",
@@ -668,7 +573,7 @@
       }
     },
     "deployment": {
-      "revision": "85ceef9000bb370261124ef9813830e3d43301f4",
+      "revision": "a031fb85c2798a1c5095e919a2fa69147b30f065",
       "distribution": "greenfield-project",
       "files": [
         {
@@ -904,7 +809,7 @@
         {
           "source": "src/project_forge_deployment/local_rollout.py",
           "destination": "tools/project-forge-deployment/project_forge_deployment/local_rollout.py",
-          "sha256": "df61654b7aaff71972d8045aea2e4fa5b8cb197123bd50eb98f0cddfa16ecf8e"
+          "sha256": "cd87174bbea0c337c7ca90335602af7365df167b455e848eac0f588b2d7a9083"
         },
         {
           "source": "src/project_forge_deployment/local_runtime.py",

@@ -28,7 +28,7 @@ Use the smallest adequate context. Resolve consequential requirements and design
 
 ## Plan, execute, review
 
-Use `/design` to settle material product or architecture choices. `/plan-work-item <ID>` maps all Work Item criteria in `## Ticket Coverage` and defines files, tests and risk in `.project-forge/spec-<slug>.md` (at most 120 lines); wait for explicit approval. `/implement-work-item [<ID>]` reads the Work Item and spec and implements only that approved scope. A new task or consequential scope change requires a revised accepted plan.
+Use `/design` to settle material product or architecture choices. `/plan-work-item <ID>` maps all Work Item criteria in `## Ticket Coverage` and defines files, tests and risk in `.project-forge/spec-<slug>.md` (at most 60 lines); wait for explicit approval. Source has a separate 120-line planning limit; the CLI's 120-line compatibility guard does not invalidate existing approved specs. `/implement-work-item [<ID>]` reads the Work Item and spec and implements only that approved scope. A new task or consequential scope change requires a revised accepted plan.
 
 Every spec includes exactly one `Permanent Docs Impact:` line: `none (<concise reason>)` or comma-separated exact repo-relative `README.md` / `docs/...` paths. Include declared paths among the targets, and keep ticket/brief scope notes separate. Never read `.project-forge/archive/**` or unrelated `spec-*.md` files.
 
