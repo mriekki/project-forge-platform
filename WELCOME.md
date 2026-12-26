@@ -32,7 +32,7 @@ Project Forge asks one material question at a time, recommends choices when usef
 
 ```mermaid
 flowchart LR
-    W["Work Item\nrequirements + plan"] --> I["Implement\nAI-assisted bounded change"]
+    W["Work Item\nscope + risk"] --> I["Implement\nAI-assisted bounded change"]
     I --> R["Review\nproportionate to risk"]
     R --> D["Deliver\ncommit · push · PR · CI"]
     D --> M{"Human merge gate"}
