@@ -6,6 +6,8 @@ import { fileURLToPath } from 'node:url';
 const CP = 'mriekki/project-forge-control-plane';
 const REF_URL = 'https://api.github.com/repos/' + CP + '/git/ref/heads/main';
 const RAW_ROOT = 'https://raw.githubusercontent.com/' + CP + '/';
+const CONTENTS_ROOT = 'https://api.github.com/repos/' + CP + '/contents/';
+const POLICY_REL_PATH = 'config/optional-generation-approvals.json';
 const SHA = /^[0-9a-f]{40}$/;
 const VERSION = /^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/;
 const OPTIONAL = new Set(['greenfield-household-project', 'greenfield-household-feedback-project']);
@@ -128,6 +130,15 @@ function advertisement(descriptor) {
   return { revision: g.bootstrap.revision, version: g.packageVersion, profiles: [...profiles] };
 }
 
+function compareSemver(left, right) {
+  const a = left.split('.').map(BigInt);
+  const b = right.split('.').map(BigInt);
+  for (let i = 0; i < 3; i++) {
+    if (a[i] !== b[i]) return a[i] > b[i] ? 1 : -1;
+  }
+  return 0;
+}
+
 export function validateOptionalPolicy(descriptor, policy, previousDescriptor) {
   const selected = advertisement(descriptor);
   if (previousDescriptor !== undefined) {
@@ -135,10 +146,48 @@ export function validateOptionalPolicy(descriptor, policy, previousDescriptor) {
     need(previous.profiles.every(profile => selected.profiles.includes(profile)),
       'Previously advertised optional profile removal requires separate contract reconciliation');
     // Stable must not be downgraded to an earlier tuple, even if it is qualified.
-    const current = selected.version.split('.').map(BigInt);
-    const prior = previous.version.split('.').map(BigInt);
-    const first = current.findIndex((part, index) => part !== prior[index]);
-    need(first === -1 || current[first] > prior[first], 'Stable package downgrade refused');
+    need(compareSemver(selected.version, previous.version) >= 0, 'Stable package downgrade refused');
+  }
+  need(record(policy) && Number.isInteger(policy.schemaVersion), 'Invalid qualified profile policy');
+  if (policy.schemaVersion === 3) {
+    need(keys(policy, ['schemaVersion', 'qualifiedBootstrapProfiles']) &&
+      Array.isArray(policy.qualifiedBootstrapProfiles), 'Invalid schema-3 qualified profile policy');
+    const byRevision = new Map();
+    const allowedKeys = new Set([
+      'bootstrapRevision', 'minPackageVersion', 'maxPackageVersion', 'excludedPackageVersions', 'profiles',
+    ]);
+    for (const item of policy.qualifiedBootstrapProfiles) {
+      need(record(item) && Object.keys(item).every(k => allowedKeys.has(k)) &&
+        exact(item.bootstrapRevision, SHA) &&
+        exact(item.minPackageVersion, VERSION) &&
+        Array.isArray(item.profiles) && item.profiles.length > 0 &&
+        item.profiles.every(p => typeof p === 'string' && OPTIONAL.has(p)) &&
+        new Set(item.profiles).size === item.profiles.length,
+        'Invalid schema-3 qualified profile rule');
+      need(!byRevision.has(item.bootstrapRevision), 'Duplicate qualified bootstrap revision');
+      if (Object.hasOwn(item, 'maxPackageVersion')) {
+        need(exact(item.maxPackageVersion, VERSION) &&
+          compareSemver(item.maxPackageVersion, item.minPackageVersion) >= 0,
+          'Invalid maxPackageVersion');
+      }
+      if (Object.hasOwn(item, 'excludedPackageVersions')) {
+        need(Array.isArray(item.excludedPackageVersions) &&
+          item.excludedPackageVersions.every(v => exact(v, VERSION)) &&
+          new Set(item.excludedPackageVersions).size === item.excludedPackageVersions.length,
+          'Invalid excludedPackageVersions');
+      }
+      byRevision.set(item.bootstrapRevision, item);
+    }
+    const rule = byRevision.get(selected.revision);
+    for (const profile of selected.profiles) {
+      const ok = Boolean(rule) &&
+        rule.profiles.includes(profile) &&
+        compareSemver(selected.version, rule.minPackageVersion) >= 0 &&
+        (!Object.hasOwn(rule, 'maxPackageVersion') || compareSemver(selected.version, rule.maxPackageVersion) <= 0) &&
+        !(rule.excludedPackageVersions ?? []).includes(selected.version);
+      need(ok, 'Advertised optional profile lacks exact qualification');
+    }
+    return selected;
   }
   need(keys(policy, ['schemaVersion', 'qualifiedProfiles']) && policy.schemaVersion === 2 &&
     Array.isArray(policy.qualifiedProfiles), 'Invalid schema-2 qualified profile policy');
@@ -158,14 +207,27 @@ export function validateOptionalPolicy(descriptor, policy, previousDescriptor) {
   return selected;
 }
 
+function isTransientFetchFailure(message) {
+  return /: (?:HTTP 50[0234]\b|network or response read failed$)/.test(message);
+}
+
+async function sleep(ms, signal) {
+  if (ms <= 0) return;
+  await new Promise((resolve, reject) => {
+    if (signal?.aborted) { reject(new Error('aborted')); return; }
+    const id = setTimeout(resolve, ms);
+    signal?.addEventListener('abort', () => { clearTimeout(id); reject(new Error('aborted')); }, { once: true });
+  });
+}
+
 // No caller-supplied URL or credential. One total deadline includes all body
 // reads; a bounded stream avoids allocating an unbounded response.
-async function fetchJson(url, fetchImpl, signal, stage) {
+async function fetchJsonOnce(url, fetchImpl, signal, stage, acceptHeader) {
   try {
     const response = await fetchImpl(url, {
       redirect: 'error', credentials: 'omit', cache: 'no-store', signal,
       headers: { 'cache-control': 'no-cache', 'user-agent': 'project-forge-optional-policy',
-        accept: url === REF_URL ? 'application/vnd.github+json' : 'application/json' },
+        accept: acceptHeader },
     });
     const status = Number.isInteger(response.status) && response.status >= 100 && response.status <= 599
       ? response.status : 'unknown';
@@ -201,8 +263,44 @@ async function fetchJson(url, fetchImpl, signal, stage) {
   }
 }
 
-async function resolveMain(fetchImpl, signal, stage) {
-  const ref = await fetchJson(REF_URL, fetchImpl, signal, stage);
+async function fetchJson(url, fetchImpl, signal, stage, {
+  maxRetries = 0, retryDelayMs = 1000, acceptHeader,
+} = {}) {
+  const accept = acceptHeader ?? (url === REF_URL ? 'application/vnd.github+json' : 'application/json');
+  let lastError;
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    try {
+      return await fetchJsonOnce(url, fetchImpl, signal, stage, accept);
+    } catch (error) {
+      lastError = error;
+      if (attempt === maxRetries || !isTransientFetchFailure(error?.message ?? '')) {
+        throw error;
+      }
+      await sleep(retryDelayMs * (attempt + 1), signal);
+    }
+  }
+  throw lastError;
+}
+
+async function fetchImmutablePolicy(commit, fetchImpl, signal, {
+  maxRetries = 0, retryDelayMs = 1000, fallbackToApiContents = false,
+} = {}) {
+  const rawUrl = RAW_ROOT + commit + '/' + POLICY_REL_PATH;
+  try {
+    return await fetchJson(rawUrl, fetchImpl, signal, 'immutable policy', { maxRetries, retryDelayMs });
+  } catch (error) {
+    if (!fallbackToApiContents || !isTransientFetchFailure(error?.message ?? '')) {
+      throw error;
+    }
+    const apiUrl = CONTENTS_ROOT + POLICY_REL_PATH + '?ref=' + commit;
+    return fetchJson(apiUrl, fetchImpl, signal, 'immutable policy', {
+      maxRetries, retryDelayMs, acceptHeader: 'application/vnd.github.raw+json',
+    });
+  }
+}
+
+async function resolveMain(fetchImpl, signal, stage, retryOpts) {
+  const ref = await fetchJson(REF_URL, fetchImpl, signal, stage, retryOpts);
   need(record(ref) && ref.ref === 'refs/heads/main' && ref.url === 'https://api.github.com/repos/' + CP + '/git/refs/heads/main' &&
     record(ref.object) && ref.object.type === 'commit' && exact(ref.object.sha, SHA) &&
     ref.object.url === 'https://api.github.com/repos/' + CP + '/git/commits/' + ref.object.sha,
@@ -211,7 +309,12 @@ async function resolveMain(fetchImpl, signal, stage) {
 }
 
 export async function verifyLiveOptionalPolicy(descriptor, {
-  previousDescriptor, fetchImpl = fetch, timeoutMs = 15000,
+  previousDescriptor,
+  fetchImpl = fetch,
+  timeoutMs = 20000,
+  maxRetries = fetchImpl === fetch ? 3 : 0,
+  retryDelayMs = 1000,
+  fallbackToApiContents = fetchImpl === fetch,
 } = {}) {
   const controller = new AbortController();
   let timer;
@@ -221,15 +324,16 @@ export async function verifyLiveOptionalPolicy(descriptor, {
       controller.abort();
     }, timeoutMs);
   });
+  const retryOpts = { maxRetries, retryDelayMs };
   try {
     return await Promise.race([deadline, (async () => {
       // Validate the descriptor before making any request.
       advertisement(descriptor);
-      const commit = await resolveMain(fetchImpl, controller.signal, 'initial main ref');
-      const policy = await fetchJson(RAW_ROOT + commit + '/config/optional-generation-approvals.json',
-        fetchImpl, controller.signal, 'immutable policy');
+      const commit = await resolveMain(fetchImpl, controller.signal, 'initial main ref', retryOpts);
+      const policy = await fetchImmutablePolicy(commit, fetchImpl, controller.signal,
+        { maxRetries, retryDelayMs, fallbackToApiContents });
       const selected = validateOptionalPolicy(descriptor, policy, previousDescriptor);
-      need(await resolveMain(fetchImpl, controller.signal, 'main ref recheck') === commit,
+      need(await resolveMain(fetchImpl, controller.signal, 'main ref recheck', retryOpts) === commit,
         'Control Plane main moved during verification');
       return { controlPlaneCommit: commit, ...selected };
     })()]);
