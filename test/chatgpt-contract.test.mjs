@@ -72,12 +72,12 @@ async function verifyGenerationReceipts(generation, mirrorVersion, repositoryRoo
     'candidate package must not be older than the last verified published receipt');
 }
 
-test('public ChatGPT descriptor resolves immutable Project Forge contract v20', async () => {
+test('public ChatGPT descriptor resolves immutable Project Forge contract v21', async () => {
   const value = await descriptor();
   assert.equal(value.schemaVersion, 1);
   assert.equal(value.channel, 'stable');
-  assert.equal(value.contractVersion, 20);
-  assert.equal(value.snapshotPath, 'chatgpt/contracts/v20');
+  assert.equal(value.contractVersion, 21);
+  assert.equal(value.snapshotPath, 'chatgpt/contracts/v21');
   assert.deepEqual(value.documents.map((item) => path.basename(item.path)), requiredDocuments);
 
   const actual = {};
@@ -91,7 +91,7 @@ test('public ChatGPT descriptor resolves immutable Project Forge contract v20', 
     actual[document.path] = createHash('sha256').update(canonicalGitBlob(document.path)).digest('hex');
     declared[document.path] = document.sha256;
   }
-  assert.deepEqual(declared, actual, 'descriptor hashes must match immutable v20 document bytes');
+  assert.deepEqual(declared, actual, 'descriptor hashes must match immutable v21 document bytes');
 });
 
 test('descriptor keeps private foundational source topology out of the active public contract', async () => {
@@ -343,7 +343,7 @@ test('public contract makes one canonical instruction plus one personal profile 
   assert.equal(schema.title, 'Project Forge Developer Profile');
   assert.equal(schema.additionalProperties, false);
   assert.deepEqual(schema.required, ['schemaVersion', 'githubOwner']);
-  assert.match(schema.$id, /mriekki\/project-forge-platform\/main\/chatgpt\/contracts\/v20/);
+  assert.match(schema.$id, /mriekki\/project-forge-platform\/main\/chatgpt\/contracts\/v21/);
 
   for (const forbidden of ['password', 'token', 'secret', `${predecessorLower}State`, 'projectState', 'workItem', 'commitSha']) {
     assert.equal(Object.hasOwn(schema.properties, forbidden), false);
@@ -376,13 +376,16 @@ test('public contract carries acknowledged Project Forge drift continuation safe
   assert.match(joined, /does not authorize committing shared-managed paths/i);
 });
 
-test('public contract defaults Project Forge changes to full lifecycle with visible state changes', async () => {
+test('public contract bounds engineering authority and retains visible progress', async () => {
   const value = await descriptor();
   const rules = await text(contractPath(value, 'PROJECT_RULES.md'));
 
   assert.match(rules, /Default Project Forge lifecycle/);
   assert.match(rules, /Do not require magic wording such as `end-to-end`/);
-  assert.match(rules, /determining whether the public `@mriekki\/project-forge` package actually needs a release/);
+  assert.match(rules, /determine whether the public `@mriekki\/project-forge` package actually needs a release/);
+  assert.match(rules, /does not implicitly authorize merge, release\/publication or Production/);
+  assert.match(rules, /independent exact-head review and meaningful pre-PR acceptance/);
+  assert.match(rules, /only the human Owner may perform it/);
   assert.match(rules, /Progress visibility/);
   assert.match(rules, /\*\*Working:\*\*/);
   assert.match(rules, /\*\*GitHub running:\*\*/);
@@ -427,4 +430,26 @@ test('active public Builder pages use current Project Forge onboarding vocabular
   for (const retired of ['accept-lean', 'lean-doctor', 'lean-platform']) {
     assert.doesNotMatch(joined, new RegExp(retired));
   }
+});
+test('Workflow v2 pages use installed lifecycle and preserve predecessor boundaries', async () => {
+  const value = await descriptor();
+  const existing = await text(contractPath(value, 'EXISTING_PROJECT.md'));
+  const rules = await text(contractPath(value, 'PROJECT_RULES.md'));
+  const discovery = await text(contractPath(value, 'NEW_PROJECT.md'));
+  const setup = await text('chatgpt/SETUP.md');
+  const welcome = await text('WELCOME.md');
+  const active = [existing, rules, discovery, setup, welcome].join('\n');
+  for (const retired of ['/start-work', '/deliver', '/upstream-fix', '/db-lab', '/system-lab', '/next-step', '/wait-what']) assert.equal(active.includes(retired), false, retired);
+  for (const supported of ['/design', '/plan-work-item', '/implement-work-item', '/review-work-item', '/learn']) assert.ok(active.includes(supported), supported);
+  assert.match(existing, /repository's native preflight/);
+  assert.match(existing, /do not assume another repository's CLI/);
+  assert.match(existing, /explicit exact-head approval/);
+  assert.match(existing, /Keep the workaround and handoff unstaged/);
+  assert.match(setup, /installed WORKFLOW\.md/);
+  const previous = JSON.parse(await text('chatgpt/contracts/v20/USER_PROFILE.schema.json'));
+  const successor = JSON.parse(await text(contractPath(value, 'USER_PROFILE.schema.json')));
+  assert.equal(successor.$id, previous.$id.replace('/v20/', '/v21/'));
+  successor.$id = previous.$id;
+  assert.deepEqual(successor, previous);
+  for (const name of ['ADMIN.md', 'ONBOARDING.md']) assert.deepEqual(canonicalGitBlob(`chatgpt/contracts/v21/${name}`), canonicalGitBlob(`chatgpt/contracts/v20/${name}`));
 });

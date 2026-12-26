@@ -1,36 +1,36 @@
 {
   "schemaVersion": 1,
   "channel": "stable",
-  "contractVersion": 20,
-  "snapshotPath": "chatgpt/contracts/v20",
+  "contractVersion": 21,
+  "snapshotPath": "chatgpt/contracts/v21",
   "documents": [
     {
-      "path": "chatgpt/contracts/v20/ADMIN.md",
+      "path": "chatgpt/contracts/v21/ADMIN.md",
       "sha256": "199f92e2b001911d605f72d06ef921d2bf6c445854b25602d75e2a819a8e8e14"
     },
     {
-      "path": "chatgpt/contracts/v20/EXISTING_PROJECT.md",
-      "sha256": "b67c95fb46ce600f3e44898184f67b44697a23f13037bc748aaaf877dab20a12"
+      "path": "chatgpt/contracts/v21/EXISTING_PROJECT.md",
+      "sha256": "85fa1ba19b191d7e12f380f2946b419f22d9319ea9a4c014ef7de3ececfef567"
     },
     {
-      "path": "chatgpt/contracts/v20/NEW_PROJECT.md",
-      "sha256": "f0016ec2f8610af94885e29c58dd81e0c1e78a534d2ea5c34261bf4c43a94a13"
+      "path": "chatgpt/contracts/v21/NEW_PROJECT.md",
+      "sha256": "812bdd1e18d81c09a99e3f33ac826bb5dce147d68945c677353e0343a4783082"
     },
     {
-      "path": "chatgpt/contracts/v20/ONBOARDING.md",
+      "path": "chatgpt/contracts/v21/ONBOARDING.md",
       "sha256": "647a1abd74722b5a884261b38de96991fe4c4989aaabec497d6853879622cb00"
     },
     {
-      "path": "chatgpt/contracts/v20/PROJECT_INSTRUCTIONS.md",
-      "sha256": "325249ccba9d874c42b434530f13eed5001e11b7b5791d2eb94d5075363dcd47"
+      "path": "chatgpt/contracts/v21/PROJECT_INSTRUCTIONS.md",
+      "sha256": "97ac0dee452fd8efd15eaf6319c77c35525dba5b620f5ec90bf5a4035dd7eed9"
     },
     {
-      "path": "chatgpt/contracts/v20/PROJECT_RULES.md",
-      "sha256": "47956f493b29338fb80717b2a12f18e4a65e8f52cfe2f409cf6962c42c259fec"
+      "path": "chatgpt/contracts/v21/PROJECT_RULES.md",
+      "sha256": "49d6428d243ac0c8ee7b0c3a08fbb0da4ccb89fae749260df36ceeb6dba77462"
     },
     {
-      "path": "chatgpt/contracts/v20/USER_PROFILE.schema.json",
-      "sha256": "9e30fd4f55d63a2f7ee179eac82e2b5c57dd6294e1e372dee80b53bfa425dd4a"
+      "path": "chatgpt/contracts/v21/USER_PROFILE.schema.json",
+      "sha256": "be449990d84b49c23b336538f9a8995deea063c3bb1c2dcab70e8952456b8538"
     }
   ],
   "controlPlane": {

@@ -33,12 +33,12 @@ Project Forge asks one material question at a time, recommends choices when usef
 ```mermaid
 flowchart LR
     W["Work Item\nrequirements + plan"] --> I["Implement\nAI-assisted bounded change"]
-    I --> R["Review\nReviewer evidence + meaningful diff"]
+    I --> R["Review\nproportionate to risk"]
     R --> D["Deliver\ncommit · push · PR · CI"]
     D --> M{"Human merge gate"}
     M -->|Approve| P["Post-merge CI\nfinalize + safe cleanup"]
     M -->|Change needed| W
-    R -. optional .-> L["Learn\n/code-walkthrough · /learning-review · /coach"]
+    R -. optional .-> L["Learn\n/learn when requested"]
     L -. returns to work .-> D
 
     H["Human control\nmaterial scope · meaningful diff · merge · release · Production · destructive actions"]
@@ -57,16 +57,7 @@ You remain the decision-maker for material scope, meaningful implementation/diff
 
 ## Learning is optional
 
-Useful learning tools include:
-
-```text
-/code-walkthrough
-/learning-review
-/coach
-/wait-what
-```
-
-Learning is integrated but never blocks delivery. The preferred deeper-learning sequence is `/code-walkthrough <ID>` → `/learning-review <ID>` → targeted `/coach`; `/wait-what` is available for quick re-explanation.
+Use `/learn` when you want an explanation or deeper learning. Learning is optional and never blocks delivery.
 
 ## Your repositories and credentials stay yours
 

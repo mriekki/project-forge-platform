@@ -97,8 +97,8 @@ clone repository
 → open generated .code-workspace in VS Code
 → README welcome page
 → /setup
-→ /progress or /next-step
-→ /start-work <ID>
+→ /progress
+→ follow installed WORKFLOW.md and the current work-item workflow
 ```
 
 A current generated Project configures VS Code to use its `README.md` as the workspace startup page when there is no restored editor state. That README is the single human-facing "welcome / how to get started" front door; you should not need to hunt through several Markdown files before starting setup.
