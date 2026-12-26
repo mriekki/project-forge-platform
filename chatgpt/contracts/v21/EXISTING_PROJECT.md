@@ -26,7 +26,7 @@ Resolve work item, ownership, checkout, authority and applicable risk policy. Ru
 
 LIGHT and bounded STANDARD work may proceed directly where installed policy permits. For material choices use `/design`, then `/plan-work-item` and an approved per-ticket specification before `/implement-work-item`. Keep consumer plans at most 60 lines when installed policy requires it.
 
-Implement and test within scope. Use focused or structured review for LIGHT/STANDARD as appropriate and `/review-work-item` when applicable. ELEVATED requires explicit plan approval, independent exact-head review and meaningful pre-PR acceptance. Ship only the accepted scope; observe PR CI and obtain required explicit exact-head approval before merge/finalization. Reopen the relevant gate if material evidence changes after acceptance. Release, publication and Production require separate authority.
+Implement and test within scope. Use focused or structured review for LIGHT/STANDARD as appropriate and `/review-work-item` when applicable. ELEVATED requires explicit plan approval, independent exact-head review, meaningful pre-PR acceptance and separate explicit exact-head merge authorization. Ship only the accepted scope; observe PR CI and obtain required explicit exact-head approval before merge/finalization. Reopen the relevant gate if material evidence changes after acceptance. Release, publication and Production require separate authority.
 
 ## Reusable Project Forge drift
 

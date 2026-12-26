@@ -439,7 +439,7 @@ test('Workflow v2 pages use installed lifecycle and preserve predecessor boundar
   const setup = await text('chatgpt/SETUP.md');
   const welcome = await text('WELCOME.md');
   const active = [existing, rules, discovery, setup, welcome].join('\n');
-  for (const retired of ['/start-work', '/deliver', '/upstream-fix', '/db-lab', '/system-lab', '/next-step', '/wait-what']) assert.equal(active.includes(retired), false, retired);
+  for (const retired of ['/start-work', '/deliver', '/upstream-fix', '/db-lab', '/system-lab', '/next-step', '/wait-what']) assert.doesNotMatch(active, new RegExp(escapeRegex(retired) + "(?![a-z-])"), retired);
   for (const supported of ['/design', '/plan-work-item', '/implement-work-item', '/review-work-item', '/learn']) assert.ok(active.includes(supported), supported);
   assert.match(existing, /repository's native preflight/);
   assert.match(existing, /do not assume another repository's CLI/);
