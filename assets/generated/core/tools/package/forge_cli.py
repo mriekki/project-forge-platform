@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import argparse
+import base64
+from contextlib import contextmanager
 from datetime import datetime, timezone
 import difflib
 import fnmatch
@@ -38,6 +40,8 @@ SECRET_PATTERNS = (
 SHA_RE = re.compile(r"[0-9a-f]{40}\Z")
 SHA256_RE = re.compile(r"[0-9a-f]{64}\Z")
 VERSION_RE = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+\Z")
+PACKAGE_SUBJECT_RE = re.compile(r"pf-update-[0-9]+(?:\.[0-9]+){2}(?:-[a-z0-9]+(?:[.-][a-z0-9]+)*)?\Z")
+LOCAL_SUBJECT_RE = re.compile(r"local-[0-9a-f]{16}\Z")
 WORK_ITEM_PATTERN = r"(?:FB|EN)-[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*"
 WORK_ITEM_RE = re.compile(WORK_ITEM_PATTERN + r"\Z", re.I)
 RULESET_RULE_TYPES = {
@@ -104,6 +108,16 @@ def git(root: Path, *args: str, check: bool = True) -> str:
 
 def sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
+
+
+def valid_sha512_integrity(value: object) -> bool:
+    if not isinstance(value, str) or not value.startswith("sha512-"):
+        return False
+    try:
+        digest = base64.b64decode(value[7:], validate=True)
+    except ValueError:
+        return False
+    return len(digest) == 64 and base64.b64encode(digest).decode("ascii") == value[7:]
 
 
 def sha256_file(path: Path) -> str:
@@ -1085,6 +1099,13 @@ def spec_slug(value: str) -> str:
     return str(number) if number is not None else identifier.lower()
 
 
+def delivery_slug(value: str) -> str:
+    lowered = value.lower()
+    if LOCAL_SUBJECT_RE.fullmatch(lowered) or PACKAGE_SUBJECT_RE.fullmatch(lowered):
+        return lowered
+    return spec_slug(value)
+
+
 def spec_path_for_slug(active: list[str], slug: str) -> str | None:
     expected = f".project-forge/spec-{slug}.md".casefold()
     matches = [path for path in active if path.casefold() == expected]
@@ -1991,7 +2012,8 @@ def _consume_accept_risk_handshake(
 
 
 def receipt_path(root: Path, slug: str) -> Path:
-    if not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", slug):
+    if not (re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", slug)
+            or PACKAGE_SUBJECT_RE.fullmatch(slug)):
         fail("Unsafe work-item receipt key")
     directory = receipt_directory(root)
     if directory.parent.is_symlink() or directory.is_symlink():
@@ -2021,6 +2043,13 @@ def load_receipt(root: Path, slug: str) -> dict | None:
             or not isinstance(value.get("scope"), list)
             or any(not isinstance(item, str) for item in value["scope"])):
         fail("Work-item receipt schema is invalid")
+    if value.get("kind") == "package-update" or PACKAGE_SUBJECT_RE.fullmatch(slug):
+        if (value.get("kind") != "package-update"
+                or not PACKAGE_SUBJECT_RE.fullmatch(slug)
+                or value["branch"] != "work/project-forge-update-" + slug.removeprefix("pf-update-")
+                or value["risk"] != "standard" or value.get("spec") is not None
+                or not valid_sha512_integrity(value.get("integrity"))):
+            fail("Package-update receipt binding is invalid")
     spec = value.get("spec")
     if spec is not None and (
         not isinstance(spec, dict) or not isinstance(spec.get("path"), str)
@@ -2039,8 +2068,9 @@ def load_receipt(root: Path, slug: str) -> dict | None:
 def write_receipt(root: Path, selector: str | None, branch: str,
                   base: str, head: str, scope: list[str], risk: str,
                   *, max_spec_lines: int = MAX_SPEC_LINES,
-                  validated_spec: tuple[str | None, str | None] | None = None) -> dict:
-    slug = spec_slug(selector) if selector is not None else work_item_from_branch(branch)
+                  validated_spec: tuple[str | None, str | None] | None = None,
+                  kind: str | None = None, package_integrity: str | None = None) -> dict:
+    slug = delivery_slug(selector) if selector is not None else work_item_from_branch(branch)
     if slug is None and branch.startswith("work/") and branch != "work/":
         slug = "local-" + sha256(branch.encode("utf-8"))[:16]
     if slug is None:
@@ -2066,11 +2096,30 @@ def write_receipt(root: Path, selector: str | None, branch: str,
     repo = origin_repository(root) or "local"
     prior = load_receipt(root, slug)
     same_branch_prior = prior if (prior and prior.get("branch") == branch) else None
+    if same_branch_prior and same_branch_prior.get("kind") == "package-update":
+        if kind not in {None, "package-update"}:
+            fail("Package-update receipt kind cannot be changed")
+        kind = "package-update"
+        prior_integrity = same_branch_prior["integrity"]
+        if package_integrity is not None and package_integrity != prior_integrity:
+            fail("Package-update receipt integrity cannot be changed")
+        package_integrity = prior_integrity
+    if kind is not None and kind != "package-update":
+        fail("Unsupported delivery receipt kind")
+    if kind == "package-update" or PACKAGE_SUBJECT_RE.fullmatch(slug):
+        if (kind != "package-update" or not PACKAGE_SUBJECT_RE.fullmatch(slug)
+                or branch != "work/project-forge-update-" + slug.removeprefix("pf-update-")
+                or risk != "standard" or spec_data is not None
+                or not valid_sha512_integrity(package_integrity)):
+            fail("Package-update receipt binding is invalid")
     value = {
         "schemaVersion": 1, "repo": repo, "subject": slug, "branch": branch,
         "base": base, "head": head, "scope": sorted(set(scope)),
         "risk": risk, "spec": spec_data,
     }
+    if kind is not None:
+        value["kind"] = kind
+        value["integrity"] = package_integrity
     if same_branch_prior:
         for counter_key in ("ciReruns", "aiFixRuns"):
             count_val = same_branch_prior.get(counter_key)
@@ -3584,7 +3633,69 @@ def baseline_managed_paths(root: Path) -> set[str]:
     return managed
 
 
-def validate_baselines(root: Path) -> list[dict]:
+def validate_standalone_package_baselines(root: Path) -> list[dict]:
+    root = root.resolve()
+    filenames = {
+        "core": "CORE_BASELINE.json", "deployment": "DEPLOYMENT_BASELINE.json",
+        "authentication": "AUTHENTICATION_BASELINE.json", "feedback": "FEEDBACK_BASELINE.json",
+        "release-notes": "RELEASE_NOTES_BASELINE.json",
+    }
+
+    def read_baseline(relative: str) -> dict:
+        path = root / relative
+        refuse_symlink_components(root, path)
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, UnicodeDecodeError) as exc:
+            raise ValueError("Managed baseline is unavailable or invalid: " + relative) from exc
+        if not isinstance(data, dict):
+            fail("Managed baseline is invalid: " + relative)
+        return data
+
+    project = read_baseline("PROJECT_FORGE_BASELINE.json")
+    components = project.get("components")
+    if (project.get("schemaVersion") != 2 or project.get("package") != "@mriekki/project-forge"
+            or not VERSION_RE.fullmatch(str(project.get("version", "")))
+            or not re.fullmatch(r"[a-z0-9-]{1,100}", str(project.get("profile", "")))
+            or not isinstance(components, dict) or "core" not in components
+            or set(components) - set(filenames)):
+        fail("Standalone Project Forge baseline identity is invalid")
+    seen: set[str] = set()
+    for component, recorded in components.items():
+        baseline = read_baseline(filenames[component])
+        if (not isinstance(recorded, dict) or baseline.get("schemaVersion") != 2
+                or baseline.get("component") != component
+                or not SHA_RE.fullmatch(str(recorded.get("revision", "")))
+                or not isinstance(recorded.get("distribution"), str) or not recorded["distribution"]
+                or any(baseline.get(key) != recorded.get(key)
+                       for key in ("revision", "distribution", "version"))
+                or (component == "core" and not isinstance(recorded.get("version"), str))):
+            fail("Standalone component baseline identity differs: " + component)
+        rows = baseline.get("managedPaths")
+        if not isinstance(rows, list) or not rows:
+            fail("Standalone component has no managed paths: " + component)
+        for row in rows:
+            if not isinstance(row, dict) or not isinstance(row.get("path"), str):
+                fail("Standalone component managed path is invalid: " + component)
+            relative = safe_relative(row["path"])
+            digest = row.get("sha256")
+            if relative in seen or not isinstance(digest, str) or not SHA256_RE.fullmatch(digest):
+                fail("Standalone component managed path or digest is invalid: " + relative)
+            seen.add(relative)
+            path = root / relative
+            refuse_symlink_components(root, path)
+            if not path.is_file() or sha256_file(path) != digest:
+                fail("Standalone managed file is missing or differs: " + relative)
+    return [{"path": "PROJECT_FORGE_BASELINE.json", "exitCode": 0,
+             "outputTail": f"PASS standalone managed baselines ({len(seen)} files)"}]
+
+
+def validate_baselines(root: Path, *, allow_standalone: bool = False) -> list[dict]:
+    managed = root / "tools/project-forge-package/check-managed-baselines.py"
+    bootstrap = root / "PROJECT_BOOTSTRAP.json"
+    if (allow_standalone and not managed.exists() and not managed.is_symlink()
+            and not bootstrap.exists() and not bootstrap.is_symlink()):
+        return validate_standalone_package_baselines(root)
     results = baseline_checks(root)
     failures = [item for item in results if item["exitCode"] != 0]
     if failures:
@@ -4356,7 +4467,7 @@ def resolve_delivery_receipt(
         return matches[0] if matches else None
 
     if work_item is not None:
-        slug = spec_slug(work_item)
+        slug = delivery_slug(work_item)
         receipt = load_receipt(root, slug)
         if receipt is None or receipt["repo"].lower() != repo.lower():
             fail(f"No matching local delivery receipt for work item {slug}")
@@ -4714,6 +4825,47 @@ def prune_spec_archive(root: Path, current_relative: str) -> None:
             raise ValueError("Unable to prune an old spec archive entry") from exc
 
 
+def unverified_update_candidate(root: Path) -> str | None:
+    branch = git(root, "branch", "--show-current")
+    if branch != "main" and not branch.startswith("work/project-forge-update-"):
+        return None
+    base = local_branch_sha(root, "main")
+    if base is None:
+        return None
+    try:
+        original = json.loads(subprocess_bytes(root, "show", base + ":PROJECT_FORGE_BASELINE.json"))
+    except (OSError, ValueError, UnicodeDecodeError):
+        return None
+    if not isinstance(original, dict):
+        return None
+    before = original.get("version")
+    if not isinstance(before, str) or not VERSION_RE.fullmatch(before):
+        return None
+    candidates = set()
+    for relative in ("PROJECT_FORGE_BASELINE.json", "PROJECT_BOOTSTRAP.json"):
+        path = root / relative
+        refuse_symlink_components(root, path)
+        if not path.is_file():
+            continue
+        try:
+            current = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, UnicodeDecodeError):
+            continue
+        if relative == "PROJECT_BOOTSTRAP.json" and isinstance(current, dict):
+            generation = current.get("generation")
+            current = generation.get("project-forge") if isinstance(generation, dict) else None
+        if not isinstance(current, dict):
+            continue
+        after = current.get("version")
+        if (isinstance(after, str) and VERSION_RE.fullmatch(after)
+                and tuple(map(int, after.split("."))) > tuple(map(int, before.split(".")))
+                and current.get("package") == "@mriekki/project-forge"
+                and current.get("profile") == original.get("profile")
+                and branch in {"main", "work/project-forge-update-" + after}):
+            candidates.add(after)
+    return next(iter(candidates)) if len(candidates) == 1 else None
+
+
 def observe_delivery(
     root: Path, pr_number: int | None = None, *,
     work_item: str | None = None, allow_idle: bool = False,
@@ -4731,6 +4883,16 @@ def observe_delivery(
     else:
         receipt, pr = resolve_delivery_receipt(root, repo, pr_number)
     if receipt is None:
+        version = unverified_update_candidate(root)
+        if version is not None:
+            result = delivery_payload(
+                "BLOCKED", error="Unverified package-update candidate requires a verified preview.",
+                next_action="Preview and verify the candidate before applying the update.",
+            )
+            result["updateCandidate"] = {"version": version}
+            return result
+        if git(root, "status", "--porcelain=v1", "--untracked-files=all"):
+            fail("Uncommitted tracked or untracked changes prevent a clean delivery status; inspect and preserve them before continuing")
         return delivery_payload(
             "IDLE", next_action="Up to date — no pending deliveries on main.",
         )
@@ -4909,6 +5071,9 @@ def delivery_status(
 
 
 def delivery_issue(root: Path, repo: str, selector: str) -> dict:
+    if (LOCAL_SUBJECT_RE.fullmatch(selector.lower())
+            or PACKAGE_SUBJECT_RE.fullmatch(selector.lower())):
+        return {"status": "not-applicable", "number": None}
     try:
         if github_repository(root).casefold() != repo.casefold():
             fail("Issue repository does not match the delivery repository")
@@ -5332,6 +5497,8 @@ def pr_closure_evidence(pr: dict, repo: str | None = None) -> dict:
 
 def _sync_verified_pr_issue_status(root: Path, receipt: dict, pr: dict) -> dict:
     target_issue = delivery_issue(root, receipt["repo"], receipt["subject"])
+    if target_issue["status"] == "not-applicable":
+        return {"status": "not-applicable", "target": "In review", "issueNumber": None}
     if target_issue["status"] != "verified":
         return {
             "status": "skipped",
@@ -5366,6 +5533,9 @@ def _sync_verified_pr_issue_status(root: Path, receipt: dict, pr: dict) -> dict:
 
 
 def _sync_merged_issue_status(root: Path, receipt: dict, pr: dict) -> dict:
+    if (LOCAL_SUBJECT_RE.fullmatch(receipt["subject"])
+            or PACKAGE_SUBJECT_RE.fullmatch(receipt["subject"])):
+        return {"status": "not-applicable", "target": "Done", "issueNumber": None}
     approved_content = receipt.get("approvedPrContentSha256")
     if (not isinstance(approved_content, str)
             or pr_content_sha256(pr) != approved_content):
@@ -5993,6 +6163,16 @@ def rebase_delivery_branch(
     root = root.resolve()
     if git_operations_active(root) or not tracked_worktree_clean(root):
         fail("Clean tracked worktree changes before syncing with origin/main")
+    package_update = receipt.get("kind") == "package-update"
+    if package_update:
+        if load_receipt(root, receipt["subject"]) != receipt:
+            fail("Package-update receipt changed before sync")
+        allowed = [safe_relative(path) for path in receipt["scope"]]
+        if len(allowed) != len(set(allowed)):
+            fail("Package-update receipt scope contains duplicate paths")
+        _, before_paths = committed_paths(root, receipt["base"], receipt["head"])
+        if set(before_paths) != set(allowed):
+            fail("Package-update receipt scope differs from the committed update")
     branches = worktree_branches(root)
     if branches.get(receipt["branch"]) not in {None, str(root)}:
         fail(f"Branch {receipt['branch']} is checked out in another worktree")
@@ -6057,13 +6237,21 @@ def rebase_delivery_branch(
                     if not meta["withinLimit"] or meta["sha256"] != spec_sha:
                         fail("Bound spec changed or exceeded line limit before rebase validation")
                 allowed = list(receipt["scope"])
-                validate_permanent_docs_impact(
-                    root, base_sha=new_base, selector=receipt["subject"],
-                    selected_spec=selected_spec, active_specs=active_specs,
-                    spec_sha256=spec_sha, allow_paths=allowed,
-                    doc_impact="none" if selected_spec is None else None,
-                )
-                validate_baselines(root)
+                if package_update:
+                    _, synced_paths = committed_paths(root, new_base, new_head)
+                    if set(synced_paths) != set(allowed):
+                        fail("Package-update scope changed during sync")
+                else:
+                    validate_permanent_docs_impact(
+                        root, base_sha=new_base, selector=receipt["subject"],
+                        selected_spec=selected_spec, active_specs=active_specs,
+                        spec_sha256=spec_sha, allow_paths=allowed,
+                        doc_impact="none" if selected_spec is None else None,
+                    )
+                if package_update:
+                    validate_baselines(root, allow_standalone=True)
+                else:
+                    validate_baselines(root)
                 scan_candidate_blobs(
                     root, new_base, new_head, allowed,
                     allow_main_sync_merge=has_open_pr,
@@ -6349,15 +6537,64 @@ def _cockpit_with_status_sync(report: dict, status_sync: dict | list | None) -> 
         if not isinstance(diagnostic, str) or not diagnostic:
             continue
         item = entry.get("workItem")
-        if not item:
-            subject = report.get("deliverySubject")
-            item = subject.get("workItem") if isinstance(subject, dict) else None
+        if not item and type(entry.get("issueNumber")) is int and entry["issueNumber"] > 0:
+            item = str(entry["issueNumber"])
         context = f" for {_work_item_label(str(item))}" if item else ""
         details.append(f"Issue status sync{context}: {diagnostic}")
     if details:
         report["detail"] = "\n".join(
             part for part in [str(report.get("detail") or ""), *details] if part
         )
+    return report
+
+
+def completed_cockpit_delivery_report(
+    before: dict, after: dict, applied: dict, *, slug: str, pr_number: int,
+    phase: str,
+) -> dict:
+    report = dict(before)
+    headline = (
+        f"Delivered {_work_item_label(slug)} — PR #{pr_number} merged & local checkout cleaned up"
+        if phase == "merge-and-cleanup" else
+        f"Cleanup complete for {_work_item_label(slug)} (PR #{pr_number})"
+    )
+    detail = "Local main fast-forwarded, work branch deleted, spec archived, and receipt retired."
+    if after.get("cockpitState") != "IDLE":
+        pending = [after.get("headline"), after.get("detail"), after.get("error")]
+        pending = list(dict.fromkeys(value for value in pending if isinstance(value, str) and value))
+        if pending:
+            detail += "\nOther status: " + " ".join(pending)
+    report.update({
+        "cockpitState": "COMPLETE",
+        "state": "COMPLETE",
+        "deliverySubject": applied.get("subject"),
+        "headline": headline,
+        "detail": detail,
+        "error": after.get("error"),
+        "risk": None,
+        "scope": [],
+        "mappedNpmImpact": None,
+        "specPath": None,
+        "review": None,
+        "issue": None,
+        "failureDigest": None,
+        "activeDeliveries": [
+            {**item, "selected": False} for item in after.get("activeDeliveries", [])
+        ],
+        "housekeepingCount": after.get("housekeepingCount", 0),
+        "action": None,
+        "secondaryAction": None,
+    })
+    identity_basis = {
+        "cockpitState": report["cockpitState"],
+        "repo": report.get("repo"),
+        "deliverySubject": report["deliverySubject"],
+        "prContentSha256": (report.get("prClosure") or {}).get("contentSha256"),
+        "reviewHead": (report.get("review") or {}).get("head"),
+        "reviewVerdict": (report.get("review") or {}).get("verdict"),
+        "updateCandidate": report.get("updateCandidate"),
+    }
+    report["subject"] = sha256(json.dumps(identity_basis, sort_keys=True).encode("utf-8"))
     return report
 
 
@@ -6371,7 +6608,7 @@ def build_cockpit_delivery_report(
     repo = verified_origin(root)
     if work_item is not None and not strict_work_item:
         try:
-            if load_receipt(root, spec_slug(work_item)) is None:
+            if load_receipt(root, delivery_slug(work_item)) is None:
                 work_item = None
         except ValueError:
             pass
@@ -6533,6 +6770,10 @@ def build_cockpit_delivery_report(
         detail = "Pull request merged, local main synced, branch cleaned up, and spec archived."
     elif state == "MISSING_EVIDENCE":
         headline = f"Missing spec evidence for {label}"
+    elif state == "BLOCKED" and isinstance(report.get("updateCandidate"), dict):
+        headline = "Unverified Project Forge update candidate"
+        detail = "Preview and verify the exact update before finalizing; unrelated changes are preserved."
+        action = {"id": "finalize-update", "label": "Finalize Update Branch & Receipt (0 Tokens)"}
 
     identity_basis = {
         "cockpitState": state,
@@ -6541,6 +6782,7 @@ def build_cockpit_delivery_report(
         "prContentSha256": (pr_closure or {}).get("contentSha256"),
         "reviewHead": (review or {}).get("head"),
         "reviewVerdict": (review or {}).get("verdict"),
+        "updateCandidate": report.get("updateCandidate"),
     }
     subject_digest = sha256(json.dumps(identity_basis, sort_keys=True).encode("utf-8"))
     return {
@@ -6552,6 +6794,7 @@ def build_cockpit_delivery_report(
         "headline": headline,
         "detail": detail,
         "error": report.get("error"),
+        "updateCandidate": report.get("updateCandidate"),
         "risk": receipt.get("risk") if receipt else None,
         "scope": receipt.get("scope", []) if receipt else [],
         "mappedNpmImpact": receipt.get("mappedNpmImpact") if receipt else None,
@@ -6775,13 +7018,10 @@ def orchestrate_delivery(
         if applied.get("error"):
             fail(applied["error"])
         if phase == "merge-and-cleanup" and applied["state"] == "COMPLETE":
-            done_view = build_cockpit_delivery_report(root, source=source, emit=emit)
-            if done_view["cockpitState"] == "IDLE":
-                done_view["cockpitState"] = "COMPLETE"
-                done_view["state"] = "COMPLETE"
-                done_view["deliverySubject"] = applied.get("subject")
-                done_view["headline"] = f"Delivered {_work_item_label(slug)} — PR #{cur_pr_num} merged & local checkout cleaned up"
-                done_view["detail"] = "Local main fast-forwarded, work branch deleted, spec archived, and receipt retired."
+            after = build_cockpit_delivery_report(root, source=source, emit=emit)
+            done_view = completed_cockpit_delivery_report(
+                before, after, applied, slug=slug, pr_number=int(cur_pr_num), phase=phase,
+            )
             return _cockpit_with_status_sync(done_view, applied.get("statusSync"))
         report = build_cockpit_delivery_report(
             root, work_item=slug, pr_number=int(cur_pr_num), source=source, emit=emit,
@@ -6801,13 +7041,13 @@ def orchestrate_delivery(
         )
         if applied.get("error"):
             fail(applied["error"])
-        done_view = build_cockpit_delivery_report(root, source=source, emit=emit)
-        if applied["state"] == "COMPLETE" and done_view["cockpitState"] == "IDLE":
-            done_view["cockpitState"] = "COMPLETE"
-            done_view["state"] = "COMPLETE"
-            done_view["deliverySubject"] = applied.get("subject")
-            done_view["headline"] = f"Cleanup complete for {_work_item_label(slug)} (PR #{cur_pr_num})"
-            done_view["detail"] = "Local main fast-forwarded, work branch deleted, spec archived, and receipt retired."
+        after = build_cockpit_delivery_report(root, source=source, emit=emit)
+        done_view = (
+            completed_cockpit_delivery_report(
+                before, after, applied, slug=slug, pr_number=int(cur_pr_num), phase=phase,
+            )
+            if applied["state"] == "COMPLETE" else after
+        )
         return _cockpit_with_status_sync(done_view, applied.get("statusSync"))
 
     fail(f"Unhandled orchestration phase: {phase}")
@@ -7061,8 +7301,642 @@ def external_temp_dir(root: Path):
 
 def npm_integrity(path: Path) -> str:
     digest = hashlib.sha512(path.read_bytes()).digest()
-    import base64
     return "sha512-" + base64.b64encode(digest).decode("ascii")
+
+
+def verified_package_target(root: Path, installed: dict, version: str | None = None) -> dict:
+    package = "@mriekki/project-forge"
+    if (installed.get("schemaVersion") not in (1, 2)
+            or installed.get("package") != package
+            or not VERSION_RE.fullmatch(str(installed.get("version", "")))
+            or not re.fullmatch(r"[a-z0-9-]{1,100}", str(installed.get("profile", "")))
+            or not isinstance(installed.get("components"), dict)
+            or "core" not in installed["components"]):
+        fail("Package-managed Project baseline is unavailable or invalid")
+    if version is not None and not VERSION_RE.fullmatch(version):
+        fail("Version must have X.Y.Z form")
+    public_repo = "mriekki/project-forge-platform"
+    prefix = "repos/" + public_repo
+
+    def public_json(endpoint: str) -> dict:
+        value = gh_json(root, public_repo, [
+            "api", "--hostname", "github.com", "--method", "GET", endpoint,
+        ])
+        if not isinstance(value, dict):
+            fail("Pinned public package evidence is invalid")
+        return value
+
+    branch = public_json(prefix + "/branches/main")
+    commit = (branch.get("commit") or {}).get("sha")
+    if not isinstance(commit, str) or not SHA_RE.fullmatch(commit):
+        fail("Public stable descriptor commit is unavailable")
+
+    def public_bytes(relative: str) -> bytes:
+        result = public_json(prefix + "/contents/" + relative + "?ref=" + commit)
+        if result.get("type") != "file" or result.get("encoding") != "base64":
+            fail("Pinned public package evidence is unavailable")
+        try:
+            return base64.b64decode("".join(result["content"].split()), validate=True)
+        except (KeyError, ValueError, TypeError) as exc:
+            raise ValueError("Pinned public package evidence is malformed") from exc
+
+    def parse(data: bytes) -> dict:
+        try:
+            value = json.loads(data)
+        except (UnicodeDecodeError, ValueError) as exc:
+            raise ValueError("Pinned public package evidence is malformed") from exc
+        if not isinstance(value, dict):
+            fail("Pinned public package evidence is malformed")
+        return value
+
+    descriptor = parse(public_bytes("chatgpt/current.json"))
+    generation = descriptor.get("generation")
+    if not isinstance(generation, dict):
+        fail("Stable descriptor generation is invalid")
+    stable = generation.get("packageVersion")
+    profiles = generation.get("optionalProfiles", [])
+    if (descriptor.get("schemaVersion") != 1 or descriptor.get("channel") != "stable"
+            or generation.get("package") != package
+            or not isinstance(stable, str) or not VERSION_RE.fullmatch(stable)
+            or not isinstance(profiles, list)
+            or installed["profile"] not in [generation.get("profile"), *profiles]):
+        fail("Stable package/profile evidence does not match the installed Project")
+    snapshot = descriptor.get("snapshotPath")
+    documents = descriptor.get("documents")
+    required = {
+        "ADMIN.md", "EXISTING_PROJECT.md", "NEW_PROJECT.md", "ONBOARDING.md",
+        "PROJECT_INSTRUCTIONS.md", "PROJECT_RULES.md", "USER_PROFILE.schema.json",
+    }
+    if (not isinstance(snapshot, str) or not re.fullmatch(r"chatgpt/contracts/v[0-9]+", snapshot)
+            or not isinstance(documents, list) or len(documents) != len(required)
+            or any(not isinstance(doc, dict) for doc in documents)
+            or {doc.get("path") for doc in documents} != {snapshot + "/" + name for name in required}):
+        fail("Immutable contract descriptor is invalid")
+    for doc in documents:
+        digest = doc.get("sha256")
+        if not isinstance(digest, str) or not SHA256_RE.fullmatch(digest):
+            fail("Immutable contract descriptor digest is invalid")
+        if sha256(public_bytes(doc["path"])) != digest:
+            fail("Immutable contract digest mismatch")
+    target = version or stable
+    if tuple(map(int, target.split("."))) < tuple(map(int, installed["version"].split("."))):
+        fail("Package downgrade is not supported")
+    receipt = parse(public_bytes("release/receipts/" + target + ".json"))
+    artifact = receipt.get("artifact")
+    publication = receipt.get("publication")
+    source = receipt.get("source")
+    components = receipt.get("components")
+    identity = receipt.get("package")
+    if (receipt.get("schemaVersion") not in (2, 3) or not isinstance(identity, dict)
+            or identity.get("name") != package or identity.get("version") != target
+            or not SHA_RE.fullmatch(str(receipt.get("platformSource", "")))
+            or not isinstance(publication, dict) or publication.get("registryIdentity") != "verified"
+            or publication.get("neutralNpxSmoke") != "verified"
+            or publication.get("publisher") != "github-oidc"
+            or not isinstance(publication.get("provenance"), dict)
+            or publication["provenance"].get("signed") is not True
+            or not isinstance(artifact, dict)
+            or not SHA256_RE.fullmatch(str(artifact.get("releaseCandidateSha256", "")))
+            or not valid_sha512_integrity(artifact.get("registryIntegrity"))
+            or not SHA_RE.fullmatch(str(artifact.get("registryShasum", "")))
+            or not isinstance(components, dict)
+            or any(not isinstance(components.get(key), dict)
+                   or not SHA_RE.fullmatch(str(components[key].get("revision", "")))
+                   for key in installed["components"])
+            or not isinstance(source, dict)
+            or not VERSION_RE.fullmatch(str(source.get("previousVersion", "")))
+            or not SHA256_RE.fullmatch(str(source.get("previousReceiptSha256", "")))):
+        fail("Published package receipt identity evidence is incomplete")
+    if sha256(public_bytes("release/receipts/" + source["previousVersion"] + ".json")) != source["previousReceiptSha256"]:
+        fail("Published package receipt predecessor digest mismatch")
+    npm = shutil.which("npm")
+    if not npm:
+        fail("npm is required to verify the exact package identity")
+    with external_temp_dir(root) as cache:
+        result = run(
+            [npm, "view", package + "@" + target, "version", "dist.integrity",
+             "dist.shasum", "--json"], root, timeout=60, check=False,
+            env={"npm_config_cache": cache},
+        )
+        if result.returncode:
+            fail("Exact package registry identity is unavailable")
+        try:
+            registry = json.loads(result.stdout)
+        except ValueError as exc:
+            raise ValueError("Exact package registry identity is invalid") from exc
+    if (not isinstance(registry, dict) or registry.get("version") != target
+            or registry.get("dist.integrity") != artifact["registryIntegrity"]
+            or registry.get("dist.shasum") != artifact["registryShasum"]):
+        fail("Exact package registry identity differs from the published receipt")
+    return {"version": target, "integrity": artifact["registryIntegrity"],
+            "publicCommit": commit, "stableVersion": stable,
+            "components": {key: components[key]["revision"] for key in installed["components"]}}
+
+
+def update_file_state(root: Path, relative: str) -> dict | None:
+    path = root / safe_relative(relative)
+    refuse_symlink_components(root, path)
+    try:
+        info = path.stat()
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(info.st_mode):
+        fail("Update candidate must be a regular file: " + relative)
+    return {
+        "sha256": sha256_file(path),
+        "mode": "100755" if info.st_mode & 0o111 else "100644",
+    }
+
+
+def committed_update_state(root: Path, commit: str, relative: str) -> dict | None:
+    raw = subprocess_bytes(root, "--literal-pathspecs", "ls-tree", "-z", commit, "--", relative)
+    if not raw:
+        return None
+    rows = raw.split(b"\0")
+    if len(rows) != 2 or rows[1]:
+        fail("Update candidate Git path is ambiguous")
+    try:
+        metadata, name = rows[0].split(b"\t", 1)
+        mode, kind, oid = metadata.decode("ascii").split(" ")
+        name_text = name.decode("utf-8")
+    except (ValueError, UnicodeDecodeError) as exc:
+        raise ValueError("Update candidate Git path is malformed") from exc
+    if name_text != relative or kind != "blob" or mode not in {"100644", "100755"}:
+        fail("Update candidate must be a regular tracked file: " + relative)
+    return {"sha256": sha256(subprocess_bytes(root, "cat-file", "blob", oid)), "mode": mode}
+
+
+def index_update_state(root: Path, relative: str) -> dict | None:
+    raw = subprocess_bytes(root, "--literal-pathspecs", "ls-files", "--stage", "-z", "--", relative)
+    if not raw:
+        return None
+    rows = raw.split(b"\0")
+    if len(rows) != 2 or rows[1]:
+        fail("Update index path is ambiguous or unmerged")
+    try:
+        metadata, name = rows[0].split(b"\t", 1)
+        mode, oid, stage = metadata.decode("ascii").split(" ")
+        name_text = name.decode("utf-8")
+    except (ValueError, UnicodeDecodeError) as exc:
+        raise ValueError("Update index path is malformed") from exc
+    if name_text != relative or stage != "0" or mode not in {"100644", "100755"}:
+        fail("Update index contains an unsupported file: " + relative)
+    return {"sha256": sha256(subprocess_bytes(root, "cat-file", "blob", oid)), "mode": mode}
+
+
+def update_managed_paths(root: Path) -> set[str]:
+    result: set[str] = set()
+    for relative in (
+        "CORE_BASELINE.json", "DEPLOYMENT_BASELINE.json", "AUTHENTICATION_BASELINE.json",
+        "FEEDBACK_BASELINE.json", "RELEASE_NOTES_BASELINE.json",
+    ):
+        path = root / relative
+        refuse_symlink_components(root, path)
+        if not path.exists():
+            continue
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            rows = data["managedPaths"]
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            raise ValueError("Update managed baseline is invalid: " + relative) from exc
+        if not isinstance(rows, list) or any(
+            not isinstance(row, dict) or not isinstance(row.get("path"), str) for row in rows
+        ):
+            fail("Update managed baseline paths are invalid: " + relative)
+        result.update(safe_relative(row["path"]) for row in rows)
+    return result
+
+
+@contextmanager
+def reconstruct_package_update(root: Path, base: str, target: dict):
+    if not SHA_RE.fullmatch(base):
+        fail("Exact update base commit is required")
+    if not VERSION_RE.fullmatch(str(target.get("version", ""))):
+        fail("Verified update version is invalid")
+    if not valid_sha512_integrity(target.get("integrity")):
+        fail("Verified update integrity is invalid")
+    npm = shutil.which("npm")
+    if not npm:
+        fail("npm is required to reconstruct the update")
+    with external_temp_dir(root) as holder_name:
+        holder = Path(holder_name)
+        candidate = holder / "candidate"
+        cache = holder / "npm-cache"
+        cloned = run(
+            ["git", "-c", "core.autocrlf=false", "clone", "--quiet", "--no-hardlinks",
+             "--no-checkout", "--", str(root), str(candidate)],
+            root, timeout=300, check=False,
+        )
+        if cloned.returncode:
+            fail("Unable to reconstruct the update in an isolated checkout")
+        switched = run(["git", "switch", "--detach", base], candidate, timeout=120, check=False)
+        if switched.returncode or git(candidate, "rev-parse", "HEAD") != base:
+            fail("Isolated update checkout does not match the verified base")
+        original_managed = update_managed_paths(candidate)
+        packed = run(
+            [npm, "pack", "@mriekki/project-forge@" + target["version"], "--ignore-scripts",
+             "--json", "--pack-destination", str(holder)],
+            root, timeout=180, check=False, env={"npm_config_cache": str(cache)},
+        )
+        if packed.returncode:
+            fail("Unable to fetch the exact update package")
+        try:
+            values = json.loads(packed.stdout)
+            filename = values[0]["filename"]
+        except (ValueError, TypeError, IndexError, KeyError) as exc:
+            raise ValueError("Exact package download response is invalid") from exc
+        if (not isinstance(filename, str) or Path(filename).name != filename
+                or filename in {"", ".", ".."}):
+            fail("Exact package download filename is unsafe")
+        tarball = holder / filename
+        if tarball.is_symlink() or not tarball.is_file():
+            fail("Exact package archive is unavailable")
+        if npm_integrity(tarball) != target["integrity"]:
+            fail("Package archive SHA-512 integrity mismatch")
+        if package_version_from_tarball(tarball) != target["version"]:
+            fail("Package archive version differs from the verified target")
+        applied = run(
+            [sys.executable, "-B", str(Path(__file__).resolve()), "update-package",
+             "--root", str(candidate), "--tarball", str(tarball), "--version",
+             target["version"], "--expected-integrity", target["integrity"], "--apply"],
+            root, timeout=1200, check=False, env={"npm_config_cache": str(cache)},
+        )
+        if applied.returncode:
+            fail("Isolated package update failed; inspect the verified package and baseline")
+        after_package = changed_paths(candidate)
+        package_paths = set(after_package["staged"] + after_package["unstaged"] + after_package["untracked"])
+        package_paths.update(
+            path for path in original_managed | update_managed_paths(candidate)
+            if committed_update_state(candidate, base, path) != update_file_state(candidate, path)
+        )
+        package_states = {path: update_file_state(candidate, path) for path in package_paths}
+        package_root = holder / "package-state"
+        for path, state in package_states.items():
+            if state is not None:
+                destination = package_root / safe_relative(path)
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(candidate / path, destination)
+                destination.chmod(0o755 if state["mode"] == "100755" else 0o644)
+        migration = migrate_consumer(candidate, apply=True)
+        if migration.get("archivedLegacySpec") is not None:
+            fail("Legacy spec archival cannot be included in an update reconstruction")
+        after_migration = changed_paths(candidate)
+        paths = sorted(package_paths | set(
+            after_migration["staged"] + after_migration["unstaged"] + after_migration["untracked"]
+        ) | {safe_relative(item["path"]) for item in migration.get("changes", [])})
+        base_states = {path: committed_update_state(candidate, base, path) for path in paths}
+        final_states = {path: update_file_state(candidate, path) for path in paths}
+        yield {
+            "root": candidate, "packageRoot": package_root, "paths": paths, "base": base_states,
+            "package": {path: package_states.get(path, base_states[path]) for path in paths},
+            "final": final_states,
+            "scope": [path for path in paths if base_states[path] != final_states[path]],
+        }
+
+
+@contextmanager
+def observe_package_update(root: Path, version: str | None = None,
+                           expected_integrity: str | None = None):
+    root = root.resolve()
+    state = git_state(root)
+    source_registry = root / "config/platform-development.json"
+    if source_registry.is_symlink():
+        fail("Source workspace registry symlink refused")
+    if source_registry.is_file():
+        try:
+            registry = json.loads(source_registry.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise ValueError("Workspace registry is invalid") from exc
+        if isinstance(registry, dict) and registry.get("kind") == "project-forge-internal-development-registry":
+            fail("Source is not a consumer package-update workspace")
+    repo = verified_origin(root)
+    if git_operations_active(root):
+        fail("A Git operation is in progress")
+    base = local_branch_sha(root, "main")
+    if (base is None or live_branch_sha(root, "main") != base
+            or git(root, "rev-parse", "--verify", "refs/remotes/origin/main", check=False) != base):
+        fail("Local main and its origin tracking reference must match live origin/main")
+    try:
+        installed = json.loads(subprocess_bytes(root, "show", base + ":PROJECT_FORGE_BASELINE.json"))
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise ValueError("Committed Project Forge baseline is unavailable or invalid") from exc
+    if not isinstance(installed, dict):
+        fail("Committed Project Forge baseline is invalid")
+    target = verified_package_target(root, installed, version)
+    if expected_integrity is not None and expected_integrity != target["integrity"]:
+        fail("Expected integrity differs from the verified published package")
+    branch = "work/project-forge-update-" + target["version"]
+    subject = "pf-update-" + target["version"]
+    if state["branch"] not in {"main", branch}:
+        fail("Select main or the matching Project Forge update branch")
+    branches = worktree_branches(root)
+    if branch in branches and branches[branch] != str(root):
+        fail("The matching update branch is checked out in another worktree")
+    head = state["head"]
+    committed = head != base
+    if committed:
+        if state["branch"] != branch:
+            fail("Update checkout differs from the verified main base")
+        parents = git(root, "rev-list", "--parents", "-n", "1", head).split()
+        title = git(root, "log", "-1", "--format=%s", head)
+        if parents != [head, base] or title != "Upgrade Project Forge to " + target["version"]:
+            fail("Update branch contains unexpected commits")
+    receipt = load_receipt(root, subject)
+    if receipt is not None and (
+        receipt.get("kind") != "package-update" or receipt["repo"].lower() != repo.lower()
+        or receipt["branch"] != branch or receipt["base"] != base
+        or receipt["head"] != local_branch_sha(root, branch)
+        or receipt["integrity"] != target["integrity"]
+    ):
+        fail("Existing update receipt does not match the observed checkout")
+    with reconstruct_package_update(root, base, target) as candidate:
+        candidate_root = candidate["root"]
+        umbrella_path = candidate_root / "PROJECT_FORGE_BASELINE.json"
+        refuse_symlink_components(candidate_root, umbrella_path)
+        try:
+            umbrella = json.loads(umbrella_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise ValueError("Reconstructed Project Forge baseline is unavailable or invalid") from exc
+        if (not isinstance(umbrella, dict)
+                or umbrella.get("package") != installed.get("package")
+                or umbrella.get("version") != target["version"]
+                or umbrella.get("profile") != installed.get("profile")
+                or not isinstance(umbrella.get("components"), dict)
+                or set(umbrella["components"]) != set(installed["components"])
+                or any(not isinstance(umbrella["components"].get(key), dict)
+                       or umbrella["components"][key].get("revision") != revision
+                       for key, revision in target["components"].items())):
+            fail("Reconstructed package profile or component identity differs from the published receipt")
+        if committed_update_state(root, base, "PROJECT_BOOTSTRAP.json") is not None:
+            bootstrap_path = candidate_root / "PROJECT_BOOTSTRAP.json"
+            refuse_symlink_components(candidate_root, bootstrap_path)
+            try:
+                bootstrap = json.loads(bootstrap_path.read_text(encoding="utf-8"))
+                selected = bootstrap["generation"]["project-forge"]
+            except (OSError, ValueError, KeyError, TypeError) as exc:
+                raise ValueError("Reconstructed bootstrap package identity is invalid") from exc
+            if (not isinstance(selected, dict) or selected.get("package") != installed["package"]
+                    or selected.get("version") != target["version"]
+                    or selected.get("profile") != installed["profile"]
+                    or selected.get("integrity") != target["integrity"]):
+                fail("Reconstructed bootstrap package identity differs from the verified target")
+        if not validate_baselines(candidate_root, allow_standalone=True):
+            fail("Managed-baseline verification is unavailable in the reconstructed candidate")
+        paths = candidate["paths"]
+        allowed = set(paths)
+        changed = changed_paths(root)
+        unexpected = set(changed["staged"] + changed["unstaged"] + changed["untracked"]) - allowed
+        if unexpected:
+            fail("Unrelated worktree or index changes prevent the update: " + ", ".join(sorted(unexpected)))
+        if committed:
+            _, delivered = committed_paths(root, base, head)
+            if set(delivered) != set(candidate["scope"]):
+                fail("Update commit scope differs from the verified candidate")
+            for path in paths:
+                if committed_update_state(root, head, path) != candidate["final"][path]:
+                    fail("Update commit differs from the verified candidate: " + path)
+            if any(changed.values()):
+                fail("Committed update checkout contains additional changes")
+        else:
+            for path in paths:
+                permitted = (candidate["base"][path], candidate["package"][path], candidate["final"][path])
+                if update_file_state(root, path) not in permitted or index_update_state(root, path) not in permitted:
+                    fail("Update path differs from the verified candidate: " + path)
+        if receipt is not None:
+            receipt_head = receipt["head"]
+            parents = git(root, "rev-list", "--parents", "-n", "1", receipt_head).split()
+            title = git(root, "log", "-1", "--format=%s", receipt_head)
+            _, delivered = committed_paths(root, base, receipt_head)
+            if (any(changed.values()) or parents != [receipt_head, base]
+                    or title != "Upgrade Project Forge to " + target["version"]
+                    or set(receipt["scope"]) != set(candidate["scope"])
+                    or set(delivered) != set(candidate["scope"])
+                    or any(committed_update_state(root, receipt_head, path) != candidate["final"][path]
+                           for path in paths)):
+                fail("Existing update receipt differs from the verified candidate")
+        operations = []
+        for path in paths:
+            before, after = candidate["base"][path], candidate["final"][path]
+            if before == after:
+                continue
+            operation = "add" if before is None else "delete" if after is None else "modify"
+            operations.append({"path": path, "operation": operation})
+        baseline_names = {
+            "PROJECT_FORGE_BASELINE.json", "PROJECT_BOOTSTRAP.json", "CORE_BASELINE.json",
+            "DEPLOYMENT_BASELINE.json", "AUTHENTICATION_BASELINE.json",
+            "FEEDBACK_BASELINE.json", "RELEASE_NOTES_BASELINE.json",
+        }
+        baseline_deltas = [
+            {"path": path, "before": candidate["base"][path], "after": candidate["final"][path]}
+            for path in paths if path in baseline_names and candidate["base"][path] != candidate["final"][path]
+        ]
+        payload = {
+            "status": "READY" if receipt is not None else (
+                "PREVIEW" if operations or any(changed.values()) else "NOOP"
+            ),
+            "version": target["version"], "integrity": target["integrity"],
+            "publicCommit": target["publicCommit"], "stableVersion": target.get("stableVersion"),
+            "repo": repo, "base": base,
+            "branch": branch, "subject": subject, "head": receipt["head"] if receipt else head,
+            "resumable": bool(committed or any(changed.values())),
+            "operations": operations, "baselineDeltas": baseline_deltas, "writes": False,
+        }
+        yield payload, candidate
+
+
+def materialize_update_file(root: Path, relative: str, before: dict | None,
+                            after: dict | None, source: Path) -> None:
+    relative = safe_relative(relative)
+    if update_file_state(root, relative) != before:
+        fail("Update path changed before application: " + relative)
+    if before == after:
+        return
+    destination = root / relative
+    if after is None:
+        destination.unlink()
+        return
+    if update_file_state(source, relative) != after:
+        fail("Reconstructed update file changed: " + relative)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    refuse_symlink_components(root, destination)
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=destination.parent, prefix=".forge-update-", delete=False) as stream:
+            temporary = Path(stream.name)
+            with (source / relative).open("rb") as incoming:
+                shutil.copyfileobj(incoming, stream)
+            stream.flush()
+            os.fsync(stream.fileno())
+        temporary.chmod(0o755 if after["mode"] == "100755" else 0o644)
+        if sha256_file(temporary) != after["sha256"]:
+            fail("Reconstructed update file changed while copying: " + relative)
+        if update_file_state(root, relative) != before:
+            fail("Update path changed during application: " + relative)
+        os.replace(temporary, destination)
+    finally:
+        if temporary is not None and temporary.exists():
+            temporary.unlink()
+
+
+def check_update_checkout(root: Path, branch: str, head: str, candidate: dict,
+                          index: dict[str, dict | None]) -> None:
+    if git_operations_active(root) or git(root, "branch", "--show-current") != branch:
+        fail("Update checkout changed during application")
+    if git(root, "rev-parse", "HEAD") != head:
+        fail("Update HEAD changed during application")
+    changes = changed_paths(root)
+    unexpected = set(changes["staged"] + changes["unstaged"] + changes["untracked"]) - set(candidate["paths"])
+    if unexpected:
+        fail("Unrelated changes appeared during update: " + ", ".join(sorted(unexpected)))
+    for path in candidate["paths"]:
+        if index_update_state(root, path) != index[path]:
+            fail("Update index changed during application: " + path)
+        if update_file_state(root, path) not in (
+            candidate["base"][path], candidate["package"][path], candidate["final"][path],
+        ):
+            fail("Update path changed during application: " + path)
+
+
+def update_workflow(root: Path, *, apply: bool = False, version: str | None = None,
+                    expected_integrity: str | None = None) -> dict:
+    completed: list[str] = []
+    step = "observe"
+    preview: dict = {}
+    try:
+        with observe_package_update(root, version, expected_integrity) as (preview, candidate):
+            if not apply or preview["status"] in {"NOOP", "READY"}:
+                return {**preview, "completedSteps": completed, "failedStep": None}
+            root = root.resolve()
+            base, branch, head = preview["base"], preview["branch"], preview["head"]
+            original_branch = git(root, "branch", "--show-current")
+            index = {path: index_update_state(root, path) for path in candidate["paths"]}
+            step = "prepare_branch"
+            if original_branch != branch:
+                branch_head = local_branch_sha(root, branch)
+                if branch_head not in {None, base}:
+                    if any(changed_paths(root).values()):
+                        fail("The existing update branch cannot accept dirty main changes")
+                    parents = git(root, "rev-list", "--parents", "-n", "1", branch_head).split()
+                    title = git(root, "log", "-1", "--format=%s", branch_head)
+                    _, committed_scope = committed_paths(root, base, branch_head)
+                    if (parents != [branch_head, base]
+                            or title != "Upgrade Project Forge to " + preview["version"]
+                            or set(committed_scope) != set(candidate["scope"])
+                            or any(committed_update_state(root, branch_head, path) != candidate["final"][path]
+                                   for path in candidate["paths"])):
+                        fail("Existing update branch contains unexpected commits")
+                check_update_checkout(root, original_branch, head, candidate, index)
+                args = ["switch", branch] if branch_head is not None else ["switch", "-c", branch]
+                result = run(["git", *args], root, timeout=60, check=False)
+                if result.returncode:
+                    fail("Unable to create or switch to the verified update branch")
+                head = branch_head or base
+                index = {path: index_update_state(root, path) for path in candidate["paths"]}
+            check_update_checkout(root, branch, head, candidate, index)
+            completed.append(step)
+            if head == base:
+                step = "apply_package"
+                for path in candidate["paths"]:
+                    check_update_checkout(root, branch, head, candidate, index)
+                    current = update_file_state(root, path)
+                    if current in (candidate["package"][path], candidate["final"][path]):
+                        continue
+                    if current != candidate["base"][path]:
+                        fail("Package update cannot resume from this path state: " + path)
+                    materialize_update_file(
+                        root, path, current, candidate["package"][path], candidate["packageRoot"],
+                    )
+                completed.append(step)
+                step = "migrate_consumer"
+                for path in candidate["paths"]:
+                    check_update_checkout(root, branch, head, candidate, index)
+                    current = update_file_state(root, path)
+                    if current == candidate["final"][path]:
+                        continue
+                    if current != candidate["package"][path]:
+                        fail("Migration cannot resume from this path state: " + path)
+                    materialize_update_file(root, path, current, candidate["final"][path], candidate["root"])
+                completed.append(step)
+            else:
+                completed.extend(["apply_package", "migrate_consumer"])
+            check_update_checkout(root, branch, head, candidate, index)
+            if any(update_file_state(root, path) != candidate["final"][path] for path in candidate["paths"]):
+                fail("Update tree differs from the verified candidate")
+            step = "apply_readiness"
+            checks = validate_baselines(root, allow_standalone=True)
+            if not checks:
+                fail("Managed-baseline verification is unavailable")
+            scan_candidate_blobs(root, base, head, candidate["scope"])
+            readiness = root / "tools/project-forge-setup/readiness.py"
+            refuse_symlink_components(root, readiness)
+            if not readiness.is_file():
+                fail("Managed readiness helper is unavailable")
+            result = run([sys.executable, "-B", str(readiness), "--root", str(root), "apply", "--setup"],
+                         root, timeout=120, check=False)
+            try:
+                readiness_report = json.loads(result.stdout)
+                console = readiness_report["actions"]["console"]
+            except (ValueError, KeyError, TypeError) as exc:
+                raise ValueError("Managed readiness response is invalid") from exc
+            if (result.returncode or not isinstance(console, dict)
+                    or console.get("state") not in {"not-applicable", "already-complete", "completed"}):
+                fail("Managed readiness needs action; inspect setup readiness before retrying")
+            if preview["resumable"] and console.get("state") == "already-complete":
+                console = {**console, "reloadSuggested": True}
+            completed.append(step)
+            step = "verify_update"
+            check_update_checkout(root, branch, head, candidate, index)
+            validate_baselines(root, allow_standalone=True)
+            scan_candidate_blobs(root, base, head, candidate["scope"])
+            run_declared_tests(root)
+            check_update_checkout(root, branch, head, candidate, index)
+            if (local_branch_sha(root, "main") != base or live_branch_sha(root, "main") != base
+                    or any(update_file_state(root, path) != candidate["final"][path] for path in candidate["paths"])):
+                fail("Update candidate or main changed during verification")
+            completed.append(step)
+            step = "commit_and_receipt"
+            if head == base:
+                if not candidate["scope"]:
+                    if candidate["paths"]:
+                        git(root, "--literal-pathspecs", "add", "-A", "--", *candidate["paths"])
+                    if any(changed_paths(root).values()):
+                        fail("Update cleanup left uncommitted changes")
+                    return {**preview, "status": "NOOP", "writes": True,
+                            "completedSteps": completed, "failedStep": None,
+                            "readiness": console}
+                git(root, "--literal-pathspecs", "add", "-A", "--", *candidate["paths"])
+                for path in candidate["paths"]:
+                    if index_update_state(root, path) != candidate["final"][path]:
+                        fail("Update index differs from the verified candidate: " + path)
+                changes = changed_paths(root)
+                if changes["unstaged"] or changes["untracked"] or set(changes["staged"]) != set(candidate["scope"]):
+                    fail("Update staging differs from the verified candidate")
+                git(root, "commit", "-m", "Upgrade Project Forge to " + preview["version"])
+                head = git(root, "rev-parse", "HEAD")
+            parents = git(root, "rev-list", "--parents", "-n", "1", head).split()
+            _, paths = committed_paths(root, base, head)
+            if (parents != [head, base] or set(paths) != set(candidate["scope"])
+                    or any(committed_update_state(root, head, path) != candidate["final"][path]
+                           for path in candidate["paths"])
+                    or any(changed_paths(root).values())):
+                fail("Update commit differs from the verified candidate")
+            receipt = write_receipt(
+                root, preview["subject"], branch, base, head, candidate["scope"], "standard",
+                validated_spec=(None, None), kind="package-update",
+                package_integrity=preview["integrity"],
+            )
+            completed.append(step)
+            return {**preview, "status": "READY", "head": head, "writes": True,
+                    "receipt": receipt, "readiness": console,
+                    "completedSteps": completed, "failedStep": None}
+    except (ValueError, OSError, KeyError, TypeError, subprocess.SubprocessError) as exc:
+        return {**preview, "status": "FAILED", "error": str(exc),
+                "completedSteps": completed, "failedStep": step, "recoverable": True,
+                "nextAction": "Inspect the error, then retry with the same version and integrity."}
+    except KeyboardInterrupt:
+        return {**preview, "status": "FAILED", "error": "Update interrupted",
+                "completedSteps": completed, "failedStep": step, "recoverable": True,
+                "nextAction": "Retry with the same version and integrity."}
 
 
 def package_version_from_tarball(path: Path) -> str:
@@ -8516,6 +9390,15 @@ def build_parser() -> argparse.ArgumentParser:
     update_parser.add_argument("--apply", action="store_true")
     update_parser.add_argument("--root", type=Path, default=Path.cwd())
 
+    workflow_parser = commands.add_parser("update-workflow")
+    workflow_mode = workflow_parser.add_mutually_exclusive_group(required=True)
+    workflow_mode.add_argument("--status", action="store_true")
+    workflow_mode.add_argument("--apply", action="store_true")
+    workflow_parser.add_argument("--version")
+    workflow_parser.add_argument("--expected-integrity")
+    workflow_parser.add_argument("--json", action="store_true")
+    workflow_parser.add_argument("--root", type=Path, default=Path.cwd())
+
     migrate_parser = commands.add_parser("migrate-consumer")
     migrate_mode = migrate_parser.add_mutually_exclusive_group()
     migrate_mode.add_argument("--preview", action="store_true")
@@ -8824,6 +9707,15 @@ def main(argv: list[str] | None = None) -> int:
             )
             print(json.dumps(result, indent=2, sort_keys=True))
             return 0
+        if args.command == "update-workflow":
+            if args.expected_integrity is not None and not args.apply:
+                fail("--expected-integrity requires --apply")
+            result = update_workflow(
+                root, apply=args.apply, version=args.version,
+                expected_integrity=args.expected_integrity,
+            )
+            print(json.dumps(result, indent=2 if args.json else None, sort_keys=True))
+            return 2 if result["status"] == "FAILED" else 0
         if args.command == "sync-issues":
             if args.overwrite and not args.apply:
                 fail("--overwrite requires --apply")
