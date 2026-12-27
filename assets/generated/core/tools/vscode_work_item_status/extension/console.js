@@ -355,7 +355,7 @@ function sanitizeDeliveryViewReport(report) {
   }
   const activeDeliveries = Array.isArray(report.activeDeliveries)
     ? report.activeDeliveries
-        .filter(item => item && typeof item.workItem === 'string' && /^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(item.workItem))
+        .filter(item => item && safeDeliverySlug(item.workItem) === item.workItem)
         .map(item => ({
           workItem: String(item.workItem),
           label: `${String(item.label || item.workItem)} · ${String(item.branch || '')}${item.prNumber ? ` (PR #${item.prNumber})` : ''}${item.bucket === 'housekeeping' ? ' [merged]' : ''}`,
@@ -787,9 +787,9 @@ function renderDeliveryCockpitHtml() {
 
 async function openDeliveryCockpit({
   vscode, root, helper, channel, verifyRoot, panels, deps,
-  launchCopilotTerminal, initialWorkItem, autoRunReview,
+  launchCopilotTerminal, finalizeUpdate, initialWorkItem, autoRunReview,
 }) {
-  const validSlug = v => typeof v === 'string' && /^[a-z0-9]+(?:-[a-z0-9]+)*$/i.test(v) ? v.toLowerCase() : undefined;
+  const validSlug = safeDeliverySlug;
   const existing = panels.get(root);
   if(existing) {
     existing.panel.reveal();
@@ -959,6 +959,13 @@ async function openDeliveryCockpit({
     const report = currentReport;
     await verifyRoot();
     const slug = validSlug(report.deliverySubject?.workItem) || selectedWorkItem;
+
+    if(actionId === 'finalize-update' && report.action?.id === actionId &&
+       /^\d+\.\d+\.\d+$/.test(report.updateCandidate?.version || '') &&
+       typeof finalizeUpdate === 'function') {
+      await finalizeUpdate(report.updateCandidate.version);
+      return;
+    }
 
     if(actionId === 'run-review' && slug) {
       startStreamedReview(slug);
@@ -1281,16 +1288,30 @@ function workItemLabel(subject) {
   if(/^(?:fb|en)-[a-z0-9]+(?:-[a-z0-9]+)*$/i.test(subject)) return subject.toUpperCase();
   return subject;
 }
+function safeDeliverySlug(value) {
+  if(typeof value !== 'string') return undefined;
+  const slug=value.toLowerCase();
+  return /^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(slug) ||
+    /^pf-update-\d+(?:\.\d+){2}(?:-[a-z0-9]+(?:[.-][a-z0-9]+)*)?$/.test(slug)
+    ? slug : undefined;
+}
 function validDeliveryReceipt(value,name) {
   if(!value||typeof value!=='object'||Array.isArray(value)||
      value.schemaVersion!==1||typeof value.subject!=='string'||
-     !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(value.subject)||
+     safeDeliverySlug(value.subject)!==value.subject||
      name!==value.subject+'.json'||typeof value.repo!=='string'||
      typeof value.branch!=='string'||!/^work\/[^\r\n]+$/.test(value.branch)||
      typeof value.base!=='string'||!/^[0-9a-f]{40,64}$/.test(value.base)||
      typeof value.head!=='string'||!/^[0-9a-f]{40,64}$/.test(value.head)||
      !['light','standard','elevated'].includes(value.risk)||
      !Array.isArray(value.scope)||value.scope.some(item=>typeof item!=='string')) return false;
+  if(value.kind==='package-update'||value.subject.startsWith('pf-update-')&&value.subject.includes('.')) {
+    if(value.kind!=='package-update'||
+       !/^pf-update-\d+(?:\.\d+){2}(?:-[a-z0-9]+(?:[.-][a-z0-9]+)*)?$/.test(value.subject)||
+       value.branch!=='work/project-forge-update-'+value.subject.slice('pf-update-'.length)||
+       value.risk!=='standard'||value.spec!==null||
+       typeof value.integrity!=='string'||!/^sha512-[A-Za-z0-9+/]{86}==$/.test(value.integrity)) return false;
+  }
   const spec=value.spec;
   return spec===null||(spec&&typeof spec==='object'&&!Array.isArray(spec)&&
     typeof spec.path==='string'&&/^\.project-forge\/spec[^/]*\.md$/i.test(spec.path)&&
@@ -1896,6 +1917,32 @@ function activateConsole(context, vscode, deps) {
     const executable=process.platform==='win32'?'python':'python3';
     return command(executable,['-B',target,...args],root,timeout);
   }
+  async function updateWorkflow(root,args) {
+    const target=safeFile(root,'tools/project-forge-core/forge_cli.py');
+    if(!target) throw Error('Update helper unavailable');
+    const executable=process.platform==='win32'?'python':'python3';
+    let output;
+    try {
+      const result=await (deps.updateExec||execFileAsync)(executable,['-B',target,'update-workflow',...args],{
+        cwd:root,encoding:'utf8',timeout:1800000,maxBuffer:MAX_OUTPUT,windowsHide:true,
+        env:{...process.env,GH_PROMPT_DISABLED:'1',GIT_TERMINAL_PROMPT:'0',GH_NO_UPDATE_NOTIFIER:'1'},
+      });
+      output=result.stdout;
+    } catch(error) {
+      let failure;
+      try {failure=JSON.parse(error.stdout);} catch {}
+      const steps=['observe','prepare_branch','apply_package','migrate_consumer','apply_readiness','verify_update','commit_and_receipt'];
+      if(failure?.status==='FAILED'&&steps.includes(failure.failedStep)) {
+        const completed=Array.isArray(failure.completedSteps)
+          ? failure.completedSteps.filter(step=>steps.includes(step)) : [];
+        channel.appendLine(`Update interrupted at ${failure.failedStep}; completed: ${completed.join(', ')||'none'}.`);
+        channel.show(true);
+        throw Error(`Update interrupted at ${failure.failedStep}; inspect status and retry the same version and integrity.`);
+      }
+      throw Error('Update failed or was interrupted; inspect update-workflow --status --json before retrying.');
+    }
+    try {return JSON.parse(output);} catch {throw Error('Update response is invalid');}
+  }
   async function localDeploy(folder,stop) {
     const root=folder.uri.fsPath, helper='tools/project-forge-core/forge_cli.py';
     const common=['deploy','local','--json',...(stop?['--stop']:[])];
@@ -2207,6 +2254,7 @@ function activateConsole(context, vscode, deps) {
       deps,
       launchCopilotTerminal:(role,slug,digestPath,copyOnly)=>
         launchCopilotForFolder(folder,role,slug,digestPath,copyOnly),
+      finalizeUpdate:version=>updateForge(folder,version),
       initialWorkItem:workItem,
       autoRunReview,
     });
@@ -2262,31 +2310,55 @@ function activateConsole(context, vscode, deps) {
     for(const line of report.split(/\r?\n/)) channel.appendLine(line);
     channel.show(true);
   }
-  async function updateForge(folder) {
+  async function updateForge(folder,requestedVersion) {
     const root=folder.uri.fsPath;
     if(isSource(root)) {
       await notify('Source is the platform implementation workspace; use its existing Git and release workflow, not a consumer package update.');
       return;
     }
-    const installed=readObject(root,'PROJECT_FORGE_BASELINE.json');
     if(installedVersion(root)==='Installed package unknown') throw Error('Package-managed Project baseline unavailable; use existing setup/update guidance');
-    channel.appendLine('Installed: '+installed.version+' · '+installed.profile);
     stableByRoot.delete(folder.uri.toString());
-    const observed=await stableEvidence(root,command,installed);
+    const versionArgs=requestedVersion?['--version',requestedVersion]:[];
+    const preview=await updateWorkflow(root,['--status','--json',...versionArgs]);
     ensureSelected(folder);
-    stableByRoot.set(folder.uri.toString(),observed.version);
-    channel.appendLine('Stable descriptor/receipt and exact registry identity observed: '+observed.version+' at public commit '+observed.commit);
-    const dirty=await command('git',['status','--porcelain=v1','--untracked-files=all'],root);
-    channel.appendLine('Workspace: '+(!dirty.ok?'unknown':dirty.value?'local changes present — preserve work':'clean visible status'));
-    const comparison=compareVersions(observed.version,installed.version);
-    channel.appendLine(comparison>0?'Stable update available; exact whole-profile verification/preview is still required.':comparison===0?
-      'Installed version matches stable selection; full managed baseline not verified by this check.':'Installed version is newer than stable selection; no automatic downgrade.');
-    channel.appendLine('No files updated, no target package executed. Existing /project-forge-update validates the canonical receipt, exact installed baseline, full preview and generated metadata before an approved apply.');
-    await localReadiness(folder);
-    if(comparison===0) channel.appendLine('Already current: use ordinary Setup to complete pending local readiness without a package change.');
+    if(!preview||!['PREVIEW','NOOP','READY'].includes(preview.status)||
+       !/^\d+\.\d+\.\d+$/.test(preview.version||'')||
+       !/^sha512-[A-Za-z0-9+/]{86}==$/.test(preview.integrity||'')||
+       preview.branch!=='work/project-forge-update-'+preview.version||
+       preview.subject!=='pf-update-'+preview.version||!Array.isArray(preview.operations))
+      throw Error('Update preview response is invalid');
+    if(/^\d+\.\d+\.\d+$/.test(preview.stableVersion||'')) stableByRoot.set(folder.uri.toString(),preview.stableVersion);
+    channel.appendLine('Verified Project Forge update preview:');
+    channel.appendLine(JSON.stringify({version:preview.version,integrity:preview.integrity,branch:preview.branch,
+      publicCommit:preview.publicCommit,resumable:preview.resumable,operations:preview.operations,
+      baselineDeltas:preview.baselineDeltas},null,2));
     channel.show(true);
-    if(comparison>0 && await vscode.window.showInformationMessage('Stable update available. Use the existing guarded /project-forge-update workflow; no automatic AI invocation.','Copy update skill')==='Copy update skill')
-      await vscode.env.clipboard.writeText('/project-forge-update '+observed.version);
+    if(preview.status==='NOOP') {
+      await notify('Project Forge is already current; no update is pending.');
+      return;
+    }
+    if(preview.status==='READY') {
+      await deliver(folder,preview.subject);
+      return;
+    }
+    const action=`Apply Update ${preview.version} & Open in Delivery Cockpit`;
+    const choice=await vscode.window.showInformationMessage(
+      `Apply Project Forge ${preview.version}?`,
+      {modal:true,detail:`Exact integrity: ${preview.integrity}\nReview the verified path preview in Output.`},
+      action,'Cancel',
+    );
+    if(choice!==action) return;
+    ensureSelected(folder);
+    const result=await updateWorkflow(root,['--apply','--json','--version',preview.version,
+      '--expected-integrity',preview.integrity]);
+    ensureSelected(folder);
+    if(!result||result.status!=='READY'||result.subject!==preview.subject||result.integrity!==preview.integrity)
+      throw Error('Update completion was not verified; inspect status before retrying');
+    channel.appendLine('Update branch and delivery receipt verified: '+result.subject);
+    await deliver(folder,result.subject);
+    if((result.readiness?.reloadRequired===true||result.readiness?.reloadSuggested===true) &&
+       await vscode.window.showInformationMessage('The Project Forge extension may need a reload. Reload VS Code to verify activation.','Reload Window')==='Reload Window')
+      await vscode.commands.executeCommand('workbench.action.reloadWindow');
   }
   async function configureGroups(reset=false) {
     if(!context.globalState) return;

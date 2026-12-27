@@ -1,10 +1,10 @@
 {
   "schemaVersion": 2,
   "package": "@mriekki/project-forge",
-  "version": "4.47.0",
+  "version": "4.48.0",
   "components": {
     "core": {
-      "revision": "a031fb85c2798a1c5095e919a2fa69147b30f065",
+      "revision": "f7b6e84df3dccb6287d571ad7877fd0dc23b36ec",
       "distribution": "greenfield-workspace",
       "files": [
         {
@@ -65,7 +65,7 @@
         {
           "source": "core/skills/project-forge-update/SKILL.md",
           "destination": ".github/skills/project-forge-update/SKILL.md",
-          "sha256": "c44cdcb71da8be35fadc1c26bb40cf6262dfd708efed097ed48c7680d98ba387"
+          "sha256": "7b4a7f4b75aab1aa1e0c0e425c9f604509ef82b52cacfc841cc1dd2c19621ff6"
         },
         {
           "source": "core/skills/deployment-readiness/SKILL.md",
@@ -210,7 +210,7 @@
         {
           "source": "tools/vscode_work_item_status/extension/console.js",
           "destination": "tools/project-forge-vscode/work-item-status/extension/console.js",
-          "sha256": "e39e740c251fb52c4ccc4afd043e97be75d89af5b77e09dadc4ac0f241236ede"
+          "sha256": "a5cc6fd2373dadc43409c02d4a53da85d9c505789d95dab39025073c26ab10e9"
         },
         {
           "source": "tools/vscode_work_item_status/extension/console.svg",
@@ -220,7 +220,7 @@
         {
           "source": "tools/vscode_work_item_status/extension/README.md",
           "destination": "tools/project-forge-vscode/work-item-status/extension/README.md",
-          "sha256": "7bb9030da55e1114d6dae82e7c116f41d55298c0260bdb0b1eef0f1c7b7e4d01"
+          "sha256": "5e1185a029edc207707293c1869d1fb111e9dd75d60f0da10813a8d71da38059"
         },
         {
           "source": "tools/package/check_baseline.py",
@@ -295,7 +295,7 @@
         {
           "source": "core/skills/project-forge-update/SKILL.md",
           "destination": ".agents/skills/project-forge-update/SKILL.md",
-          "sha256": "c44cdcb71da8be35fadc1c26bb40cf6262dfd708efed097ed48c7680d98ba387"
+          "sha256": "7b4a7f4b75aab1aa1e0c0e425c9f604509ef82b52cacfc841cc1dd2c19621ff6"
         },
         {
           "source": "core/codex/explicit-only.openai.yaml",
@@ -470,7 +470,7 @@
         {
           "source": "tools/package/forge_cli.py",
           "destination": "tools/project-forge-core/forge_cli.py",
-          "sha256": "942e74ed39b642d70aef2aee043ffc39e7d794bd1ba353ea5fe4f636b1a4d176"
+          "sha256": "e9776ad510c00a296ba1d3eb8b516f2049ba9d561d9583e57a9b29873764f5f4"
         },
         {
           "source": "core/skills/design/SKILL.md",
