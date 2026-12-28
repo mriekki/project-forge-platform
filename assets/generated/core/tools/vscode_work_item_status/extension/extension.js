@@ -326,11 +326,29 @@ function verifiedSpecification(root, folder, relative) {
   } catch { return undefined; }
 }
 
+const NON_IDENTITY_HEADING = /^#+\s*(?:Dependencies|Out\s+of\s+Scope|Non-scope|Related(?:\s+Work)?|See\s+Also)\b/i;
+const NON_IDENTITY_LINE = /^\s*(?:[-*]\s*)?(?:depends\s+on|dependency|dependencies|blocked\s+by|blocks|related\s+to|see\s+also|prerequisite(?:s)?|after|requires)\b/i;
+
+function extractIdentityLinkBody(body) {
+  const kept = [];
+  let skipSection = false;
+  for (const line of String(body || '').split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (trimmed.startsWith('#')) {
+      skipSection = NON_IDENTITY_HEADING.test(trimmed);
+      continue;
+    }
+    if (skipSection || NON_IDENTITY_LINE.test(trimmed)) continue;
+    kept.push(line);
+  }
+  return kept.join('\n');
+}
+
 function specificationLinks(body, repo, base, folders, root) {
   const prefix = 'https://github.com/' + repo + '/blob/';
   const expectedPath = base + '/docs/work-items/';
   const links = [];
-  for (const match of String(body || '').matchAll(/\]\((https:\/\/github\.com\/[^)\s]+)\)/g)) {
+  for (const match of extractIdentityLinkBody(body).matchAll(/\]\((https:\/\/github\.com\/[^)\s]+)\)/g)) {
     const url = match[1];
     if (!url.toLowerCase().startsWith(prefix.toLowerCase())) continue;
     const resource = url.slice(prefix.length);

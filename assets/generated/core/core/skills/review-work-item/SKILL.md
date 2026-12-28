@@ -9,6 +9,8 @@ disable-model-invocation: true
 
 **Check #1 — Work-Item Completeness.** Read the full GitHub Issue (`gh issue view <N>`) or authoritative `brief.md`, and compare its criteria with the approved spec and exact diff. Flag dropped or broken criteria unless explicitly excluded by human-approved `[PARTIAL SLICE]` scope. Missing Work Item evidence is not alignment.
 
+For private GitHub Issues, verify the Issue's approved `## Implementation Spec` section (`forge_cli.py spec show <ID> --sync --require-approved` or `preflight <ID>` materializes `.project-forge/spec-<slug>.md` if missing and fails closed on conflicts; Browser ChatGPT reads the Issue directly). Local-docs and legacy local approvals retain their local rules.
+
 Read `forge_cli.py review-record <ID> --status` first. If `ignored` is false, ask the Builder to add `/.project-forge/review-*.md` to the local exclude file shown by `git rev-parse --git-path info/exclude`, then recheck. `pass: 0` permits one full review. If `pass >= 1`, verify prior fixes and evidence gaps; only security/credential leaks, data loss, or broken Issue criteria can be new blockers. New minor findings are `OBSERVATION`s. Escalate unresolved material findings rather than starting another full pass.
 
 Apply the Constitution's material-risk rule. Reserve **BLOCKING** for concrete defects, security or credential leaks, or ownership/contract breaks; do not block on hypothetical local races or theoretical edge cases. State missing evidence without claiming it passed.

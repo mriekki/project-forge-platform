@@ -26,12 +26,13 @@ flowchart LR
 
 ## Deterministic CLI
 
-Run the project's `forge_cli.py` from its documented location.
+Run the project's `forge_cli.py`.
 
 | Command | Use |
 |---|---|
 | `setup [--check\|--apply]` | Inspect or explicitly apply setup |
 | `preflight [<ID>] [--spec PATH]` | Check authority, state, and selected spec |
+| `spec show\|save <ID>` | Issue-body spec |
 | `branch <ID>` | Safely select or create `work/<slug>` from verified `main` |
 | `ship --title ... --base-sha ... --allow-path ...` | Validate and commit scoped changes locally; write receipt |
 | `deliver --status [--json]` | Read-only delivery state |

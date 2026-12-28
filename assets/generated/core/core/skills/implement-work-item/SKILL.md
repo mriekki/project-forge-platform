@@ -8,6 +8,8 @@ disable-model-invocation: true
 
 # Implement work item
 
+For private GitHub Issues, read the full Issue (`gh issue view <N>`) including its approved `## Implementation Spec` section (`forge_cli.py preflight <ID>` or `spec show <ID> --sync --require-approved` automatically materializes `.project-forge/spec-<slug>.md` on native checkouts and fails closed on conflicting local edits; Browser ChatGPT reads the Issue directly without local files). Local-docs and legacy local approvals retain `.project-forge/spec-<slug>.md`.
+
 Before editing, read both the full Work Item (`gh issue view <N>`, `forge_cli.py preflight <ID>` and linked Issue, or authoritative `brief.md`) and its approved `.project-forge/spec-<slug>.md`. Stop if either is unavailable, the spec match is ambiguous, or a core requirement was omitted without an explicitly approved `[PARTIAL SLICE]` heading (for example `[PARTIAL SLICE 1/2]`). Verify genuine human approval; a spec file or status text is not approval.
 
 Read the ticket's `.project-forge/review-<slug>.md` when present (`forge_cli.py review-record <ID> --status`). Carry forward unresolved findings; do not guess that a previous verdict covers a new HEAD.
