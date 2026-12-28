@@ -3468,9 +3468,74 @@ def branch_work_item(root: Path, selector: str) -> dict:
     )
 
 
-def resolve_work_item(root: Path, selector: str | None, source: str) -> dict:
+def sync_issue_spec_from_body(root: Path, repo: str | None, issue: dict, *,
+                              allow_materialize: bool = True) -> dict | None:
+    body = issue.get("body")
+    if not isinstance(body, str):
+        return None
+    claims = verified_issue_spec_claims(issue, repo) if repo else (None, None)
+    if claims is None:
+        fail("Issue has conflicting work-item identities")
+    named, linked = claims
+    number = issue.get("number")
+    if type(number) is not int or number <= 0:
+        return None
+    slug = linked or named or str(number)
+    _, parsed = parse_issue_spec_body(body, max_lines=MAX_SPEC_LINES)
+    if parsed is None:
+        return {"exists": False, "issue": number, "slug": slug}
+    metadata, raw = parsed["metadata"], parsed["raw"]
+    if metadata["state"] == "approved":
+        if run(["git", "merge-base", "--is-ancestor", metadata["base"], "HEAD"],
+               root, check=False).returncode != 0:
+            fail(
+                f"Issue #{number} approved Implementation Spec base {metadata['base']} "
+                "is not an ancestor of current HEAD; reconcile before continuing"
+            )
+    path = root / ".project-forge" / f"spec-{slug}.md"
+    refuse_symlink_components(root, path)
+    local = portable_local_bytes(path)
+    relative = path.relative_to(root).as_posix()
+    if local == raw:
+        local_status = "matching"
+    elif local is not None:
+        if metadata["state"] == "approved":
+            fail(f"Local spec {relative} conflicts with Issue #{number} Implementation Spec; reconcile or re-save explicitly")
+        local_status = "local-differs-from-draft"
+    elif allow_materialize and metadata["state"] == "approved":
+        ignored = run(["git", "check-ignore", "--quiet", "--", relative], root, check=False).returncode == 0
+        if ignored:
+            require_untracked_spec(root, relative)
+            path.parent.mkdir(exist_ok=True)
+            refuse_symlink_components(root, path)
+            try:
+                with path.open("xb") as stream:
+                    stream.write(raw)
+            except FileExistsError as exc:
+                raise ValueError(f"Local spec appeared while materializing Issue #{number}; recheck it") from exc
+            local_status = "materialized"
+        else:
+            local_status = "missing-unignored"
+    else:
+        local_status = "missing"
+    return {
+        "exists": True,
+        "issue": number,
+        "slug": slug,
+        "state": metadata["state"],
+        "base": metadata["base"],
+        "risk": metadata["risk"],
+        "sha256": metadata["sha256"],
+        "localStatus": local_status,
+        "path": relative,
+    }
+
+
+def resolve_work_item_with_raw_issues(
+    root: Path, selector: str | None, source: str,
+) -> tuple[dict, list[dict]]:
     if selector is None:
-        return {"selector": None, "local": [], "issues": []}
+        return {"selector": None, "local": [], "issues": []}, []
     identifier, number = normalize_work_item(selector)
     local = local_work_items(root, identifier) if identifier and source in {"local-docs", "hybrid"} else []
     issues = matching_issues(root, identifier, number) if source in {"github-issues", "hybrid"} else []
@@ -3481,7 +3546,12 @@ def resolve_work_item(root: Path, selector: str | None, source: str) -> dict:
         "local": local,
         "issues": [{"number": item.get("number"), "title": item.get("title"),
                     "state": item.get("state"), "url": item.get("url")} for item in issues],
-    }
+    }, issues
+
+
+def resolve_work_item(root: Path, selector: str | None, source: str) -> dict:
+    summary, _ = resolve_work_item_with_raw_issues(root, selector, source)
+    return summary
 
 
 def doc_impact_hints(root: Path) -> list[dict]:
@@ -3528,11 +3598,15 @@ def preflight(root: Path, selector: str | None = None,
     root = root.resolve()
     source = workspace_source(root)
     state = git_state(root)
+    git_origin = origin_repository(root)
+    work_item, raw_issues = resolve_work_item_with_raw_issues(root, selector, source)
+    issue_spec = None
+    if spec_path is None and len(raw_issues) == 1:
+        issue_spec = sync_issue_spec_from_body(root, git_origin, raw_issues[0])
     selected_spec, active_specs = select_spec(root, selector, spec_path)
     spec = spec_status(root, selected_spec)
     checks = baseline_checks(root)
-    git_origin = origin_repository(root)
-    return {
+    result = {
         "repo": git_origin,
         "branch": state["branch"],
         "head": state["head"],
@@ -3540,12 +3614,15 @@ def preflight(root: Path, selector: str | None = None,
         "spec": spec,
         "activeSpecs": active_specs,
         "workspaceSource": source,
-        "workItem": resolve_work_item(root, selector, source),
+        "workItem": work_item,
         "baselineChecks": checks,
         "declaredCommands": declared_commands(root),
         "docImpactHints": doc_impact_hints(root),
         "sessionWarning": session_warning(root),
     }
+    if issue_spec is not None:
+        result["issueSpec"] = issue_spec
+    return result
 
 
 def safe_relative(path: str) -> str:
@@ -3986,7 +4063,7 @@ def verify_remote_base(root: Path, base: str) -> str:
     ref = git(root, "symbolic-ref", "--quiet", "refs/remotes/origin/HEAD", check=False)
     if not ref.startswith("refs/remotes/origin/"):
         fail("Remote default branch is unavailable")
-    default_branch = ref.rsplit("/", 1)[-1]
+    default_branch = ref.removeprefix("refs/remotes/origin/")
     result = run(
         ["git", "ls-remote", "--exit-code", "origin", "refs/heads/" + default_branch],
         root, timeout=30, check=False,
@@ -4189,6 +4266,437 @@ def gh_api_response(root: Path, endpoint: str) -> tuple[int, object | None]:
         return status, json.loads(body_text)
     except json.JSONDecodeError as exc:
         raise ValueError("GitHub policy response is invalid") from exc
+
+
+ISSUE_SPEC_START = "project-forge-spec:start"
+ISSUE_SPEC_END = "project-forge-spec:end"
+ISSUE_SPEC_HEADING = "## Implementation Spec"
+PORTABLE_POINTER = "project-forge-portable-spec"
+PORTABLE_LIMIT = 60_000
+ISSUE_BODY_LIMIT = 65_000
+ISSUE_SPEC_HELP = """Manage the Implementation Spec section on the canonical private GitHub Issue.
+Requirements stay at the top of the Issue body; the delimited ## Implementation Spec
+section lives at the bottom with zero manual GitHub edits or comment pointers.
+
+1. Draft or show the bounded spec in chat. After explicit human approval in chat,
+   run `spec save` with `--state approved` (use `--state draft` only for an
+   unapproved draft). The CLI validates secret/privacy rules, line limits, Risk,
+   Permanent Docs Impact and Ticket Coverage, updates only the Issue's
+   `## Implementation Spec` section, verifies readback, and syncs the gitignored
+   local `.project-forge/spec-<slug>.md` cache.
+2. Run `spec show` (or `preflight`) to read the Issue's `## Implementation Spec`.
+   With `--sync` (and automatically during `preflight` when `state` is `approved`),
+   missing `.project-forge/spec-<slug>.md` is materialized locally while conflicting
+   local edits fail closed. `local-docs` projects stay offline."""
+
+ISSUE_SPEC_BLOCK_RE = re.compile(
+    r"(?:\A|(?P<before>[\s\S]*?)\n\n---\n\n)"
+    r"<!-- project-forge-spec:start (?P<meta>[^\n]+?) -->\n"
+    r"## Implementation Spec\n\n"
+    r"(?P<content>[\s\S]+?)\n"
+    r"<!-- project-forge-spec:end -->\n*\Z"
+)
+
+
+def portable_json(value: dict) -> str:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"))
+
+
+def portable_record(text: str, label: str) -> dict:
+    try:
+        value = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"Malformed {label}") from exc
+    if not isinstance(value, dict) or portable_json(value) != text:
+        fail(f"Noncanonical or ambiguous {label}")
+    return value
+
+
+def portable_markdown(raw: bytes, max_lines: int) -> tuple[bytes, str]:
+    if len(raw) > PORTABLE_LIMIT:
+        fail("Implementation spec exceeds the payload limit")
+    scan_blob("implementation spec", raw)
+    text = raw.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n").rstrip("\n") + "\n"
+    if not text.strip():
+        fail("Implementation spec must not be empty")
+    if len(text.splitlines()) > max_lines:
+        fail(f"Implementation spec exceeds the {max_lines}-line planning limit")
+    parse_permanent_docs_impact(text, [])
+    risks = re.findall(r"(?im)^Risk:[ \t]*(LIGHT|STANDARD|ELEVATED)[ \t]*$", text)
+    if len(risks) != 1 or len(re.findall(r"(?im)^Risk:", text)) != 1:
+        fail("Implementation spec must declare exactly one valid Risk line")
+    if "## Ticket Coverage" not in text.splitlines():
+        fail("Implementation spec must include Ticket Coverage")
+    return text.encode("utf-8"), risks[0].upper()
+
+
+def strip_legacy_portable_pointer(body: str) -> str:
+    separator = f"\n\n<!-- {PORTABLE_POINTER}:v1 "
+    markers = re.findall(rf"<!--\s*{PORTABLE_POINTER}\b", body, re.I)
+    if not markers:
+        return body
+    before, found, tail = body.partition(separator)
+    if not found or len(markers) != 1 or not tail.rstrip("\n").endswith(" -->") or "\n" in tail.rstrip("\n"):
+        fail("Malformed legacy portable spec pointer; repair the Issue body")
+    return before
+
+
+def parse_issue_spec_body(
+    body: str, *, max_lines: int = MAX_SPEC_LINES, allow_strip_legacy: bool = False,
+) -> tuple[str, dict | None]:
+    has_legacy = bool(re.search(rf"<!--\s*{PORTABLE_POINTER}\b", body, re.I))
+    if has_legacy and not allow_strip_legacy:
+        fail("Legacy v1 portable spec pointer detected; migrate the Issue spec with 'spec save'")
+    cleaned = strip_legacy_portable_pointer(body) if has_legacy else body
+    start_markers = re.findall(r"(?m)^<!--\s*project-forge-spec:start\b", cleaned, re.I)
+    end_markers = re.findall(r"(?m)^<!--\s*project-forge-spec:end\b", cleaned, re.I)
+    any_markers = re.findall(r"(?m)^<!--\s*project-forge-spec:", cleaned, re.I)
+    if not any_markers:
+        return cleaned, None
+    if len(start_markers) != 1 or len(end_markers) != 1 or len(any_markers) != 2:
+        fail("Malformed or duplicate Implementation Spec markers in Issue body")
+    match = ISSUE_SPEC_BLOCK_RE.fullmatch(cleaned)
+    if match is None:
+        fail("Malformed Implementation Spec section in Issue body")
+    metadata = portable_record(match.group("meta"), "Issue spec metadata")
+    content = match.group("content")
+    if content.endswith("\n"):
+        fail("Noncanonical trailing blank lines in Implementation Spec section")
+    raw_candidate = (content + "\n").encode("utf-8")
+    raw, risk = portable_markdown(raw_candidate, max_lines)
+    base, state = metadata.get("base"), metadata.get("state")
+    if (set(metadata) != {"base", "risk", "sha256", "state"}
+            or state not in {"draft", "approved"}
+            or not isinstance(base, str) or not SHA_RE.fullmatch(base)
+            or raw != raw_candidate
+            or metadata["sha256"] != sha256(raw)
+            or metadata["risk"] != risk):
+        fail("Issue Implementation Spec metadata or digest does not match content")
+    return match.group("before") or "", {
+        "metadata": metadata,
+        "raw": raw,
+        "specText": raw.decode("utf-8"),
+    }
+
+
+def render_issue_spec_body(requirements_body: str, metadata: dict, raw: bytes) -> str:
+    section = (
+        f"<!-- {ISSUE_SPEC_START} {portable_json(metadata)} -->\n"
+        f"{ISSUE_SPEC_HEADING}\n\n"
+        f"{raw.decode('utf-8')}"
+        f"<!-- {ISSUE_SPEC_END} -->"
+    )
+    trimmed = requirements_body.rstrip("\n")
+    return f"{trimmed}\n\n---\n\n{section}" if trimmed.strip() else section
+
+
+def portable_github(root: Path, repo: str, suffix: str = "",
+                    *, extra_args: list[str] | None = None) -> dict:
+    cmd = ["api", "--hostname", "github.com", *(extra_args or []), f"repos/{repo}{suffix}"]
+    result = gh_json(root, repo, cmd)
+    if not isinstance(result, dict):
+        fail("Issue spec GitHub evidence is malformed or unavailable")
+    return result
+
+
+def resolve_spec_issue_number(root: Path, selector: str | int, repo: str,
+                              source_repo: str | None) -> int:
+    if type(selector) is int:
+        if not 0 < selector < 2**31:
+            fail("Issue number must be positive")
+        return selector
+    raw_sel = str(selector).strip()
+    if re.fullmatch(r"[1-9][0-9]*", raw_sel):
+        number = int(raw_sel)
+        if not 0 < number < 2**31:
+            fail("Issue number must be positive")
+        return number
+    if source_repo is not None:
+        fail("Source spec commands require a numeric --issue")
+    identifier, issue_num = normalize_work_item(raw_sel)
+    issues = matching_issues(root, identifier, issue_num, strict=True)
+    if len(issues) != 1 or type(issues[0].get("number")) is not int:
+        fail(f"Could not uniquely resolve open GitHub Issue for {raw_sel!r}")
+    return issues[0]["number"]
+
+
+def portable_issue(root: Path, selector: str | int,
+                   source_repo: str | None) -> tuple[dict, str, str]:
+    if source_repo is None and workspace_source(root) == "local-docs":
+        fail("GitHub Issue specs require a GitHub-tracked work item; use the local-docs workflow")
+    repo = github_repository(root)
+    if not GITHUB_REPO_RE.fullmatch(repo) or (
+        source_repo is not None and repo.casefold() != source_repo.casefold()
+    ):
+        fail("Issue spec requires the canonical GitHub origin")
+    repository = portable_github(root, repo)
+    permissions, canonical = repository.get("permissions"), repository.get("full_name")
+    default_branch = repository.get("default_branch")
+    if (not isinstance(canonical, str) or canonical.casefold() != repo.casefold()
+            or repository.get("visibility") != "private" or repository.get("private") is not True
+            or not isinstance(default_branch, str) or not default_branch
+            or not isinstance(permissions, dict) or permissions.get("pull") is not True):
+        fail("Issue spec requires authorized access to the canonical private repository")
+    number = resolve_spec_issue_number(root, selector, canonical, source_repo)
+    issue = portable_github(root, canonical, f"/issues/{number}")
+    body = issue.get("body")
+    if (issue.get("number") != number or issue.get("state") != "open"
+            or issue.get("html_url") != f"https://github.com/{canonical}/issues/{number}"
+            or "pull_request" in issue or (body is not None and not isinstance(body, str))):
+        fail("Issue identity or open state could not be verified")
+    claims = verified_issue_spec_claims(issue, canonical)
+    if claims is None:
+        fail("Issue has conflicting work-item identities")
+    named, linked = claims
+    if named and not has_explicit_issue_association(root, canonical, issue, named):
+        fail("Issue lacks an explicit verified work-item association")
+    slug = linked or named or str(number)
+    if slug != str(number) and not WORK_ITEM_RE.fullmatch(slug):
+        fail("Issue has an invalid work-item slug")
+    return {"repo": canonical, "issue": number, "slug": slug}, body or "", default_branch
+
+
+def portable_spec_path(root: Path, identity: dict) -> Path:
+    path = root / ".project-forge" / f"spec-{identity['slug']}.md"
+    refuse_symlink_components(root, path)
+    aliases = {path.name.casefold(), f"spec-{identity['issue']}.md".casefold()}
+    if path.parent.is_dir() and any(
+        entry.name.casefold() in aliases and entry.name != path.name
+        for entry in path.parent.iterdir()
+    ):
+        fail("Conflicting local ticket spec aliases; reconcile them before continuing")
+    relative = path.relative_to(root).as_posix()
+    require_untracked_spec(root, relative)
+    if run(["git", "check-ignore", "--quiet", "--", relative], root, check=False).returncode != 0:
+        fail(f"Local spec cache path must be Git-ignored: {relative}")
+    return path
+
+
+def portable_local_bytes(path: Path) -> bytes | None:
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(info.st_mode):
+        fail("Spec path must be a regular file, not a symlink or special file")
+    with path.open("rb") as stream:
+        return stream.read(PORTABLE_LIMIT + 1)
+
+
+def verify_portable_base(root: Path, base: str, default_branch: str) -> None:
+    if git(root, "symbolic-ref", "--quiet", "refs/remotes/origin/HEAD", check=False) != (
+        f"refs/remotes/origin/{default_branch}"
+    ):
+        fail("Refresh the tracked origin default branch before verifying the spec base")
+    verify_remote_base(root, base)
+
+
+def resolve_default_spec_base(root: Path, explicit_base: str | None, default_branch: str) -> str:
+    if explicit_base is not None:
+        if not SHA_RE.fullmatch(explicit_base):
+            fail("Spec requires a 40-character base SHA")
+        verify_portable_base(root, explicit_base, default_branch)
+        return explicit_base
+    origin_ref = f"refs/remotes/origin/{default_branch}"
+    resolved = git(root, "rev-parse", "--verify", f"{origin_ref}^{{commit}}", check=False)
+    if not SHA_RE.fullmatch(resolved):
+        fail(f"Unable to resolve {origin_ref}; pass --base <40-char-sha> or fetch origin")
+    verify_portable_base(root, resolved, default_branch)
+    return resolved
+
+
+def write_local_spec_cache(root: Path, path: Path, raw: bytes, *,
+                           allowed_existing: set[bytes] | None = None) -> str:
+    local = portable_local_bytes(path)
+    if local == raw:
+        return "matching"
+    if local is not None and (allowed_existing is None or local not in allowed_existing):
+        fail(f"Local spec {path.relative_to(root).as_posix()} conflicts with Issue spec; reconcile or pass --file explicitly")
+    path.parent.mkdir(exist_ok=True)
+    refuse_symlink_components(root, path)
+    if local is None:
+        try:
+            with path.open("xb") as stream:
+                stream.write(raw)
+        except FileExistsError as exc:
+            raise ValueError("Local spec appeared concurrently; recheck it") from exc
+        return "materialized"
+    temp_path = path.parent / f".{path.name}.{uuid.uuid4().hex}.tmp"
+    try:
+        with temp_path.open("xb") as stream:
+            stream.write(raw)
+        os.replace(temp_path, path)
+    finally:
+        if temp_path.exists():
+            temp_path.unlink(missing_ok=True)
+    return "updated"
+
+
+def run_issue_spec(root: Path, args: argparse.Namespace, *,
+                   source_repo: str | None = None,
+                   stdin_bytes: bytes | None = None) -> dict:
+    selector = args.issue if source_repo is not None else args.id
+    identity, issue_body, default_branch = portable_issue(root, selector, source_repo)
+    mode = args.spec_action
+    path = portable_spec_path(root, identity)
+    relative = path.relative_to(root).as_posix()
+
+    if mode == "show":
+        requirements_body, parsed = parse_issue_spec_body(issue_body, max_lines=MAX_SPEC_LINES)
+        if parsed is None:
+            if getattr(args, "require_approved", False) or getattr(args, "sync", False):
+                fail(f"Issue #{identity['issue']} does not contain an Implementation Spec section")
+            local = portable_local_bytes(path)
+            return {
+                **identity,
+                "exists": False,
+                "state": None,
+                "base": None,
+                "risk": None,
+                "sha256": None,
+                "specText": None,
+                "localStatus": "present-local-only" if local is not None else "missing",
+                "path": relative,
+            }
+        metadata, raw = parsed["metadata"], parsed["raw"]
+        if getattr(args, "require_approved", False):
+            if metadata["state"] != "approved":
+                fail(f"Issue #{identity['issue']} Implementation Spec is {metadata['state']!r}, not 'approved'")
+            verify_portable_base(root, metadata["base"], default_branch)
+            if run(["git", "merge-base", "--is-ancestor", metadata["base"], "HEAD"],
+                   root, check=False).returncode != 0:
+                fail("Approved Issue spec base is not an ancestor of current HEAD; reconcile before continuing")
+        local = portable_local_bytes(path)
+        if getattr(args, "sync", False):
+            if getattr(args, "require_approved", False) or metadata["state"] == "approved":
+                local_status = write_local_spec_cache(root, path, raw)
+            elif local is None:
+                local_status = "missing"
+            elif local == raw:
+                local_status = "matching"
+            else:
+                fail(f"Local spec {relative} conflicts with Issue #{identity['issue']} draft spec")
+        else:
+            if local is None:
+                local_status = "missing"
+            elif local == raw:
+                local_status = "matching"
+            else:
+                fail(f"Local spec {relative} conflicts with Issue #{identity['issue']} Implementation Spec")
+        return {
+            **identity,
+            "exists": True,
+            "state": metadata["state"],
+            "base": metadata["base"],
+            "risk": metadata["risk"],
+            "sha256": metadata["sha256"],
+            "specText": parsed["specText"],
+            "requirementsSha256": sha256(requirements_body.encode("utf-8")),
+            "localStatus": local_status,
+            "path": relative,
+            "approvalGate": "conversational-and-pr-merge",
+        }
+
+    # mode == "save"
+    max_lines = MAX_SPEC_LINES if source_repo else 60
+    base = resolve_default_spec_base(root, getattr(args, "base", None), default_branch)
+    allowed_existing: set[bytes] = set()
+    if getattr(args, "stdin", False):
+        source_bytes = sys.stdin.buffer.read(PORTABLE_LIMIT + 1) if stdin_bytes is None else stdin_bytes
+    elif getattr(args, "file", None):
+        explicit_rel = safe_relative(args.file)
+        explicit_path = root / explicit_rel
+        refuse_symlink_components(root, explicit_path)
+        source_bytes = portable_local_bytes(explicit_path)
+        if source_bytes is None:
+            fail(f"Spec input file does not exist: {explicit_rel}")
+        if explicit_path.resolve() == path.resolve():
+            allowed_existing.add(source_bytes)
+    else:
+        source_bytes = portable_local_bytes(path)
+        if source_bytes is None:
+            fail(f"Provide --file/--stdin or write {relative} before running spec save")
+        allowed_existing.add(source_bytes)
+
+    raw, risk = portable_markdown(source_bytes, max_lines)
+    requirements_body, existing = parse_issue_spec_body(
+        issue_body, max_lines=MAX_SPEC_LINES, allow_strip_legacy=True,
+    )
+    if existing is not None:
+        allowed_existing.add(existing["raw"])
+    metadata = {
+        "base": base,
+        "risk": risk,
+        "sha256": sha256(raw),
+        "state": args.state,
+    }
+    rendered_body = render_issue_spec_body(requirements_body, metadata, raw)
+    encoded_body = rendered_body.encode("utf-8")
+    if len(encoded_body) > ISSUE_BODY_LIMIT:
+        fail("Combined Issue description and Implementation Spec exceed GitHub's body limit")
+    scan_blob("Issue body with Implementation Spec", encoded_body)
+
+    updated = False
+    if rendered_body != issue_body:
+        patched = portable_github(
+            root, identity["repo"], f"/issues/{identity['issue']}",
+            extra_args=["--method", "PATCH", "-f", f"body={rendered_body}"],
+        )
+        if patched.get("body") != rendered_body:
+            fail("Issue body readback after saving Implementation Spec did not match expected bytes")
+        updated = True
+        verify_requirements, verify_parsed = parse_issue_spec_body(
+            patched["body"], max_lines=MAX_SPEC_LINES,
+        )
+        if (verify_requirements != requirements_body
+                or verify_parsed is None
+                or verify_parsed["raw"] != raw
+                or verify_parsed["metadata"] != metadata):
+            fail("Saved Implementation Spec verification failed after readback")
+
+    local_status = write_local_spec_cache(
+        root, path, raw, allowed_existing=allowed_existing,
+    )
+    status_sync = _sync_open_issue_status(
+        root, identity["repo"], str(identity["issue"]), "Todo",
+    )
+    return {
+        **identity,
+        "updated": updated,
+        "state": metadata["state"],
+        "base": base,
+        "risk": risk,
+        "sha256": metadata["sha256"],
+        "localStatus": local_status,
+        "path": relative,
+        "issueUrl": f"https://github.com/{identity['repo']}/issues/{identity['issue']}",
+        "statusSync": status_sync,
+        "approvalGate": "conversational-and-pr-merge",
+    }
+
+
+def add_issue_spec_parser(commands, *, source: bool = False) -> None:
+    parser = commands.add_parser(
+        "spec", help="Show or save the Issue-body Implementation Spec",
+        formatter_class=argparse.RawDescriptionHelpFormatter, epilog=ISSUE_SPEC_HELP,
+    )
+    modes = parser.add_subparsers(dest="spec_action", required=True)
+    for mode in ("show", "save"):
+        action = modes.add_parser(mode)
+        if source:
+            action.add_argument("--issue", type=int, required=True)
+        else:
+            action.add_argument("id")
+            action.add_argument("--root", type=Path, default=Path.cwd())
+        if mode == "show":
+            action.add_argument("--sync", action="store_true")
+            action.add_argument("--require-approved", action="store_true")
+        else:
+            action.add_argument("--state", choices=("draft", "approved"), required=True)
+            action.add_argument("--base")
+            source_group = action.add_mutually_exclusive_group()
+            source_group.add_argument("--file")
+            source_group.add_argument("--stdin", action="store_true")
 
 
 def branch_protection(root: Path, repo: str) -> dict | None:
@@ -8381,6 +8889,38 @@ def word_count(text: str) -> int:
     return len(re.findall(r"\b[\w'-]+\b", text))
 
 
+_PROJECT_COMMAND_WORD_LIMIT = 150
+_PROJECT_COMMAND_PLACEHOLDER = "_Declare the local stack and test command here._"
+
+
+def agents_project_commands(text: str) -> str:
+    commands = []
+    in_section = False
+    fence = ""
+    for line in text.splitlines():
+        marker = re.match(r"^ {0,3}(`{3,}|~{3,})(.*)$", line)
+        if fence:
+            if marker and marker[1].startswith(fence) and not marker[2].strip():
+                fence = ""
+        elif marker:
+            fence = marker[1]
+        elif re.match(r"^ {0,3}#{1,2}(?:[ \t]|$)", line):
+            if in_section:
+                break
+            in_section = line.strip() == "## Project stack and commands"
+            continue
+        if in_section:
+            commands.append(line)
+    body = "\n".join(commands)
+    return "" if body.strip() == _PROJECT_COMMAND_PLACEHOLDER else body
+
+
+def validate_project_command_budget(relative: str, commands: str) -> None:
+    count = word_count(commands)
+    if count > _PROJECT_COMMAND_WORD_LIMIT:
+        fail(f"{relative} project commands contain {count} words; limit is {_PROJECT_COMMAND_WORD_LIMIT}")
+
+
 def migrate_agents(path: Path, *, workflow_rules: str | None = None) -> str:
     refuse_symlinks(path)
     previous = path.read_bytes().decode("utf-8") if path.is_file() else ""
@@ -8394,7 +8934,10 @@ def migrate_agents(path: Path, *, workflow_rules: str | None = None) -> str:
     if start in previous or end in previous:
         if previous.count(start) != 1 or previous.count(end) != 1 or previous.index(start) >= previous.index(end):
             fail("AGENTS.md contains invalid workflow policy markers")
-        result = previous[:previous.index(start)] + rendered + previous[previous.index(end) + len(end):]
+        before = previous[:previous.index(start)]
+        after = previous[previous.index(end) + len(end):]
+        commands = agents_project_commands(before + after)
+        result = before + rendered + after
     elif re.search(r"(?m)^## Workflow v2\r?$", previous) and re.search(
         r"(?m)^## Project stack and commands\r?$", previous
     ):
@@ -8402,25 +8945,24 @@ def migrate_agents(path: Path, *, workflow_rules: str | None = None) -> str:
         stack = re.search(r"(?m)^## Project stack and commands\r?$", previous)
         if workflow is None or stack is None or workflow.end() > stack.start():
             fail("AGENTS.md contains invalid workflow sections")
-        result = previous[:workflow.end()] + rendered + newline + newline + previous[stack.start():]
+        project_section = previous[stack.start():]
+        commands = agents_project_commands(project_section)
+        result = previous[:workflow.end()] + rendered + newline + newline + project_section
     else:
-        preserved = preserved_project_lines(previous)
+        commands = "\n".join(preserved_project_lines(previous))
         header = "# Project Instructions\n\n## Workflow v2\n" + rules + "\n\n## Project stack and commands\n"
-        result = header + ("\n".join(preserved) + "\n" if preserved else "_Declare the local stack and test command here._\n")
-    if word_count(result) > 300:
-        fail("Aligned AGENTS.md would exceed 300 words while retaining project commands")
+        result = header + (commands or _PROJECT_COMMAND_PLACEHOLDER) + "\n"
+    validate_project_command_budget("AGENTS.md", commands)
     return result
 
 
 def migrate_copilot_instructions(path: Path, *, legacy_workflow: bool = False) -> str:
     refuse_symlinks(path)
     previous = path.read_text(encoding="utf-8") if path.is_file() else ""
-    preserved = preserved_project_lines(previous)
-    suffix = "\n## Project commands\n" + "\n".join(preserved) + "\n" if preserved else ""
-    result = (LEGACY_COPILOT_INSTRUCTIONS if legacy_workflow else COPILOT_INSTRUCTIONS_V2) + suffix
-    if word_count(result) > 300:
-        fail("Aligned .github/copilot-instructions.md would exceed 300 words while retaining project commands")
-    return result
+    commands = "\n".join(preserved_project_lines(previous))
+    validate_project_command_budget(".github/copilot-instructions.md", commands)
+    suffix = "\n## Project commands\n" + commands + "\n" if commands else ""
+    return (LEGACY_COPILOT_INSTRUCTIONS if legacy_workflow else COPILOT_INSTRUCTIONS_V2) + suffix
 
 
 def unmanaged_instruction_updates(
@@ -8561,8 +9103,15 @@ def migrate_plan(root: Path) -> dict[str, tuple[str | None, str]]:
     return changes
 
 
-def migrate_consumer(root: Path, *, apply: bool = False) -> dict:
+def migrate_consumer(
+    root: Path, *, apply: bool = False, retire_work_items: bool = False,
+) -> dict:
     root = root.resolve()
+    retirement = (
+        retire_consumer_work_items(root, apply=apply)
+        if retire_work_items
+        else None
+    )
     changes = migrate_plan(root)
     reports = []
     for relative, (before, after) in sorted(changes.items()):
@@ -8584,12 +9133,23 @@ def migrate_consumer(root: Path, *, apply: bool = False) -> dict:
             "path": ".project-forge/spec.md",
             "diff": f"--- .project-forge/spec.md\n+++ {archived_spec}\n@@ -1 +1 @@\n-archive stale legacy spec.md\n",
         })
-    return {
+    writes = bool(
+        apply
+        and (
+            changes
+            or archived_spec is not None
+            or (retirement is not None and retirement["writes"])
+        )
+    )
+    result = {
         "status": "APPLIED" if apply else "PREVIEW",
         "changes": reports,
         "archivedLegacySpec": archived_spec,
-        "writes": bool(apply and (changes or archived_spec is not None)),
+        "writes": writes,
     }
+    if retirement is not None:
+        result["workItemRetirement"] = retirement
+    return result
 
 
 MILESTONE_LABELS = {
@@ -9277,9 +9837,1464 @@ def sync_issues(root: Path, *, apply: bool = False, overwrite: bool = False) -> 
     }
 
 
+def _consumer_baseline_managed_paths(root: Path) -> set[str]:
+    managed: set[str] = set()
+    for name in (
+        "CORE_BASELINE.json",
+        "DEPLOYMENT_BASELINE.json",
+        "AUTHENTICATION_BASELINE.json",
+        "FEEDBACK_BASELINE.json",
+    ):
+        data = _load_manifest_json(root, name)
+        if not isinstance(data, dict):
+            continue
+        entries = data.get("managedPaths")
+        if not isinstance(entries, list):
+            continue
+        for entry in entries:
+            if isinstance(entry, dict) and isinstance(entry.get("path"), str):
+                managed.add(entry["path"].replace("\\", "/"))
+    return managed
+
+
+def _list_all_repo_issues(root: Path, repo: str) -> list[dict]:
+    if shutil.which("gh") is None:
+        fail("GitHub CLI is unavailable")
+    result = run(
+        ["gh", "issue", "list", "--repo", repo, "--state", "all",
+         "--json", "number,title,body,state,labels,url", "--limit", "1000"],
+        root, timeout=45, check=False,
+    )
+    if result.returncode:
+        fail("GitHub Issue listing failed")
+    try:
+        payload = json.loads(result.stdout)
+    except json.JSONDecodeError as exc:
+        raise ValueError("GitHub Issue listing returned invalid JSON") from exc
+    if (not isinstance(payload, list) or len(payload) >= 1000
+            or any(not isinstance(row, dict) for row in payload)):
+        fail("GitHub Issue listing is incomplete or invalid")
+    return payload
+
+
+def _norm_work_item_text(value: str) -> str:
+    without_links = re.sub(r"\[([^\]]*)\]\([^)]+\)", r"\1", value or "")
+    without_urls = re.sub(r"https?://\S+", " ", without_links)
+    cleaned = re.sub(r"^\s*(?:[-*]\s+(?:\[[ xX]\]\s+)?|\d+\.\s+)", "", without_urls)
+    cleaned = re.sub(r"[`*~]+|(?<!\w)_+|_+(?!\w)", "", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip(" \t\r\n.,;:")
+    return cleaned.casefold()
+
+
+_EMPTY_REQUIREMENT_NORMS = frozenset({
+    "", "none", "none recorded", "none specified", "n/a", "na",
+    "not recorded", "tbd", "no dependencies", "no open questions",
+})
+
+_BRIEF_METADATA_LINE_RE = re.compile(
+    r"^\s*(?:\*\*)?(?:Target|Status|Delivery\s+phase|Source\s+requirements\s+evidence|"
+    r"Workflow\s+profile|Review\s+level|Work\s+Item|Milestone|Disposition)(?:\*\*)?\s*:",
+    re.I,
+)
+
+_BRIEF_AUTHORITY_FOOTER_RE = re.compile(
+    r"^This\s+(?:roadmap\s+)?brief\s+was\s+materialized\s+from\s+the\s+human-approved\s+"
+    r"`?PROJECT_BOOTSTRAP\.json`?\.",
+    re.I,
+)
+
+_BRIEF_DECOMPOSITION_BOILERPLATE_RE = re.compile(
+    r"^When\s+this\s+(?:roadmap\s+)?Feature\s+is\s+promoted\s+"
+    r"(?:for\s+detailed\s+work|into\s+approved\s+implementation\s+scope),\s+"
+    r"create\s+one\s+`?requirements\.md`?\s+beside\s+this\s+brief\s+by\s+default\.",
+    re.I,
+)
+
+_ENABLER_START_BOILERPLATE_RE = re.compile(
+    r"^(?:Use\s+the\s+generated\s+Project\s+Forge\s+workflow\s+only\s+after\s+this\s+work\s+item\s+"
+    r"is\s+eligible\s+and\s+explicitly\s+selected:|/start-work\s+(?:FB|EN)-[A-Za-z0-9]+|"
+    r"This\s+is\s+a\s+preserved\s+roadmap\s+enabler\.\s+Its\s+presence\s+does\s+not\s+authorize\s+implementation\.)$",
+    re.I,
+)
+
+_LEARNING_GUIDE_HEADINGS = frozenset({
+    "engineering outcomes",
+    "concepts to understand",
+    "before implementation",
+    "things to watch during implementation",
+    "suggested hands-on opportunities",
+    "relevant sources",
+    "after implementation",
+    "learning evidence",
+})
+
+_LEARNING_GUIDE_BOILERPLATE_PATTERNS = (
+    re.compile(r"^this guide connects the real engineering work to deliberate learning\b", re.I),
+    re.compile(r"^learning is a core part of the project experience\b", re.I),
+    re.compile(r"^understand the main engineering concepts, boundaries, and tradeoffs exercised by\b", re.I),
+    re.compile(r"^explain the work item's intended outcome in your own words\b", re.I),
+    re.compile(r"^trace the relevant request/data/control flow before changing code\b", re.I),
+    re.compile(r"^explain why each declared dependency matters\b", re.I),
+    re.compile(r"^explain what this work item can safely assume from the generated baseline\b", re.I),
+    re.compile(r"^predict at least one important failure mode\b", re.I),
+    re.compile(r"^notice where product/domain rules live versus transport\b", re.I),
+    re.compile(r"^keep architecture boundaries visible\b", re.I),
+    re.compile(r"^connect tests and diagnostics to observable behavior\b", re.I),
+    re.compile(r"^when ai generates code, inspect the meaningful diff\b", re.I),
+    re.compile(r"^these are learning opportunities, not delivery gates$", re.I),
+    re.compile(r"^trace one end-to-end path involved in this work item\b", re.I),
+    re.compile(r"^personally implement, modify, or debug one small bounded piece\b", re.I),
+    re.compile(r"^predict a test or failure before running it\b", re.I),
+    re.compile(r"^explain one material tradeoff or design choice in your own words\b", re.I),
+    re.compile(r"^docs/product/product_brief\.md$", re.I),
+    re.compile(r"^docs/work-items/[\w./-]+$", re.I),
+    re.compile(r"^docs/work-items/[\w./-]+\s+when present and approved for implementation use$", re.I),
+    re.compile(r"^applicable docs/architecture/, docs/adr/, and docs/design/ material$", re.I),
+    re.compile(r"^current code and tests once implementation exists$", re.I),
+    re.compile(r"^use the real accepted diff as the learning material$", re.I),
+    re.compile(r"^(?:→\s*)?/(?:code-walkthrough|learning-review)\s+(?:fb|en)-[a-z0-9]+$", re.I),
+    re.compile(r"^(?:→\s*)?targeted\s+/coach\s+only\s+where\s+deeper\s+practice\s+would\s+help$", re.I),
+    re.compile(r"^do not create parallel implementation work merely to satisfy learning exercises$", re.I),
+    re.compile(r"^when useful, distinguish what was$", re.I),
+    re.compile(r"^personally implemented or directly used$", re.I),
+    re.compile(r"^ai-generated but reviewed and understood$", re.I),
+    re.compile(r"^studied or practiced separately$", re.I),
+    re.compile(r"^not yet understood$", re.I),
+    re.compile(r"^no learning note changes engineering acceptance status by itself$", re.I),
+)
+
+
+def _parse_local_work_item_doc(item_id: str, fallback_title: str, text: str) -> dict:
+    title = fallback_title
+    status_text = ""
+    target_text = ""
+    sections: dict[str, list[str]] = {
+        "summary": [],
+        "userOutcomes": [],
+        "scope": [],
+        "nonScope": [],
+        "businessRules": [],
+        "acceptanceCriteria": [],
+        "dependencies": [],
+        "openQuestions": [],
+        "learningObjectives": [],
+        "extra": [],
+    }
+    current = "preamble"
+    in_fence = False
+
+    def map_heading(heading: str) -> str:
+        norm = re.sub(r"\s+", " ", heading).strip().casefold()
+        if norm in {"summary", "problem", "problem / opportunity", "engineering goal"}:
+            return "summary"
+        if norm == "user outcomes":
+            return "userOutcomes"
+        if norm == "scope":
+            return "scope"
+        if norm in {"out of scope", "non-scope"}:
+            return "nonScope"
+        if norm in {
+            "business rules", "major business / domain rules",
+            "business & domain rules", "domain rules",
+        }:
+            return "businessRules"
+        if norm in {
+            "acceptance criteria", "acceptance summary",
+            "verification", "verification summary",
+        }:
+            return "acceptanceCriteria"
+        if norm == "dependencies":
+            return "dependencies"
+        if norm.startswith("open questions"):
+            return "openQuestions"
+        if norm == "learning objectives":
+            return "learningObjectives"
+        if norm == "requirement decomposition":
+            return "decomposition"
+        if norm == "start":
+            return "start"
+        return "extra"
+
+    for raw_line in text.splitlines():
+        stripped = raw_line.strip()
+        if stripped.startswith("```") or stripped.startswith("~~~"):
+            in_fence = not in_fence
+            continue
+        if not in_fence and stripped.startswith("# "):
+            raw_h1 = stripped[2:].strip()
+            cleaned_h1 = re.sub(
+                rf"^(?:\[{re.escape(item_id)}\]|{re.escape(item_id)})\s*(?:[—–:-]\s*)?",
+                "",
+                raw_h1,
+                flags=re.I,
+            ).strip()
+            if cleaned_h1:
+                title = cleaned_h1
+            continue
+        if not in_fence and re.match(r"^#{2,3}\s+", stripped):
+            heading_label = re.sub(r"^#{2,3}\s+", "", stripped).strip()
+            current = map_heading(heading_label)
+            continue
+        if not stripped or stripped.startswith("<!--"):
+            continue
+        if _BRIEF_AUTHORITY_FOOTER_RE.match(stripped):
+            continue
+        if current == "preamble":
+            m_status = re.match(r"^\s*(?:\*\*)?status(?:\*\*)?\s*:\s*(.+)$", stripped, re.I)
+            if m_status:
+                status_text = m_status.group(1).strip(" `*").lower()
+                continue
+            m_target = re.match(r"^\s*(?:\*\*)?target(?:\*\*)?\s*:\s*(.+)$", stripped, re.I)
+            if m_target:
+                target_text = m_target.group(1).strip(" `*")
+                continue
+            if _BRIEF_METADATA_LINE_RE.match(stripped):
+                continue
+            sections["summary"].append(stripped)
+            continue
+        if current == "decomposition":
+            if _BRIEF_DECOMPOSITION_BOILERPLATE_RE.match(stripped):
+                continue
+            sections["extra"].append(stripped)
+            continue
+        if current == "start":
+            if _ENABLER_START_BOILERPLATE_RE.match(stripped):
+                continue
+            sections["extra"].append(stripped)
+            continue
+        unbulleted = re.sub(r"^(?:[-*]\s+|\d+\.\s+)", "", stripped).strip()
+        if _norm_work_item_text(unbulleted) in _EMPTY_REQUIREMENT_NORMS:
+            continue
+        sections[current].append(unbulleted)
+
+    upper_target = target_text.upper()
+    target_ver = "V3" if "V3" in upper_target else "V2" if "V2" in upper_target else "V1"
+    if (
+        target_ver == "V3"
+        or "DIRECTIONAL" in upper_target
+        or "CANDIDATE" in upper_target
+        or status_text in {"candidate", "candidate_not_approved", "directional"}
+    ):
+        label = "v2-candidate"
+        milestone_display = f"{target_ver} Candidate (`v2-candidate`)"
+    elif (
+        target_ver == "V2"
+        or "PLANNED" in upper_target
+        or "ROADMAP" in upper_target
+        or status_text in {"roadmap", "planned"}
+    ):
+        label = "v2-planned"
+        milestone_display = f"{target_ver} Planned (`v2-planned`)"
+    else:
+        label = "v1"
+        milestone_display = "V1 Committed (`v1`)"
+
+    local_completed = status_text in {
+        "done", "completed", "closed", "not planned", "not_planned", "implemented", "merged",
+    }
+    summary_str = " ".join(sections["summary"]).strip()
+    return {
+        "id": item_id,
+        "title": title,
+        "summary": summary_str,
+        "summaryLines": sections["summary"],
+        "label": label,
+        "milestoneDisplay": milestone_display,
+        "localCompleted": local_completed,
+        "userOutcomes": sections["userOutcomes"],
+        "scope": sections["scope"],
+        "nonScope": sections["nonScope"],
+        "businessRules": sections["businessRules"],
+        "acceptanceCriteria": sections["acceptanceCriteria"],
+        "dependencies": sections["dependencies"],
+        "openQuestions": sections["openQuestions"],
+        "learningObjectives": sections["learningObjectives"],
+        "extraLines": sections["extra"],
+    }
+
+
+def _unmatched_implementation_guide_lines(
+    text: str, item_id: str, known_norm_blob: str, extra_known_norms: set[str],
+) -> list[str]:
+    unmatched: list[str] = []
+    in_fence = False
+    for raw_line in text.splitlines():
+        stripped = raw_line.strip()
+        if stripped.startswith("```") or stripped.startswith("~~~"):
+            in_fence = not in_fence
+            continue
+        if not stripped or stripped.startswith("<!--"):
+            continue
+        if not in_fence and stripped.startswith("# "):
+            if "implementation & learning guide" not in stripped.casefold():
+                unmatched.append(stripped)
+            continue
+        if not in_fence and re.match(r"^#{2,6}\s+", stripped):
+            heading = re.sub(r"^#{2,6}\s+", "", stripped).strip().casefold()
+            if heading not in _LEARNING_GUIDE_HEADINGS:
+                unmatched.append(stripped)
+            continue
+        norm = _norm_work_item_text(stripped)
+        if norm in _EMPTY_REQUIREMENT_NORMS:
+            continue
+        if any(pat.match(norm) for pat in _LEARNING_GUIDE_BOILERPLATE_PATTERNS):
+            continue
+        if norm in extra_known_norms or (norm and norm in known_norm_blob):
+            continue
+        unmatched.append(stripped)
+    return unmatched
+
+
+def _merge_manifest_and_local_item(manifest_item: dict | None, parsed_local: dict) -> dict:
+    base = dict(manifest_item) if manifest_item is not None else {
+        "id": parsed_local["id"],
+        "title": parsed_local["title"],
+        "summary": parsed_local["summary"] or parsed_local["title"],
+        "label": parsed_local["label"],
+        "milestoneDisplay": parsed_local["milestoneDisplay"],
+        "userOutcomes": [],
+        "scope": [],
+        "nonScope": [],
+        "businessRules": [],
+        "acceptanceCriteria": [],
+        "dependencies": [],
+        "openQuestions": [],
+    }
+    if not base.get("summary") and parsed_local["summary"]:
+        base["summary"] = parsed_local["summary"]
+    for key in (
+        "userOutcomes", "scope", "nonScope", "businessRules",
+        "acceptanceCriteria", "dependencies", "openQuestions",
+    ):
+        existing_norms = {_norm_work_item_text(v) for v in base.get(key, [])}
+        merged_vals = list(base.get(key, []))
+        for val in parsed_local.get(key, []):
+            norm = _norm_work_item_text(val)
+            if norm and norm not in existing_norms:
+                merged_vals.append(val)
+                existing_norms.add(norm)
+        base[key] = merged_vals
+    base["extraLines"] = list(parsed_local.get("extraLines", []))
+    return base
+
+
+def _unmatched_local_brief_lines(parsed_local: dict, issue_title: str, issue_body: str) -> list[str]:
+    issue_norm = _norm_work_item_text(issue_title + "\n" + issue_body)
+    unmatched: list[str] = []
+    for group_key in (
+        "summaryLines", "userOutcomes", "scope", "nonScope",
+        "businessRules", "acceptanceCriteria", "openQuestions", "extraLines",
+    ):
+        for line in parsed_local.get(group_key, []):
+            norm = _norm_work_item_text(line)
+            if norm in _EMPTY_REQUIREMENT_NORMS:
+                continue
+            if norm not in issue_norm:
+                unmatched.append(line)
+    for dep in parsed_local.get("dependencies", []):
+        norm = _norm_work_item_text(dep)
+        if norm in _EMPTY_REQUIREMENT_NORMS:
+            continue
+        dep_ids = [tok.upper() for tok in re.findall(rf"\b({WORK_ITEM_PATTERN})\b", dep, re.I)]
+        if norm in issue_norm:
+            continue
+        if dep_ids and all(
+            re.search(rf"(?<![A-Za-z0-9-]){re.escape(did)}(?![A-Za-z0-9-])", issue_body, re.I)
+            for did in dep_ids
+        ):
+            continue
+        unmatched.append(dep)
+    return unmatched
+
+
+def _clean_retired_issue_body(
+    body: str, item_id: str, repo: str, retired_folders: set[str],
+) -> tuple[str, bool]:
+    spec_suffix = ""
+    requirements_part = body or ""
+    spec_match = ISSUE_SPEC_BLOCK_RE.fullmatch(requirements_part)
+    if spec_match is not None:
+        before = spec_match.group("before") or ""
+        tail_start = len(before)
+        spec_suffix = requirements_part[tail_start:]
+        requirements_part = before
+
+    has_marker = any(
+        m.group(1).strip().upper() == item_id.upper()
+        for m in re.finditer(r"<!--\s*project-forge-work-item:\s*(.*?)\s*-->", requirements_part, re.I)
+    )
+    retired_re = None
+    if retired_folders:
+        escaped_folders = "|".join(re.escape(name) for name in sorted(retired_folders))
+        retired_re = re.compile(
+            rf"https?://github\.com/{re.escape(repo)}/blob/[^/\s)>]+/docs/work-items/"
+            rf"(?:{escaped_folders})/[^\s)>]*",
+            re.I,
+        )
+
+    out_lines: list[str] = []
+    in_dep_section = False
+    for raw_line in requirements_part.splitlines():
+        stripped = raw_line.strip()
+        if stripped.startswith("#"):
+            in_dep_section = bool(re.match(r"^#+\s*Dependencies\b", stripped, re.I))
+            out_lines.append(raw_line)
+            continue
+        if retired_re is not None and retired_re.search(raw_line):
+            is_dep_line = in_dep_section or bool(
+                re.match(r"^\s*(?:[-*]\s*)?(?:depends\s+on|dependency|dependencies)\b", stripped, re.I)
+            )
+            if not is_dep_line and _is_pointer_only_line(stripped, {item_id.upper()}):
+                continue
+
+            def _replace_md_link(match: re.Match[str]) -> str:
+                label_txt = match.group(1).strip()
+                url_txt = match.group(2)
+                if not retired_re.fullmatch(url_txt.rstrip(".,;")):
+                    return match.group(0)
+                if WORK_ITEM_RE.fullmatch(label_txt):
+                    return f"`{label_txt.upper()}`"
+                return label_txt or item_id
+
+            rewritten = re.sub(r"\[([^\]]*)\]\((https?://[^)\s]+)\)", _replace_md_link, raw_line)
+            rewritten = retired_re.sub(f"`{item_id}`", rewritten)
+            out_lines.append(rewritten)
+        else:
+            out_lines.append(raw_line)
+
+    rebuilt = "\n".join(out_lines)
+    if not has_marker:
+        rebuilt = f"<!-- project-forge-work-item: {item_id} -->\n\n" + rebuilt.lstrip("\n")
+    rebuilt = re.sub(r"\n{3,}", "\n\n", rebuilt).rstrip("\n")
+    if spec_suffix:
+        final_body = rebuilt + spec_suffix
+    else:
+        final_body = (rebuilt + "\n") if rebuilt else f"<!-- project-forge-work-item: {item_id} -->\n"
+    return final_body, final_body != (body or "")
+
+
+def retire_consumer_work_items(root: Path, *, apply: bool = False) -> dict:
+    root = root.resolve()
+    source = workspace_source(root)
+    if source != "github-issues":
+        fail(
+            f"Work-item folder retirement requires workItemSource 'github-issues' "
+            f"(found {source!r})"
+        )
+    base = root / "docs/work-items"
+    refuse_symlink_components(root, base)
+    if not base.exists():
+        return {
+            "status": "APPLIED" if apply else "PREVIEW",
+            "repo": origin_repository(root),
+            "workItemsPresent": False,
+            "workItemsDirectoryRemoved": False,
+            "writes": False,
+            "counts": {"retire": 0, "preserve": 0},
+            "issueCounts": {"create": 0, "hydrate": 0, "clean-links": 0, "verified": 0, "none": 0},
+            "folders": [],
+            "docUpdates": [],
+        }
+    if not base.is_dir():
+        fail("docs/work-items must be a directory")
+
+    repo = github_repository(root)
+    managed_paths = _consumer_baseline_managed_paths(root)
+
+    has_manifests = (
+        (root / "PROJECT_BOOTSTRAP.json").exists()
+        or (root / "PROJECT_REQUIREMENTS.json").exists()
+    )
+    manifest_by_id: dict[str, dict] = {}
+    project_learning_norms: set[str] = set()
+    if has_manifests:
+        bootstrap_raw = _load_manifest_json(root, "PROJECT_BOOTSTRAP.json")
+        if isinstance(bootstrap_raw, dict):
+            for goal in ((bootstrap_raw.get("product") or {}).get("learningGoals") or []):
+                if isinstance(goal, str) and goal.strip():
+                    project_learning_norms.add(_norm_work_item_text(goal))
+            for group in ("initialWorkItems", "roadmapWorkItems"):
+                for raw_wi in ((bootstrap_raw.get("generation") or {}).get(group) or []):
+                    if isinstance(raw_wi, dict):
+                        for obj in (raw_wi.get("learningObjectives") or []):
+                            if isinstance(obj, str) and obj.strip():
+                                project_learning_norms.add(_norm_work_item_text(obj))
+        try:
+            for item in collect_manifest_work_items(root):
+                manifest_by_id[item["id"]] = item
+        except ValueError:
+            manifest_by_id = {}
+
+    entries = sorted(base.iterdir(), key=lambda p: p.name)
+    folder_ids: dict[str, str] = {}
+    for entry in entries:
+        refuse_symlink_components(root, entry)
+        if entry.is_dir():
+            m_id = re.match(r"^((?:FB|EN)-[A-Za-z0-9]+)(?:-|$)", entry.name, re.I)
+            if m_id:
+                folder_ids[entry.name] = m_id.group(1).upper()
+
+    known_ids = set(manifest_by_id) | set(folder_ids.values())
+    all_issues = _list_all_repo_issues(root, repo)
+    issues_by_id: dict[str, list[dict]] = {}
+    conflicting_ids: set[str] = set()
+    for issue in all_issues:
+        claims = _issue_work_item_claims(issue, repo, root, known_ids)
+        if len(claims) > 1:
+            conflicting_ids.update(claims)
+            continue
+        if len(claims) == 1:
+            cid = next(iter(claims))
+            issues_by_id.setdefault(cid, []).append(issue)
+
+    id_counts_on_disk: dict[str, int] = {}
+    for fid in folder_ids.values():
+        id_counts_on_disk[fid] = id_counts_on_disk.get(fid, 0) + 1
+
+    preliminary: list[dict] = []
+    for entry in entries:
+        rel_entry = entry.relative_to(root).as_posix()
+        if not entry.is_dir():
+            preliminary.append({
+                "folder": entry.name,
+                "path": rel_entry,
+                "id": None,
+                "folderAction": "preserve",
+                "issueAction": "none",
+                "issueNumber": None,
+                "issueState": None,
+                "url": None,
+                "reason": "non-directory-entry",
+                "files": [rel_entry],
+                "unmatchedLines": [],
+            })
+            continue
+
+        for sub in entry.rglob("*"):
+            refuse_symlink_components(root, sub)
+
+        child_files = sorted(
+            p.relative_to(root).as_posix()
+            for p in entry.rglob("*")
+            if p.is_file()
+        )
+        child_names = [Path(rel).relative_to(rel_entry).as_posix() for rel in child_files]
+
+        if any(rel in managed_paths for rel in child_files):
+            preliminary.append({
+                "folder": entry.name,
+                "path": rel_entry,
+                "id": folder_ids.get(entry.name),
+                "folderAction": "preserve",
+                "issueAction": "none",
+                "issueNumber": None,
+                "issueState": None,
+                "url": None,
+                "reason": "managed-baseline-path",
+                "files": child_files,
+                "unmatchedLines": [],
+            })
+            continue
+
+        item_id = folder_ids.get(entry.name)
+        if not item_id:
+            preliminary.append({
+                "folder": entry.name,
+                "path": rel_entry,
+                "id": None,
+                "folderAction": "preserve",
+                "issueAction": "none",
+                "issueNumber": None,
+                "issueState": None,
+                "url": None,
+                "reason": "unrecognized-folder-name",
+                "files": child_files,
+                "unmatchedLines": [],
+            })
+            continue
+
+        if id_counts_on_disk.get(item_id, 0) > 1:
+            preliminary.append({
+                "folder": entry.name,
+                "path": rel_entry,
+                "id": item_id,
+                "folderAction": "preserve",
+                "issueAction": "none",
+                "issueNumber": None,
+                "issueState": None,
+                "url": None,
+                "reason": "duplicate-local-work-item-folders",
+                "files": child_files,
+                "unmatchedLines": [],
+            })
+            continue
+
+        supplemental = [
+            rel for rel, name in zip(child_files, child_names)
+            if name not in {"brief.md", "README.md", "implementation-guide.md"}
+        ]
+        if supplemental:
+            preliminary.append({
+                "folder": entry.name,
+                "path": rel_entry,
+                "id": item_id,
+                "folderAction": "preserve",
+                "issueAction": "none",
+                "issueNumber": None,
+                "issueState": None,
+                "url": None,
+                "reason": "supplemental-files",
+                "files": child_files,
+                "supplementalFiles": supplemental,
+                "unmatchedLines": [],
+            })
+            continue
+
+        primary_docs = [entry / n for n in ("brief.md", "README.md") if (entry / n).is_file()]
+        if len(primary_docs) != 1:
+            preliminary.append({
+                "folder": entry.name,
+                "path": rel_entry,
+                "id": item_id,
+                "folderAction": "preserve",
+                "issueAction": "none",
+                "issueNumber": None,
+                "issueState": None,
+                "url": None,
+                "reason": "missing-or-ambiguous-primary-doc",
+                "files": child_files,
+                "unmatchedLines": [],
+            })
+            continue
+
+        if item_id in conflicting_ids:
+            preliminary.append({
+                "folder": entry.name,
+                "path": rel_entry,
+                "id": item_id,
+                "folderAction": "preserve",
+                "issueAction": "none",
+                "issueNumber": None,
+                "issueState": None,
+                "url": None,
+                "reason": "conflicting-issue-claims",
+                "files": child_files,
+                "unmatchedLines": [],
+            })
+            continue
+
+        matches = issues_by_id.get(item_id, [])
+        if len(matches) > 1:
+            preliminary.append({
+                "folder": entry.name,
+                "path": rel_entry,
+                "id": item_id,
+                "folderAction": "preserve",
+                "issueAction": "none",
+                "issueNumber": None,
+                "issueState": None,
+                "url": None,
+                "reason": "multiple-matching-issues",
+                "files": child_files,
+                "unmatchedLines": [],
+            })
+            continue
+
+        raw_primary = primary_docs[0].read_text(encoding="utf-8")
+        slug_fallback = re.sub(rf"^{re.escape(item_id)}-?", "", entry.name, flags=re.I).replace("-", " ").strip() or item_id
+        parsed_local = _parse_local_work_item_doc(item_id, slug_fallback, raw_primary)
+        merged_item = _merge_manifest_and_local_item(manifest_by_id.get(item_id), parsed_local)
+
+        if _REFUSAL_PROSE_RE.search(raw_primary):
+            preliminary.append({
+                "folder": entry.name,
+                "path": rel_entry,
+                "id": item_id,
+                "folderAction": "preserve",
+                "issueAction": "none",
+                "issueNumber": matches[0].get("number") if matches else None,
+                "issueState": matches[0].get("state") if matches else None,
+                "url": matches[0].get("url") if matches else None,
+                "reason": "refusal-prose-requires-reconciliation",
+                "files": child_files,
+                "unmatchedLines": [],
+            })
+            continue
+
+        rendered_title, rendered_body = render_synced_issue(merged_item)
+        if merged_item.get("extraLines"):
+            extra_bullets = "\n".join(f"- {ln}" for ln in merged_item["extraLines"])
+            rendered_body = rendered_body.rstrip("\n") + f"\n\n## Additional Notes\n\n{extra_bullets}\n"
+
+        existing = matches[0] if matches else None
+        guide_path = entry / "implementation-guide.md"
+        guide_text = guide_path.read_text(encoding="utf-8") if guide_path.is_file() else None
+        local_learning_norms = project_learning_norms | {
+            _norm_work_item_text(v) for v in parsed_local.get("learningObjectives", [])
+        }
+
+        if existing is None:
+            if parsed_local["localCompleted"]:
+                preliminary.append({
+                    "folder": entry.name,
+                    "path": rel_entry,
+                    "id": item_id,
+                    "folderAction": "preserve",
+                    "issueAction": "none",
+                    "issueNumber": None,
+                    "issueState": None,
+                    "url": None,
+                    "reason": "unlinked-completed-local-item",
+                    "files": child_files,
+                    "unmatchedLines": [],
+                })
+                continue
+            if guide_text is not None:
+                guide_unmatched = _unmatched_implementation_guide_lines(
+                    guide_text, item_id,
+                    _norm_work_item_text(rendered_title + "\n" + rendered_body),
+                    local_learning_norms,
+                )
+                if guide_unmatched:
+                    preliminary.append({
+                        "folder": entry.name,
+                        "path": rel_entry,
+                        "id": item_id,
+                        "folderAction": "preserve",
+                        "issueAction": "none",
+                        "issueNumber": None,
+                        "issueState": None,
+                        "url": None,
+                        "reason": "unique-implementation-guide-content",
+                        "files": child_files,
+                        "unmatchedLines": guide_unmatched,
+                    })
+                    continue
+            preliminary.append({
+                "folder": entry.name,
+                "path": rel_entry,
+                "id": item_id,
+                "folderAction": "retire",
+                "issueAction": "create",
+                "issueNumber": None,
+                "issueState": None,
+                "url": None,
+                "reason": "create-missing-issue",
+                "files": child_files,
+                "unmatchedLines": [],
+                "_title": rendered_title,
+                "_body": rendered_body,
+                "_label": merged_item["label"],
+                "_removeLabels": [],
+                "_entryPath": entry,
+            })
+            continue
+
+        existing_title = str(existing.get("title") or "")
+        existing_body = str(existing.get("body") or "")
+        existing_labels = {
+            lbl.get("name")
+            for lbl in (existing.get("labels") or [])
+            if isinstance(lbl, dict) and isinstance(lbl.get("name"), str)
+        }
+        stale_labels = sorted((set(MILESTONE_LABELS) - {merged_item["label"]}) & existing_labels)
+
+        if _is_safe_unhydrated_stub(existing, merged_item) and not _is_self_contained_issue_body(existing_body, merged_item):
+            if guide_text is not None:
+                guide_unmatched = _unmatched_implementation_guide_lines(
+                    guide_text, item_id,
+                    _norm_work_item_text(rendered_title + "\n" + rendered_body),
+                    local_learning_norms,
+                )
+                if guide_unmatched:
+                    preliminary.append({
+                        "folder": entry.name,
+                        "path": rel_entry,
+                        "id": item_id,
+                        "folderAction": "preserve",
+                        "issueAction": "none",
+                        "issueNumber": existing.get("number"),
+                        "issueState": existing.get("state"),
+                        "url": existing.get("url"),
+                        "reason": "unique-implementation-guide-content",
+                        "files": child_files,
+                        "unmatchedLines": guide_unmatched,
+                    })
+                    continue
+            preliminary.append({
+                "folder": entry.name,
+                "path": rel_entry,
+                "id": item_id,
+                "folderAction": "retire",
+                "issueAction": "hydrate",
+                "issueNumber": existing.get("number"),
+                "issueState": existing.get("state"),
+                "url": existing.get("url"),
+                "reason": "hydrate-pointer-stub",
+                "files": child_files,
+                "unmatchedLines": [],
+                "_title": rendered_title,
+                "_body": rendered_body,
+                "_label": merged_item["label"],
+                "_removeLabels": stale_labels,
+                "_entryPath": entry,
+            })
+            continue
+
+        unmatched_brief = _unmatched_local_brief_lines(parsed_local, existing_title, existing_body)
+        if unmatched_brief or not existing_body.strip():
+            preliminary.append({
+                "folder": entry.name,
+                "path": rel_entry,
+                "id": item_id,
+                "folderAction": "preserve",
+                "issueAction": "none",
+                "issueNumber": existing.get("number"),
+                "issueState": existing.get("state"),
+                "url": existing.get("url"),
+                "reason": "unique-local-content",
+                "files": child_files,
+                "unmatchedLines": unmatched_brief or ["Issue body is empty"],
+            })
+            continue
+
+        if guide_text is not None:
+            guide_unmatched = _unmatched_implementation_guide_lines(
+                guide_text, item_id,
+                _norm_work_item_text(existing_title + "\n" + existing_body),
+                local_learning_norms,
+            )
+            if guide_unmatched:
+                preliminary.append({
+                    "folder": entry.name,
+                    "path": rel_entry,
+                    "id": item_id,
+                    "folderAction": "preserve",
+                    "issueAction": "none",
+                    "issueNumber": existing.get("number"),
+                    "issueState": existing.get("state"),
+                    "url": existing.get("url"),
+                    "reason": "unique-implementation-guide-content",
+                    "files": child_files,
+                    "unmatchedLines": guide_unmatched,
+                })
+                continue
+
+        preliminary.append({
+            "folder": entry.name,
+            "path": rel_entry,
+            "id": item_id,
+            "folderAction": "retire",
+            "issueAction": "verified",
+            "issueNumber": existing.get("number"),
+            "issueState": existing.get("state"),
+            "url": existing.get("url"),
+            "reason": "issue-covers-local-content",
+            "files": child_files,
+            "unmatchedLines": [],
+            "_existingBody": existing_body,
+            "_entryPath": entry,
+        })
+
+    retired_folder_names = {
+        row["folder"] for row in preliminary if row["folderAction"] == "retire"
+    }
+    needed_labels: set[str] = set()
+    for row in preliminary:
+        if row["folderAction"] != "retire":
+            continue
+        if row["issueAction"] in {"create", "hydrate"}:
+            needed_labels.add(row["_label"])
+        elif row["issueAction"] == "verified":
+            cleaned_body, body_changed = _clean_retired_issue_body(
+                row["_existingBody"], row["id"], repo, retired_folder_names,
+            )
+            if body_changed:
+                row["issueAction"] = "clean-links"
+                row["_body"] = cleaned_body
+
+    counts = {"retire": 0, "preserve": 0}
+    issue_counts = {"create": 0, "hydrate": 0, "clean-links": 0, "verified": 0, "none": 0}
+    for row in preliminary:
+        counts[row["folderAction"]] += 1
+        issue_counts[row["issueAction"]] += 1
+
+    all_retired = bool(preliminary) and counts["preserve"] == 0
+    doc_changes: dict[str, tuple[str, str]] = {}
+    if retired_folder_names:
+        docs_manifest_rel = "docs/project-forge-docs.json"
+        docs_manifest_path = root / docs_manifest_rel
+        refuse_symlink_components(root, docs_manifest_path)
+        if docs_manifest_path.is_file() and docs_manifest_rel not in managed_paths:
+            old_docs_json = docs_manifest_path.read_text(encoding="utf-8")
+            parsed_docs = json.loads(old_docs_json)
+            if isinstance(parsed_docs, dict) and isinstance(parsed_docs.get("documents"), list):
+                filtered_docs = [
+                    doc for doc in parsed_docs["documents"]
+                    if not (
+                        isinstance(doc, dict)
+                        and isinstance(doc.get("path"), str)
+                        and any(
+                            doc["path"].replace("\\", "/").startswith(f"docs/work-items/{fname}/")
+                            for fname in retired_folder_names
+                        )
+                    )
+                ]
+                if len(filtered_docs) != len(parsed_docs["documents"]):
+                    parsed_docs["documents"] = filtered_docs
+                    new_docs_json = json.dumps(parsed_docs, indent=2) + "\n"
+                    doc_changes[docs_manifest_rel] = (old_docs_json, new_docs_json)
+
+        if all_retired:
+            index_rel = "docs/index.md"
+            index_path = root / index_rel
+            refuse_symlink_components(root, index_path)
+            if index_path.is_file() and index_rel not in managed_paths:
+                old_index = index_path.read_text(encoding="utf-8")
+                new_index = re.sub(
+                    r"(?m)^-\s+Work items:\s+`docs/work-items/`\s*$",
+                    "- Work items: GitHub Issues",
+                    old_index,
+                )
+                if new_index != old_index:
+                    doc_changes[index_rel] = (old_index, new_index)
+
+    doc_updates = [
+        {
+            "path": rel,
+            "diff": "".join(difflib.unified_diff(
+                before.splitlines(keepends=True),
+                after.splitlines(keepends=True),
+                fromfile=rel, tofile=rel,
+            )),
+        }
+        for rel, (before, after) in sorted(doc_changes.items())
+    ]
+
+    directory_removed = False
+    writes = False
+    if apply and retired_folder_names:
+        for label in sorted(needed_labels):
+            color, description = MILESTONE_LABELS[label]
+            created_label = run(
+                ["gh", "label", "create", label, "--repo", repo,
+                 "--color", color, "--description", description, "--force"],
+                root, timeout=30, check=False,
+            )
+            if created_label.returncode:
+                fail(f"Unable to ensure milestone label {label!r} on {repo}")
+
+        for row in preliminary:
+            if row["folderAction"] != "retire":
+                continue
+            if row["issueAction"] == "create":
+                created = run(
+                    ["gh", "issue", "create", "--repo", repo,
+                     "--title", row["_title"], "--body", row["_body"],
+                     "--label", row["_label"]],
+                    root, timeout=45, check=False,
+                )
+                if created.returncode:
+                    fail(f"Unable to create GitHub Issue for {row['id']} before retiring {row['path']}")
+                url = created.stdout.strip()
+                row["url"] = url
+                row["issueState"] = "OPEN"
+                m_num = re.search(r"/issues/(\d+)", url)
+                if m_num:
+                    row["issueNumber"] = int(m_num.group(1))
+            elif row["issueAction"] == "hydrate":
+                cmd = [
+                    "gh", "issue", "edit", str(row["issueNumber"]), "--repo", repo,
+                    "--title", row["_title"], "--body", row["_body"],
+                    "--add-label", row["_label"],
+                ]
+                for stale in row["_removeLabels"]:
+                    cmd.extend(["--remove-label", stale])
+                edited = run(cmd, root, timeout=45, check=False)
+                if edited.returncode:
+                    fail(
+                        f"Unable to hydrate GitHub Issue #{row['issueNumber']} for {row['id']} "
+                        f"before retiring {row['path']}"
+                    )
+            elif row["issueAction"] == "clean-links":
+                edited = run(
+                    ["gh", "issue", "edit", str(row["issueNumber"]), "--repo", repo,
+                     "--body", row["_body"]],
+                    root, timeout=45, check=False,
+                )
+                if edited.returncode:
+                    fail(
+                        f"Unable to clean retired work-item links on GitHub Issue #{row['issueNumber']} "
+                        f"before retiring {row['path']}"
+                    )
+
+            entry_path: Path = row["_entryPath"]
+            for sub in entry_path.rglob("*"):
+                refuse_symlink_components(root, sub)
+            shutil.rmtree(entry_path)
+            writes = True
+
+        for rel, (_, after) in doc_changes.items():
+            doc_path = root / rel
+            refuse_symlink_components(root, doc_path)
+            doc_path.write_text(after, encoding="utf-8")
+            writes = True
+
+        if base.is_dir() and not any(base.iterdir()):
+            base.rmdir()
+            directory_removed = True
+            writes = True
+
+    public_folders = [
+        {k: v for k, v in row.items() if not k.startswith("_")}
+        for row in preliminary
+    ]
+    return {
+        "status": "APPLIED" if apply else "PREVIEW",
+        "repo": repo,
+        "workItemsPresent": True,
+        "workItemsDirectoryRemoved": directory_removed if apply else all_retired,
+        "writes": writes,
+        "counts": counts,
+        "issueCounts": issue_counts,
+        "folders": public_folders,
+        "docUpdates": doc_updates,
+    }
+
+
+def format_work_item_retirement_preview(retirement: dict) -> str:
+    if not retirement.get("workItemsPresent"):
+        return "Work-item retirement: docs/work-items/ is already absent.\n"
+    counts = retirement["counts"]
+    icounts = retirement["issueCounts"]
+    lines = [
+        f"Work-item retirement preview ({retirement.get('repo')}): "
+        f"retire={counts['retire']}, preserve={counts['preserve']} "
+        f"(issues: create={icounts['create']}, hydrate={icounts['hydrate']}, "
+        f"clean-links={icounts['clean-links']}, verified={icounts['verified']})"
+    ]
+    for row in retirement["folders"]:
+        if row["folderAction"] == "retire":
+            issue_ref = f"#{row['issueNumber']}" if row.get("issueNumber") else "new Issue"
+            lines.append(
+                f"  [RETIRE] {row['path']} -> {issue_ref} ({row['issueAction']})"
+            )
+        else:
+            detail = ""
+            if row.get("unmatchedLines"):
+                sample = "; ".join(row["unmatchedLines"][:3])
+                detail = f": {sample}"
+            elif row.get("supplementalFiles"):
+                detail = f": {', '.join(row['supplementalFiles'])}"
+            lines.append(
+                f"  [PRESERVE] {row['path']} ({row['reason']}){detail}"
+            )
+    for update in retirement.get("docUpdates") or ():
+        lines.append(update["diff"].rstrip("\n"))
+    return "\n".join(lines) + "\n"
+
+
+def backlog_github_observation(root: Path, repo: str) -> dict:
+    if not GITHUB_REPO_RE.fullmatch(repo):
+        fail("Canonical GitHub repository is unavailable")
+    owner, name = repo.split("/", 1)
+    definitions = {
+        "issues": ('issues(states: OPEN, orderBy: {field: UPDATED_AT, direction: DESC}',
+                   "number title body url status { name category { key } }"),
+        "merged": ('pullRequests(states: MERGED, orderBy: {field: UPDATED_AT, direction: DESC}',
+                   "number title body url mergedAt headRefName"),
+        "openPRs": ('pullRequests(states: OPEN, orderBy: {field: UPDATED_AT, direction: DESC}',
+                    "number title body url headRefName"),
+    }
+    results = {key: [] for key in definitions}
+    cursors: dict[str, str | None] = {key: None for key in definitions}
+    seen: dict[str, set[str]] = {key: set() for key in definitions}
+    observations = {"status": "observed", "complete": True, "calls": 0,
+                    "planningStatuses": "observed", "diagnostics": []}
+    status_field = True
+    for _ in range(10):
+        if not cursors:
+            break
+        fields = []
+        for key, cursor in cursors.items():
+            connection, selection = definitions[key]
+            if key == "issues" and not status_field:
+                selection = selection.replace(" status { name category { key } }", "")
+            after = ", after: " + json.dumps(cursor) if cursor is not None else ""
+            fields.append(f"{key}: {connection}, first: 100{after}) "
+                          f"{{ nodes {{ {selection} }} pageInfo {{ hasNextPage endCursor }} }}")
+        query = ("query Backlog($owner: String!, $name: String!) { "
+                 "repository(owner: $owner, name: $name) { " + " ".join(fields) + " } }")
+        response = run(["gh", "api", "graphql", "--hostname", "github.com",
+                        "-f", "query=" + query, "-F", "owner=" + owner, "-F", "name=" + name],
+                       root, timeout=30, check=False)
+        observations["calls"] += 1
+        try:
+            payload = json.loads(response.stdout)
+        except json.JSONDecodeError as exc:
+            raise ValueError("Backlog GitHub observation returned invalid JSON") from exc
+        errors = payload.get("errors") if isinstance(payload, dict) else None
+        if errors and status_field and all(
+            isinstance(error, dict) and re.search(
+                r"(?:status.*(?:doesn't exist|does not exist|cannot query|unknown)|"
+                r"(?:cannot query|unknown).*status)", str(error.get("message", "")), re.I)
+            for error in errors
+        ):
+            status_field = False
+            observations["planningStatuses"] = "unsupported"
+            continue
+        if response.returncode or errors:
+            fail("Backlog GitHub observation failed")
+        data = payload.get("data") if isinstance(payload, dict) else None
+        repository = data.get("repository") if isinstance(data, dict) else None
+        if not isinstance(repository, dict):
+            fail("Backlog GitHub observation returned incomplete repository data")
+        for key in list(cursors):
+            connection = repository.get(key)
+            nodes = connection.get("nodes") if isinstance(connection, dict) else None
+            page = connection.get("pageInfo") if isinstance(connection, dict) else None
+            if (not isinstance(nodes, list) or not all(isinstance(node, dict) for node in nodes)
+                    or not isinstance(page, dict) or type(page.get("hasNextPage")) is not bool):
+                fail(f"Backlog GitHub observation returned invalid {key} data")
+            results[key].extend(nodes)
+            if not page["hasNextPage"]:
+                del cursors[key]
+            else:
+                cursor = page.get("endCursor")
+                if not isinstance(cursor, str) or not cursor or cursor in seen[key]:
+                    fail(f"Backlog GitHub {key} pagination did not advance")
+                seen[key].add(cursor)
+                cursors[key] = cursor
+    if cursors:
+        observations["complete"] = False
+        observations["diagnostics"].append("GitHub pagination limit reached: " + ", ".join(sorted(cursors)))
+    return {**results, "observation": observations}
+
+
+def backlog_local_observation(root: Path) -> tuple[list[dict], list[str]]:
+    base = root / "docs/work-items"
+    if base.is_symlink():
+        fail("Work-item directory symlink refused")
+    if not base.is_dir():
+        return [], ["Local work-item directory is unavailable"]
+    items = []
+    diagnostics = []
+    for directory in sorted(base.iterdir()):
+        if not directory.is_dir() or directory.is_symlink():
+            continue
+        identity = re.match(r"^((?:FB|EN)-[A-Za-z0-9]+)(?:-|$)", directory.name, re.I)
+        if not identity:
+            continue
+        paths = [directory / name for name in ("brief.md", "README.md")
+                 if (directory / name).is_file() and not (directory / name).is_symlink()]
+        if len(paths) != 1:
+            diagnostics.append(f"Ambiguous or missing brief: {directory.name}")
+            continue
+        body = paths[0].read_text(encoding="utf-8")
+        title = next((line[2:].strip() for line in body.splitlines() if line.startswith("# ")),
+                     identity.group(1).upper())
+        status = re.search(r"(?im)^\s*(?:\*\*)?status\s*:\s*(?:\*\*)?\s*([^\n|]+)", body)
+        state = status.group(1).strip(" `*").lower() if status else "unknown"
+        if state in {"done", "completed", "closed", "not planned", "not_planned"}:
+            continue
+        target_match = re.search(r"(?im)^\s*(?:\*\*)?target\s*:\s*(?:\*\*)?\s*([^\n|]+)", body)
+        target_text = target_match.group(1).strip(" `*").lower() if target_match else ""
+        is_roadmap = bool(
+            state in {"roadmap", "planned", "directional", "candidate", "candidate_not_approved"}
+            or (target_text and re.search(r"\b(?:planned|directional|roadmap)\b", target_text)
+                and "committed" not in target_text)
+        )
+        if state == "unknown":
+            diagnostics.append(f"Local work-item status unavailable: {identity.group(1).upper()}")
+        items.append({"id": identity.group(1).upper(), "title": title, "body": body,
+                      "status": state, "roadmap": is_roadmap,
+                      "path": paths[0].relative_to(root).as_posix()})
+    return items, diagnostics
+
+
+def _backlog_id_sort_key(identifier: str) -> tuple[int, int, str]:
+    m_num = re.fullmatch(r"#(\d+)", identifier)
+    if m_num:
+        return (0, int(m_num.group(1)), identifier)
+    m_pref = re.fullmatch(r"([A-Z]+)-0*(\d+)", identifier.upper())
+    if m_pref:
+        return (1, int(m_pref.group(2)), m_pref.group(1))
+    return (2, 0, identifier.casefold())
+
+
+def format_backlog_report(report: dict) -> str:
+    obs = report.get("observation") or {}
+    repo_label = f" ({report['repository']})" if report.get("repository") else ""
+    comp = "complete" if obs.get("complete") else "incomplete"
+    elapsed = f", {obs['elapsedMs']}ms" if "elapsedMs" in obs else ""
+    lines = [
+        f"Backlog [{report.get('source')}]{repo_label}: {report.get('openCount', 0)} open "
+        f"| observation={obs.get('status')} ({comp}, {obs.get('calls', 0)} call(s){elapsed})"
+    ]
+    for diag in obs.get("diagnostics") or ():
+        lines.append(f"  ! {diag}")
+    if report.get("reconcileCandidates"):
+        lines.append("Reconcile candidates (merged PR observed — confirm before closing):")
+        for item in report["reconcileCandidates"]:
+            lines.append(
+                f"  - {item['id']} (PR #{item['pullRequest']}, {item['confidence']}/{item['evidence']}): {item['title']}"
+            )
+    if report.get("inFlight"):
+        lines.append("In flight:")
+        for item in report["inFlight"]:
+            meta = []
+            if item.get("planningStatus"):
+                meta.append(str(item["planningStatus"]))
+            if item.get("branches"):
+                meta.append("branches=" + ",".join(item["branches"]))
+            if item.get("pullRequests"):
+                meta.append("PRs=" + ",".join(f"#{n}" for n in item["pullRequests"]))
+            suffix = f" ({'; '.join(meta)})" if meta else ""
+            lines.append(f"  - {item['id']}: {item['title']}{suffix}")
+    if report.get("potentialDuplicates"):
+        lines.append("Potential duplicates:")
+        for dup in report["potentialDuplicates"]:
+            lines.append(f"  - {' / '.join(dup['items'])} ({dup['evidence']})")
+    lines.append("Top ready:")
+    if report.get("topReady"):
+        for item in report["topReady"]:
+            prio = f"[{item['priority']}] " if item.get("priority") else ""
+            lines.append(f"  - {item['id']} {prio}{item['title']}")
+    else:
+        lines.append("  (none)")
+    return "\n".join(lines)
+
+
+def backlog(root: Path, *, limit: int = 5, source: bool = False) -> dict:
+    started = time.monotonic()
+    if type(limit) is not int or not 1 <= limit <= 100:
+        fail("Backlog limit must be between 1 and 100")
+    mode = "github-issues" if source else workspace_source(root)
+    repo = origin_repository(root)
+    diagnostics: list[str] = []
+    local = []
+    if mode in {"local-docs", "hybrid"}:
+        local, local_diagnostics = backlog_local_observation(root)
+        diagnostics.extend(local_diagnostics)
+    remote = {"issues": [], "merged": [], "openPRs": [],
+              "observation": {"status": "not requested", "complete": True, "calls": 0,
+                              "planningStatuses": "unavailable", "diagnostics": []}}
+    if mode != "local-docs":
+        if not repo:
+            fail("Canonical GitHub origin is unavailable")
+        remote = backlog_github_observation(root, repo)
+        diagnostics.extend(remote["observation"]["diagnostics"])
+
+    issues = []
+    for issue in remote["issues"]:
+        if (type(issue.get("number")) is not int or issue["number"] < 1
+                or not isinstance(issue.get("title"), str)
+                or not isinstance(issue.get("body") or "", str)):
+            fail("Backlog GitHub observation returned an invalid issue")
+        claims = _issue_work_item_claims(issue, repo, root, {item["id"] for item in local})
+        if len(claims) > 1:
+            diagnostics.append(f"Ambiguous identity: #{issue['number']}")
+        issues.append({**issue, "id": f"#{issue['number']}", "claims": sorted(claims)})
+    issues.sort(key=lambda item: item["number"])
+
+    items = issues[:] if mode != "local-docs" else local[:]
+    if mode == "hybrid":
+        for item in local:
+            claim_matches = [issue for issue in issues if item["id"] in issue["claims"]]
+            explicit_matches = [
+                issue for issue in claim_matches
+                if has_explicit_issue_association(root, repo or "", issue, item["id"])
+            ]
+            if len(explicit_matches) == 1 and len(claim_matches) == 1 and len(explicit_matches[0]["claims"]) == 1:
+                explicit_matches[0]["localPath"] = item["path"]
+                if item.get("roadmap"):
+                    explicit_matches[0]["roadmap"] = True
+            elif not claim_matches:
+                items.append({**item, "claims": [item["id"]]})
+            else:
+                diagnostics.append(f"Local identity not uniquely correlated: {item['id']}")
+
+    claim_counts: dict[str, int] = {}
+    for item in items:
+        for claim in item.get("claims", []):
+            claim_counts[claim] = claim_counts.get(claim, 0) + 1
+    branches = git(root, "for-each-ref", "--format=%(refname:short)", "refs/heads").splitlines()
+    worktrees = worktree_branches(root)
+    reconciled = []
+    in_flight = []
+    ready = []
+    blocked = []
+    duplicates = []
+
+    def item_ids(item: dict) -> set[str]:
+        return {item["id"], *(claim for claim in item.get("claims", [])
+                               if claim_counts.get(claim) == 1)}
+
+    def branch_matches(branch: str, item: dict) -> bool:
+        for token in item_ids(item):
+            clean = token.lstrip("#").lower()
+            if re.match(rf"^work/{re.escape(clean)}(?:-|$)", branch.lower()):
+                return True
+        return False
+
+    non_issue_ref_re = re.compile(
+        r"\b(?:milestone|phase|step|item|pass|rule|principle|constitution|pr|pull\s+requests?|"
+        r"option|slice|attempt|run|job|check|tier|gate|section|point|gap|finding|comment|thread)s?"
+        r"\s+#\d+(?:\s*(?:/|,|and|or|&|-|–)\s*#?\d+)*",
+        re.I,
+    )
+    non_ready_statuses = {
+        "roadmap", "planned", "directional", "deferred", "blocked",
+        "on hold", "on_hold", "waiting", "candidate", "candidate_not_approved",
+    }
+
+    def explicitly_kept_open(pr_text: str, item: dict) -> bool:
+        for token in item_ids(item):
+            pat = re.escape(token)
+            if re.search(
+                rf"\b(?:keep(?:s|ing)?|leave(?:s|ing)?)\s+(?:issue\s+)?{pat}\b[^\n]*\bopen\b"
+                rf"|{pat}\b[^\n]*\bremains?\s+open\b",
+                pr_text, re.I,
+            ):
+                return True
+        return False
+
+    for item in items:
+        candidate = None
+        for pr in sorted(remote["merged"], key=lambda row: row.get("number") or 0, reverse=True):
+            if not pr.get("mergedAt"):
+                continue
+            text = _extract_identity_link_body(str(pr.get("title") or "") + "\n" + str(pr.get("body") or ""))
+            if explicitly_kept_open(text, item):
+                continue
+            lines = [
+                line for line in text.splitlines()
+                if not re.search(
+                    r"\b(?:related|depends|dependency|dependencies|blocked|blocks|"
+                    r"prerequisite|see also)\b"
+                    r"|\b(?:keep(?:s|ing)?|leave(?:s|ing)?)\s+#?\d*\s*open\b"
+                    r"|\bremains?\s+open\b",
+                    line, re.I,
+                )
+            ]
+            clean_title = non_issue_ref_re.sub(" ", str(pr.get("title") or ""))
+            same_repo_links = []
+            closing_links = []
+            cleaned_lines = []
+            close_kw = r"(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?|complete[sd]?|deliver(?:s|ed)?)"
+            negated_kw = r"(?:not|never|without|doesn't|didn't|won't|cannot)\s+(?:\w+\s+){0,2}"
+            for line in lines:
+                if re.search(r"\bout\s+of\s+scope\b", line, re.I):
+                    continue
+                for url in re.findall(r"https?://github\.com/[^\s)>]+", line, re.I):
+                    trimmed = url.rstrip(".,;")
+                    if re.match(rf"^https://github\.com/{re.escape(repo or '')}/issues/\d+(?:[?#]|\Z)",
+                                trimmed, re.I):
+                        same_repo_links.append(trimmed)
+                        if (re.search(rf"\b{close_kw}\s+:?\s*{re.escape(trimmed)}", line, re.I)
+                                and not re.search(rf"\b{negated_kw}{close_kw}\s+:?\s*{re.escape(trimmed)}", line, re.I)):
+                            closing_links.append(trimmed)
+                no_urls = re.sub(r"\[[^\]]*\]\(https?://[^)]+\)|https?://\S+", " ", line)
+                cleaned_lines.append(non_issue_ref_re.sub(" ", no_urls))
+            text = "\n".join(cleaned_lines)
+            number = item.get("number")
+            closing_ref = bool(
+                number
+                and re.search(rf"\b{close_kw}\s+:?\s*#{number}(?!\d)", text, re.I)
+                and not re.search(rf"\b{negated_kw}{close_kw}\s+:?\s*#{number}(?!\d)", text, re.I)
+            )
+            closing_link = bool(number and any(re.match(
+                rf"https://github\.com/{re.escape(repo or '')}/issues/{number}(?:[?#]|\Z)",
+                url, re.I) for url in closing_links))
+            title_ref = bool(number and re.search(
+                rf"(?<![\w/#-])#{number}(?!\d)", clean_title))
+            id_match = any(re.search(rf"(?<![\w-]){re.escape(token)}(?![\w-])", text, re.I)
+                           for token in item_ids(item) if not token.startswith("#"))
+            branch_match = branch_matches(str(pr.get("headRefName") or ""), item)
+            if closing_ref or closing_link or id_match or branch_match or title_ref:
+                if closing_ref or closing_link:
+                    ev_kind, conf = "closing-reference", "high"
+                elif id_match:
+                    ev_kind, conf = "work-item identity", "high"
+                elif branch_match:
+                    ev_kind, conf = "branch", "high"
+                else:
+                    ev_kind, conf = "title-reference", "medium"
+                candidate = {"id": item["id"], "title": item["title"],
+                             "pullRequest": pr.get("number"), "url": pr.get("url"),
+                             "evidence": ev_kind, "confidence": conf}
+                break
+        if candidate:
+            reconciled.append(candidate)
+        active = sorted(branch for branch in branches if branch_matches(branch, item))
+        open_prs = sorted(pr.get("number") for pr in remote["openPRs"]
+                          if type(pr.get("number")) is int
+                          and branch_matches(str(pr.get("headRefName") or ""), item))
+        status_value = item.get("status")
+        status_name = (status_value.get("name", "") if isinstance(status_value, dict)
+                       else status_value if isinstance(status_value, str) else "")
+        status_norm = status_name.casefold()
+        status_active = status_norm in {"in progress", "in_progress", "in review", "in_review"}
+        status_non_ready = status_norm in non_ready_statuses or (
+            bool(item.get("roadmap")) and status_norm not in {"todo", "ready"}
+        )
+        if active or open_prs or status_active:
+            in_flight.append({"id": item["id"], "title": item["title"], "branches": active,
+                              "worktrees": [worktrees[branch] for branch in active if branch in worktrees],
+                              "pullRequests": open_prs, "planningStatus": status_name or None})
+        body = str(item.get("body") or "")
+        dependencies = []
+        dependency_section = False
+        for line in body.splitlines():
+            if re.match(r"^#+\s+", line):
+                dependency_section = bool(re.match(r"^#+\s+dependencies\b", line, re.I))
+                continue
+            if dependency_section or re.match(r"^\s*(?:[-*]\s*)?(?:\*\*)?depends\s+on\b", line, re.I):
+                value = line.strip(" -*\t")
+                if value and not re.fullmatch(r"(?:none|n/?a|no dependencies)\.?", value, re.I):
+                    dependencies.append(value)
+        priority = re.search(r"\[P([012])\]", item["title"], re.I)
+        if dependencies:
+            blocked.append({"id": item["id"], "title": item["title"],
+                            "dependencies": dependencies})
+        local_unknown = mode in {"local-docs", "hybrid"} and "number" not in item and status_norm == "unknown"
+        if (remote["observation"]["complete"] and not local_unknown and not status_non_ready
+                and not candidate and not active and not open_prs and not status_active and not dependencies):
+            ready.append({"id": item["id"], "title": item["title"],
+                          "priority": f"P{priority.group(1)}" if priority else None,
+                          "planningStatus": status_name or None,
+                          "rationale": "No observed active work, merged PR, or explicit dependencies"})
+
+    for index, first in enumerate(items):
+        normalized = re.sub(r"\s+", " ", first["title"]).strip().casefold()
+        for second in items[index + 1:]:
+            shared = set(first.get("claims", [])) & set(second.get("claims", []))
+            if shared or normalized == re.sub(r"\s+", " ", second["title"]).strip().casefold():
+                duplicates.append({"items": [first["id"], second["id"]],
+                                   "evidence": "exact identity" if shared else "exact title"})
+    ready.sort(key=lambda item: (item["priority"] or "P3", _backlog_id_sort_key(item["id"])))
+    reconciled.sort(key=lambda item: _backlog_id_sort_key(item["id"]))
+    in_flight.sort(key=lambda item: _backlog_id_sort_key(item["id"]))
+    blocked.sort(key=lambda item: _backlog_id_sort_key(item["id"]))
+    elapsed_ms = round((time.monotonic() - started) * 1000.0, 1)
+    return {"source": mode, "repository": repo if mode != "local-docs" else None,
+            "openCount": len(items), "reconcileCandidates": reconciled,
+            "inFlight": in_flight, "blocked": blocked, "topReady": ready[:limit],
+            "potentialDuplicates": duplicates,
+            "observation": {**remote["observation"],
+                            "elapsedMs": elapsed_ms,
+                            "complete": remote["observation"]["complete"] and not diagnostics,
+                            "diagnostics": diagnostics}}
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
+
+    backlog_parser = commands.add_parser("backlog")
+    backlog_parser.add_argument("--limit", type=int, default=5)
+    backlog_parser.add_argument("--json", action="store_true")
+    backlog_parser.add_argument("--root", type=Path, default=Path.cwd())
 
     deploy_parser = commands.add_parser("deploy")
     deploy_parser.add_argument("environment")
@@ -9314,6 +11329,7 @@ def build_parser() -> argparse.ArgumentParser:
     preflight_parser.add_argument("--spec")
     preflight_parser.add_argument("--json", action="store_true")
     preflight_parser.add_argument("--root", type=Path, default=Path.cwd())
+    add_issue_spec_parser(commands)
 
     branch_parser = commands.add_parser("branch")
     branch_parser.add_argument("id")
@@ -9403,6 +11419,8 @@ def build_parser() -> argparse.ArgumentParser:
     migrate_mode = migrate_parser.add_mutually_exclusive_group()
     migrate_mode.add_argument("--preview", action="store_true")
     migrate_mode.add_argument("--apply", action="store_true")
+    migrate_parser.add_argument("--retire-work-items", action="store_true")
+    migrate_parser.add_argument("--json", action="store_true")
     migrate_parser.add_argument("--root", type=Path, default=Path.cwd())
 
     sync_issues_parser = commands.add_parser("sync-issues")
@@ -9573,6 +11591,13 @@ def main(argv: list[str] | None = None) -> int:
         root = args.root.expanduser().resolve()
         if not root.is_dir():
             fail("Selected root directory does not exist")
+        if args.command == "backlog":
+            result = backlog(root, limit=args.limit)
+            if args.json:
+                print(json.dumps(result, sort_keys=True))
+            else:
+                print(format_backlog_report(result))
+            return 0
         if args.command == "deploy":
             return deploy_local(root, args)
         if args.command == "setup":
@@ -9603,6 +11628,9 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "branch":
             result = branch_work_item(root, args.id)
             print(json.dumps(result, indent=2, sort_keys=True))
+            return 0
+        if args.command == "spec":
+            print(json.dumps(run_issue_spec(root, args), indent=2, sort_keys=True))
             return 0
         if args.command == "plan-status":
             result = plan_status(root, args.id)
@@ -9722,14 +11750,22 @@ def main(argv: list[str] | None = None) -> int:
             result = sync_issues(root, apply=args.apply, overwrite=args.overwrite)
             print(json.dumps(result, indent=2 if args.json else None, sort_keys=True))
             return 0
-        result = migrate_consumer(root, apply=args.apply)
-        if args.apply:
+        result = migrate_consumer(
+            root,
+            apply=args.apply,
+            retire_work_items=getattr(args, "retire_work_items", False),
+        )
+        if getattr(args, "json", False):
+            print(json.dumps(result, indent=2, sort_keys=True))
+        elif args.apply:
             print(json.dumps({key: value for key, value in result.items() if key != "changes"},
                              indent=2, sort_keys=True))
         else:
             for item in result["changes"]:
                 print(item["diff"], end="")
-            if not result["changes"]:
+            if "workItemRetirement" in result:
+                print(format_work_item_retirement_preview(result["workItemRetirement"]), end="")
+            elif not result["changes"]:
                 print("No migration changes required.")
         return 0
     except (DocImpactError, ActiveBlockerError) as exc:

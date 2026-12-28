@@ -284,6 +284,10 @@
       "destination": "tools/project-forge-deployment/project_forge_deployment/remote_auth_reservation.py"
     },
     {
+      "source": "src/project_forge_deployment/remote_auth_boot.py",
+      "destination": "tools/project-forge-deployment/project_forge_deployment/remote_auth_boot.py"
+    },
+    {
       "source": "src/project_forge_deployment/remote_auth_driver.py",
       "destination": "tools/project-forge-deployment/project_forge_deployment/remote_auth_driver.py"
     },

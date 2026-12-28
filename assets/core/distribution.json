@@ -373,6 +373,18 @@
       "destination": "tools/project-forge-core/forge_cli.py"
     },
     {
+      "source": "core/skills/manage-backlog/SKILL.md",
+      "destination": ".github/skills/manage-backlog/SKILL.md"
+    },
+    {
+      "source": "core/skills/manage-backlog/SKILL.md",
+      "destination": ".agents/skills/manage-backlog/SKILL.md"
+    },
+    {
+      "source": "core/codex/explicit-only.openai.yaml",
+      "destination": ".agents/skills/manage-backlog/agents/openai.yaml"
+    },
+    {
       "source": "core/skills/design/SKILL.md",
       "destination": ".github/skills/design/SKILL.md"
     },
@@ -462,8 +474,6 @@
     ".agents/skills/export-requirements/agents/openai.yaml",
     ".agents/skills/grill-me/SKILL.md",
     ".agents/skills/grill-me/agents/openai.yaml",
-    ".agents/skills/manage-backlog/SKILL.md",
-    ".agents/skills/manage-backlog/agents/openai.yaml",
     ".agents/skills/next-step/SKILL.md",
     ".agents/skills/next-step/agents/openai.yaml",
     ".agents/skills/plan/SKILL.md",
@@ -501,7 +511,6 @@
     ".github/skills/exec/SKILL.md",
     ".github/skills/export-requirements/SKILL.md",
     ".github/skills/grill-me/SKILL.md",
-    ".github/skills/manage-backlog/SKILL.md",
     ".github/skills/next-step/SKILL.md",
     ".github/skills/plan/SKILL.md",
     ".github/skills/pull-latest/SKILL.md",

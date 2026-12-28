@@ -416,6 +416,7 @@ def render_remote_state_program(
 ) -> str:
     operations = {"reserve", "prepare", "inspect", "observe", "capture-start", "arm", "capture-stop",
                   "select", "enroll", "serve", "stop", "reconcile-stop", "resume", "rotate", "backup", "recover-stop",
+                  "boot-reconcile",
                   "public-reconcile", "public-rollback", *ISOLATED_RECOVERY_ACTIONS,
                   *CONNECTOR_ACTIONS, *LINK_ACTIONS, *PUBLIC_ACTIONS}
     exact_pending = operation in ("recover-stop", "public-reconcile", "public-rollback",
@@ -427,11 +428,17 @@ def render_remote_state_program(
                 re.fullmatch(r"[0-9a-f]{32}", operation_id) is None)) or
             (not exact_pending and operation_id is not None)):
         raise DeploymentKitError("Unsupported Remote Auth owner-state operation.")
-    if production:
+    if production and operation != "boot-reconcile":
         if non_production or candidate.production_binding is None:
             raise DeploymentKitError("Exact exclusive Production classification required.")
         validate_production_authority(operation, authorization, route_authorization,
                                       (evidence or {}).get("publicAction"))
+    elif operation == "boot-reconcile":
+        if (authorization or route_authorization or (production and (
+                non_production or candidate.production_binding is None)) or
+                (not production and (candidate.production_binding is not None or
+                                     (candidate.environment != "disposable" and not non_production)))):
+            raise DeploymentKitError("Boot recovery requires exact exclusive environment classification.")
     elif candidate.production_binding is not None or route_authorization or authorization:
         raise DeploymentKitError("Production custody requires explicit Production mode.")
     elif operation != "inspect" and (
@@ -447,6 +454,39 @@ def render_remote_state_program(
             raise DeploymentKitError("Exact typed remote Auth operation inputs required.")
         preparation = RemoteAuthPreparation.from_payload(evidence["preparation"])
         fields = {"preparation", "selection"} if operation == "enroll" else {"preparation"}
+        if operation == "boot-reconcile":
+            fields.update(("bootAuthorization", "bootAuthorizationPath"))
+            authorization_record = evidence.get("bootAuthorization")
+            expected_path = (f"{PROTECTED_ROOT}/remote-auth/boot/"
+                             f"{candidate.app_slug}--{candidate.environment}.json")
+            if (type(authorization_record) is not dict
+                    or set(authorization_record) != {
+                        "schemaVersion", "candidate", "preparation", "production",
+                        "productionRecoveryReview", "authorizedBootId", "lastAttemptBootId",
+                        "implementationSha256"}
+                    or authorization_record.get("schemaVersion") != 1
+                    or authorization_record.get("candidate") != candidate.as_payload()
+                    or authorization_record.get("preparation") != preparation.as_payload()
+                    or authorization_record.get("production") is not production
+                    or evidence.get("bootAuthorizationPath") != expected_path
+                    or re.fullmatch(r"[0-9a-f]{64}",
+                                    str(authorization_record.get("implementationSha256", ""))) is None
+                    or any(re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}",
+                                        str(authorization_record.get(key, ""))) is None
+                           for key in ("authorizedBootId", "lastAttemptBootId"))
+                    or (production and type(authorization_record.get("productionRecoveryReview")) is not dict)
+                    or (not production and
+                        authorization_record.get("productionRecoveryReview") is not None)):
+                raise DeploymentKitError("Exact per-scope boot authorization record required.")
+            if production:
+                from .remote_auth_state import validate_production_recovery_review
+                validate_production_recovery_review(
+                    authorization_record["productionRecoveryReview"],
+                    candidate.as_payload(), preparation.as_payload())
+            if evidence.get("productionRecoveryReview") != authorization_record["productionRecoveryReview"]:
+                raise DeploymentKitError("Boot authorization differs from its accepted Production recovery review.")
+            if "publicIntent" in evidence or "provider" in evidence:
+                fields.update(("publicIntent", "provider"))
         if operation == "prepare" and preparation.runtime is not None:
             fields.add("inputs")
         if operation in ISOLATED_RECOVERY_ACTIONS:
@@ -549,10 +589,12 @@ def render_remote_state_program(
                     raise DeploymentKitError("Exact host ingress authorization and reviewed scope freeze required.")
         if "productionRecoveryReview" in evidence:
             fields.add("productionRecoveryReview")
-        production_recovery_admission(operation, production, evidence, candidate.as_payload())
+        if operation != "boot-reconcile":
+            production_recovery_admission(operation, production, evidence, candidate.as_payload())
         if set(evidence) != fields:
             raise DeploymentKitError("Exact typed remote Auth operation inputs required.")
-        if operation in PUBLIC_ACTIONS or operation in ("public-reconcile", "public-rollback", *LINK_ACTIONS):
+        if (operation in PUBLIC_ACTIONS or operation in ("public-reconcile", "public-rollback", *LINK_ACTIONS)
+                or (operation == "boot-reconcile" and "publicIntent" in evidence)):
             if preparation.public_ingress is None:
                 raise DeploymentKitError("Protected public session requires fresh opt-in preparation.")
             if operation in LINK_ACTIONS:
@@ -564,7 +606,8 @@ def render_remote_state_program(
                     raise DeploymentKitError("Exact explicit marker-only cleanup acknowledgement required.")
             else:
                 validate_public_intent(evidence["publicIntent"],
-                                       evidence["publicAction"] if operation in ("public-reconcile", "public-rollback") else operation)
+                                       evidence["publicAction"] if operation in ("public-reconcile", "public-rollback")
+                                       else ("public-reactivate" if operation == "boot-reconcile" else operation))
                 if evidence["publicIntent"]["routeIdentitySha256"] != preparation.public_ingress.route_identity_sha256:
                     raise DeploymentKitError("Protected public intent differs from the exact route.")
             provider = evidence["provider"]
@@ -644,6 +687,7 @@ import subprocess
 import sys
 import time
 import types
+import uuid
 from datetime import datetime, timezone, timedelta
 from urllib.parse import urlsplit
 
@@ -3601,6 +3645,118 @@ def verify_protected_root(path):
             and os.path.realpath(path) == os.path.abspath(path),
             "Protected host root is unavailable or unsafe.")
 
+def boot_reconcile(store, candidate, spec, recovery_review_sha):
+    evidence = request["evidence"]
+    auth_path = Path(evidence["bootAuthorizationPath"])
+    boot_root = Path(protected_root) / "remote-auth" / "boot"
+    require(auth_path.parent == boot_root and
+            auth_path.name == candidate["appSlug"] + "--" + candidate["environment"] + ".json",
+            "Boot authorization path differs from the exact scope.")
+    verify_protected_root(protected_root)
+    directory = os.stat(boot_root, follow_symlinks=False)
+    require(stat.S_ISDIR(directory.st_mode) and directory.st_uid == 0 and
+            directory.st_gid == 0 and stat.S_IMODE(directory.st_mode) == 0o700 and
+            os.path.realpath(boot_root) == os.path.abspath(boot_root),
+            "Protected Remote Auth boot directory is unsafe.")
+    try:
+        info = os.stat(auth_path, follow_symlinks=False)
+        fd = os.open(auth_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        with os.fdopen(fd, "rb") as stream:
+            opened = os.fstat(stream.fileno())
+            require((info.st_dev, info.st_ino, info.st_nlink) ==
+                    (opened.st_dev, opened.st_ino, opened.st_nlink) and
+                    stat.S_ISREG(opened.st_mode) and opened.st_uid == 0 and
+                    opened.st_gid == 0 and opened.st_nlink == 1 and
+                    stat.S_IMODE(opened.st_mode) == 0o600 and
+                    0 < opened.st_size <= 131072,
+                    "Remote Auth boot authorization inode is unsafe.")
+            raw = stream.read(131073)
+        current_authorization = json.loads(raw.decode("ascii"))
+    except (OSError, UnicodeError, ValueError):
+        raise RuntimeError("Remote Auth boot authorization is unavailable or malformed.") from None
+    require(raw == state_module._canonical(current_authorization) and
+            current_authorization == evidence["bootAuthorization"],
+            "Remote Auth boot authorization changed before reconciliation.")
+    require(current_authorization["candidate"] == candidate and
+            current_authorization["preparation"] == spec and
+            current_authorization["production"] is request["production"],
+            "Remote Auth boot authorization differs from the exact candidate.")
+    try:
+        boot_id = Path("/proc/sys/kernel/random/boot_id").read_text(encoding="ascii").strip()
+        boot_started = time.time() - time.clock_gettime(time.CLOCK_BOOTTIME)
+    except (OSError, AttributeError):
+        raise RuntimeError("Trusted host boot identity is unavailable.") from None
+    require(re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", boot_id) is not None
+            and boot_id != current_authorization["authorizedBootId"]
+            and boot_id != current_authorization["lastAttemptBootId"],
+            "Remote Auth boot reconciliation is not eligible on this boot.")
+    state = store.inspect()
+    require(state["phase"] == "serving" and state["pending"] is None
+            and not state["holdReasons"],
+            "Only committed serving scopes without HOLD can auto-resume.")
+    original_public = state.get("publicIngress")
+    want_public = (isinstance(evidence.get("publicIntent"), dict)
+                   and isinstance(evidence.get("provider"), dict))
+    if want_public:
+        require(isinstance(original_public, dict)
+                and original_public.get("exposure") == "open"
+                and isinstance(original_public.get("binding"), dict),
+                "Committed public exposure changed before boot reconciliation.")
+    if request["production"]:
+        require(recovery_review_sha is not None and
+                state["lastResult"]["evidence"].get("productionRecoveryReviewSha256") == recovery_review_sha,
+                "Committed Production recovery review differs from boot authorization.")
+    plan, names, paths, roots, tls, prior = protected_inputs(store, candidate, spec, state)
+    app_id, proxy_id = prior["appContainerId"], prior["caddyContainerId"]
+    observe_pair(candidate, spec, plan, names, paths, roots, tls, prior,
+                 mode="remote-serve", app_running=False, proxy_running=False)
+    for cid in (app_id, proxy_id):
+        item = inspect_one("container", cid)
+        container = item.get("State", {})
+        try:
+            finished = datetime.fromisoformat(container["FinishedAt"].replace("Z", "+00:00")).timestamp()
+        except (KeyError, TypeError, ValueError):
+            raise RuntimeError("Remote Auth container exit time is unavailable.") from None
+        require(container.get("Status") == "exited" and finished < boot_started,
+                "Remote Auth containers did not both exit before this host boot.")
+    attempted = {**current_authorization, "lastAttemptBootId": boot_id}
+    temporary = boot_root / ("." + auth_path.name + "." + uuid.uuid4().hex + ".tmp")
+    try:
+        out_fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL |
+                         os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+        with os.fdopen(out_fd, "wb") as stream:
+            stream.write(state_module._canonical(attempted))
+            stream.flush()
+            os.fsync(stream.fileno())
+        current = os.stat(auth_path, follow_symlinks=False)
+        require((current.st_dev, current.st_ino) == (info.st_dev, info.st_ino),
+                "Remote Auth boot authorization changed before recording this attempt.")
+        os.replace(temporary, auth_path)
+        directory_fd = os.open(boot_root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        try:
+            os.fsync(directory_fd)
+        finally:
+            os.close(directory_fd)
+    except OSError as exc:
+        raise RuntimeError("Remote Auth boot attempt could not be recorded safely.") from exc
+    finally:
+        try:
+            temporary.unlink()
+        except FileNotFoundError:
+            pass
+    private_transition(store, candidate, "reconcile-stop", spec)
+    private_transition(store, candidate, "resume", spec)
+    if want_public:
+        protected_public_transition(store, candidate, "public-reactivate", spec,
+                                    evidence["publicIntent"], evidence["provider"])
+    recovered = store.inspect()
+    public = recovered.get("publicIngress")
+    return {
+        "operation": "boot-reconcile",
+        "phase": recovered["phase"],
+        "publicExposure": public["exposure"] if isinstance(public, dict) else "not-configured",
+    }
+
 candidate = request["candidate"]
 require(re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", candidate["appSlug"]) is not None
         and re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", candidate["environment"]) is not None,
@@ -3618,8 +3774,12 @@ if request["production"] is True:
     require(request["nonProduction"] is False and candidate["environment"] != "disposable",
             "Exact exclusive Production classification required.")
     state_module.validate_production_binding(production_binding)
-    state_module.validate_production_authority(operation, request["authorization"], request["routeAuthorization"],
-                                              (request.get("evidence") or {}).get("publicAction"))
+    if operation == "boot-reconcile":
+        require(request["authorization"] == "" and request["routeAuthorization"] == "",
+                "Boot recovery cannot use interactive Production or route authority.")
+    else:
+        state_module.validate_production_authority(operation, request["authorization"], request["routeAuthorization"],
+                                                  (request.get("evidence") or {}).get("publicAction"))
 else:
     require(production_binding is None and request["authorization"] == "" and request["routeAuthorization"] == "",
             "Production custody requires explicit Production mode.")
@@ -3636,7 +3796,7 @@ try:
         scope_lock = "project-forge-cloudflare-" + public_plan.scope + ".lock"
         locks.append((scope_lock, *acquire_lock(lock_root, scope_lock)))
     app_lock_name = f'project-forge-app-{candidate["appSlug"]}--{candidate["environment"]}.lock'
-    locks.append((app_lock_name, *acquire_lock(lock_root, app_lock_name, create=operation != "inspect")))
+    locks.append((app_lock_name, *acquire_lock(lock_root, app_lock_name)))
     verify_host_identity(candidate)
     if operation == "reserve":
         verify_protected_root(protected_root)
@@ -3668,8 +3828,13 @@ try:
         # before locked(create=True) can leave an incomplete owner directory.
         store.require_fresh_reservation()
     with store.locked(create=operation == "reserve", shared=operation == "inspect"):
-        recovery_review_sha = state_module.production_recovery_admission(
-            operation, request["production"], request.get("evidence") or {}, candidate)
+        if operation == "boot-reconcile" and request["production"]:
+            recovery_review_sha = state_module.validate_production_recovery_review(
+                request["evidence"]["productionRecoveryReview"], candidate,
+                request["evidence"]["preparation"])
+        else:
+            recovery_review_sha = state_module.production_recovery_admission(
+                operation, request["production"], request.get("evidence") or {}, candidate)
         if public_plan is not None and operation not in ("observe", "select", "recover-stop", "public-reconcile", "public-rollback", "public-reconcile-link", "public-cleanup-link", "connector-reconcile-plan", "connector-cleanup-link", "connector-recover-stop"):
             scope_module.guard_scope(public_plan.scope, public_route_root(), owner_root=store.owner_root)
         if operation == "reserve":
@@ -3679,6 +3844,9 @@ try:
                                    request["evidence"].get("inputs"))
         elif operation == "inspect":
             result = store.inspect()
+        elif operation == "boot-reconcile":
+            result = boot_reconcile(store, candidate, request["evidence"]["preparation"],
+                                    recovery_review_sha)
         elif operation == "recovery-plan":
             result = isolated_recovery_plan(store,candidate,request["evidence"]["preparation"],
                                            request["evidence"]["recoverySelection"])
@@ -3722,7 +3890,13 @@ try:
             result = private_transition(store, candidate, operation, request["evidence"]["preparation"],
                                         request["evidence"].get("selection"))
         verify_host_identity(candidate)
-        if operation not in public_module.PUBLIC_ACTIONS and operation not in ("public-reconcile", "public-rollback", "public-reconcile-link", "public-cleanup-link", "connector-maintenance", "connector-reconcile-plan", "connector-cleanup-link"):
+        is_public_boot = (
+            operation == "boot-reconcile"
+            and isinstance((request.get("evidence") or {}).get("publicIntent"), dict)
+        )
+        if (operation not in public_module.PUBLIC_ACTIONS
+                and operation not in ("public-reconcile", "public-rollback", "public-reconcile-link", "public-cleanup-link", "connector-maintenance", "connector-reconcile-plan", "connector-cleanup-link")
+                and not is_public_boot):
             print(json.dumps(result, sort_keys=True, separators=(",", ":")))
 finally:
     for name, root_fd, fd, identity in reversed(locks):
