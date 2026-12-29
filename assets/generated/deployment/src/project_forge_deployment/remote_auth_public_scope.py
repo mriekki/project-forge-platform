@@ -335,9 +335,7 @@ def create_link(scope, route_root, owner_slot, pending, record, *,
         os.close(fd)
 
 
-def verify_link(scope, route_root, expected, *, owner_root=OWNER_ROOT, uid=0, gid=0):
-    require(scope_link(route_root, uid=uid, gid=gid) == expected,
-            "Protected scope exclusion identity changed.")
+def verify_pending_owner(scope, expected, *, owner_root=OWNER_ROOT, uid=0, gid=0):
     owners = owner_records(scope, owner_root=owner_root, uid=uid, gid=gid)
     pending = [owner for owner in owners if owner["pending"] is not None or owner["interrupted"]]
     require(len(pending) == 1 and not pending[0]["interrupted"] and
@@ -345,6 +343,40 @@ def verify_link(scope, route_root, expected, *, owner_root=OWNER_ROOT, uid=0, gi
             "Protected scope intent identity changed.")
     if pending[0]["pending"]["action"] == "connector-maintenance":
         require(len(owners) == 1, "Connector maintenance requires exactly one protected owner.")
+    return pending[0]["pending"]
+
+
+def verify_link(scope, route_root, expected, *, owner_root=OWNER_ROOT, uid=0, gid=0):
+    require(scope_link(route_root, uid=uid, gid=gid) == expected,
+            "Protected scope exclusion identity changed.")
+    verify_pending_owner(scope, expected, owner_root=owner_root, uid=uid, gid=gid)
+
+
+def remove_pending_link(scope, route_root, expected, checkpoint, *,
+                        owner_root=OWNER_ROOT, uid=0, gid=0):
+    """Remove only the exact pending reactivation marker after durable abort intent."""
+    pending = verify_pending_owner(scope, expected, owner_root=owner_root, uid=uid, gid=gid)
+    require(pending["action"] == "public-reactivate"
+            and isinstance(checkpoint, dict)
+            and pending.get("publicAbort") == checkpoint
+            and checkpoint.get("operationId") == pending["operationId"]
+            and checkpoint.get("intentSha256") == digest(pending["publicIntent"])
+            and checkpoint.get("scopeLinkSha256") == digest(expected),
+            "Abort checkpoint differs from the exact scope exclusion.")
+    current = scope_link(route_root, uid=uid, gid=gid)
+    require(current in (None, expected), "Unexpected protected scope marker; retain HOLD.")
+    fd = secure_dir(route_root, uid=uid, gid=gid)
+    try:
+        if current is not None:
+            require(read_record(fd, MARKER, uid=uid, gid=gid) == expected,
+                    "Protected scope marker changed before abort removal.")
+            os.unlink(MARKER, dir_fd=fd)
+        # Re-entry may observe an unlink that was interrupted before directory fsync.
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    require(scope_link(route_root, uid=uid, gid=gid) is None,
+            "Protected scope marker remains after exact abort removal.")
 
 
 def verify_completed_link(scope, route_root, expected, *, owner_root=OWNER_ROOT, uid=0, gid=0):

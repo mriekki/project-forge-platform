@@ -50,6 +50,7 @@ COMMANDS = {
     "open": {"binding"},
     "connector-replace": {"binding"},
     "finish": {"binding"},
+    "abort-apply": {"proof", "acknowledgement"},
     "rollback-begin": {"delta"},
     "rollback-check": {"step", "effect"},
     "rollback-record": {"step", "sha256"},
@@ -104,6 +105,12 @@ def validate_command(command, args):
                 "Malformed protected provider step.")
     elif command == "rollback-begin":
         require(isinstance(args["delta"], dict), "Exact rollback delta required.")
+    elif command == "abort-apply":
+        require(isinstance(args["proof"], dict)
+                and isinstance(args["acknowledgement"], str)
+                and _SHA.fullmatch(args["acknowledgement"].rsplit("context=", 1)[-1])
+                and args["acknowledgement"].startswith("[PROTECTED PUBLIC ABORT PREVIEW] context="),
+                "Exact public abort proof and preview acknowledgement required.")
     elif command in ("rollback-check", "rollback-record"):
         require(args["step"] in ("dnsRollbackAttempt", "dnsRollbackVerified",
                                  "ruleRollbackAttempt", "ruleRollbackVerified", "finish"),
@@ -253,7 +260,7 @@ class Client:
                     and response["operationId"] == self.operation_id
                     and type(response["sequence"]) is int and response["sequence"] == self.sequence
                     and isinstance(response["result"], dict)
-                    and response["completed"] is (command == "finish"),
+                    and response["completed"] is (command in ("finish", "abort-apply")),
                     "Protected session acknowledgement identity or order changed.")
             self.verify_transport()
             self.closed = response["completed"]

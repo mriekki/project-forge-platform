@@ -203,7 +203,8 @@ def validate_production_binding(binding: object) -> dict[str, str]:
 PRODUCTION_AUTHORIZATION = "[PRODUCTION APP DEPLOY]"
 PRODUCTION_READ_ACTIONS = frozenset(("inspect", "observe", "public-plan",
                                     "public-reconcile", "public-reconcile-link", "forward-close",
-                                    "connector-maintenance-plan", "connector-reconcile-plan", "rollout-prepare"))
+                                    "public-abort-preview", "connector-maintenance-plan",
+                                    "connector-reconcile-plan", "rollout-prepare"))
 PRODUCTION_ROUTE_ACTIONS = frozenset(("public-activate", "public-reactivate", "public-remove"))
 
 
@@ -211,9 +212,11 @@ def validate_production_authority(action: str, authorization: str, route_authori
                                   original_action: str | None = None) -> None:
     _require(authorization == ("" if action in PRODUCTION_READ_ACTIONS else PRODUCTION_AUTHORIZATION),
              "Exact reviewed Production application authorization required.")
-    route_action = original_action if action in ("public-rollback", "rollout") else action
+    route_action = original_action if action in ("public-rollback", "public-abort-apply", "rollout") else action
     if action == "public-rollback":
         _require(route_action in PRODUCTION_ROUTE_ACTIONS, "Exact original route action required.")
+    if action == "public-abort-apply":
+        _require(route_action == "public-reactivate", "Public abort requires the exact reactivation action.")
     if action == "rollout":
         _require(route_action in (None, "public-reactivate"), "Rollout may only reactivate an existing public binding.")
     expected = ("[PUBLIC INGRESS ROUTE REMOVE]" if route_action == "public-remove"
@@ -1587,6 +1590,65 @@ class RemoteAuthOwnerState:
         state["pending"]["publicRollback"] = updated
         self._write_state(state)
 
+    def record_public_abort_checkpoint(self, operation_id: str, proof: dict) -> dict[str, str]:
+        from .remote_auth_public import digest
+        from .remote_auth_public_scope import link_value
+        self._assert_current()
+        _require(not self._shared, "Protected abort checkpoint requires exclusive custody.")
+        observed = self.inspect()
+        pending = observed.get("pending")
+        _require(observed["holdReasons"] == ["pending-operation"] and isinstance(pending, dict)
+                 and pending.get("operationId") == operation_id
+                 and pending.get("action") == "public-reactivate"
+                 and "publicRollback" not in pending and isinstance(proof, dict)
+                 and observed["publicIngress"]["exposure"] == "configured-closed",
+                 "Exact interrupted public reactivation required for abort checkpoint.")
+        checkpoint = {
+            "operationId": operation_id,
+            "intentSha256": digest(pending["publicIntent"]),
+            "proofSha256": digest(proof),
+            "scopeLinkSha256": digest(link_value(
+                observed["publicIngress"]["plan"]["scope"], self.root.name, pending, observed["publicIngress"])),
+        }
+        _require(proof.get("operationId") == operation_id
+                 and proof.get("intentSha256") == checkpoint["intentSha256"]
+                 and proof.get("scopeLinkSha256") == checkpoint["scopeLinkSha256"]
+                 and proof.get("configSha256") == pending["publicIntent"]["previousConfigSha256"]
+                 and proof.get("dnsRecordSha256") == pending["publicIntent"]["previousDnsSha256"]
+                 and proof.get("provider") == {
+                     key: observed["publicIngress"]["binding"][key]
+                     for key in ("accountId", "zoneId", "tunnelId")}
+                 and proof.get("freezeScope") == observed["publicIngress"]["plan"]["scope"]
+                 and proof.get("localExposure") == "closed"
+                 and (proof.get("scopeLinkState") == "exact"
+                      or (proof.get("scopeLinkState") == "missing-after-checkpoint"
+                          and "publicAbort" in pending))
+                 and proof.get("ownerStateSha256") == digest(observed),
+                 "Public abort proof differs from the exact held owner and provider intent.")
+        state = self._read_state()
+        _require(state.get("pending") == pending and state.get("publicIngress") == observed["publicIngress"],
+                 "Public abort owner changed before checkpoint.")
+        state["pending"]["publicAbort"] = checkpoint
+        self._write_state(state)
+        return checkpoint
+
+    def complete_public_abort(self, operation_id: str, checkpoint: dict) -> None:
+        self._assert_current()
+        _require(not self._shared, "Protected abort completion requires exclusive custody.")
+        observed = self.inspect()
+        pending = observed.get("pending")
+        _require(observed["holdReasons"] == ["pending-operation"] and isinstance(pending, dict)
+                 and pending.get("operationId") == operation_id
+                 and pending.get("action") == "public-reactivate"
+                 and pending.get("publicAbort") == checkpoint
+                 and observed["publicIngress"]["exposure"] == "configured-closed",
+                 "Exact durably checkpointed public abort required.")
+        state = self._read_state()
+        _require(state.get("pending") == pending,
+                 "Public abort owner changed before finalization.")
+        state["pending"] = None
+        self._write_state(state)
+
     def complete(
         self, operation_id: str, *, identity: dict[str, str], evidence: dict[str, str],
         public_update: dict | None = None,
@@ -1640,6 +1702,7 @@ class RemoteAuthOwnerState:
         _require(isinstance(record, dict), "Remote Auth transition is missing.")
         _require(
             set(record) - {"effects", "evidence", "publicIntent", "publicSteps", "publicBinding", "publicRollback",
+                           "publicAbort",
                            "connectorIntent", "connectorResult", "recoveryIntent", "recoverySteps", "recoveryJobs",
                            "recoveryRuntime", "rolloutIntent", "rolloutSteps", "rolloutRolledBack"} ==
                 {"operationId", "sequence", "action", "fromPhase", "toPhase"}
@@ -1728,9 +1791,23 @@ class RemoteAuthOwnerState:
                 from .remote_auth_public import validate_public_rollback
                 _require("evidence" not in record, "Committed operation cannot contain pending rollback.")
                 validate_public_rollback(record, record["publicRollback"])
+            if "publicAbort" in record:
+                from .remote_auth_public import digest
+                abort = record["publicAbort"]
+                _require(record["action"] == "public-reactivate"
+                         and "evidence" not in record
+                         and "publicRollback" not in record
+                         and isinstance(abort, dict)
+                         and set(abort) == {"operationId", "intentSha256", "proofSha256", "scopeLinkSha256"}
+                         and abort.get("operationId") == record["operationId"]
+                         and abort.get("intentSha256") == digest(record["publicIntent"]),
+                         "Protected public abort checkpoint is malformed or mismatched.")
+                for key in ("intentSha256", "proofSha256", "scopeLinkSha256"):
+                    _safe_sha(abort.get(key), "protected public abort " + key)
         else:
             _require("publicIntent" not in record and "publicSteps" not in record and
-                     "publicBinding" not in record and "publicRollback" not in record,
+                     "publicBinding" not in record and "publicRollback" not in record and
+                     "publicAbort" not in record,
                      "Private transition contains unexpected public effect evidence.")
 
     def inspect(self) -> dict[str, object]:
