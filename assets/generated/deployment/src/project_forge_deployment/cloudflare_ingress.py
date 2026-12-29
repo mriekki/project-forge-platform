@@ -950,6 +950,51 @@ def protected_provider_intent(
     }
 
 
+def protected_public_abort_snapshot(
+    plan: ProtectedPublicPlan, host: dict[str, Any], intent: dict[str, Any], record: dict[str, Any],
+    config: dict[str, Any], records: list[dict[str, Any]], *, operation_id: str, freeze_ack: str,
+) -> dict[str, str]:
+    """Prove an interrupted reactivation still matches durable, read-only intent."""
+    from .remote_auth_public import validate_public_intent
+
+    if freeze_ack != _required_preplan_change_freeze_acknowledgement(plan.scope):
+        raise DeploymentKitError("Public abort requires the exact active scope freeze.")
+    validate_public_intent(intent, "public-reactivate", record=record)
+    if (not isinstance(record.get("binding"), dict)
+            or not isinstance(operation_id, str) or not re.fullmatch(r"[0-9a-f]{32}", operation_id)
+            or record.get("plan") != plan.as_payload()
+            or host.get("scope") != plan.scope or host.get("state") != "ready"
+            or host.get("authenticatedOrigin") is not True
+            or any(host.get(key) != record["binding"].get(key)
+                   for key in ("accountId", "zoneId", "tunnelId"))):
+        raise DeploymentKitError("Exact committed route and provider custody required for public abort.")
+    protected_public_route_delta(config, plan, "public-reactivate", record["binding"])
+    dns = protected_public_dns(records, plan, host, binding=record["binding"])
+    if (dns is None or protected_digest(config) != intent["previousConfigSha256"]
+            or protected_digest(dns) != intent["previousDnsSha256"]):
+        raise DeploymentKitError("Fresh tunnel or DNS state differs from the durable reactivation intent.")
+    return {
+        "operationId": operation_id,
+        "planSha256": intent["planSha256"],
+        "intentSha256": protected_digest(intent),
+        "routeIdentitySha256": intent["routeIdentitySha256"],
+        "provider": {key: host[key] for key in ("accountId", "zoneId", "tunnelId")},
+        "configSha256": protected_digest(config),
+        "dnsSha256": protected_digest(records),
+        "dnsRecordSha256": protected_digest(dns),
+        "freezeScope": plan.scope,
+        "freezeAcknowledgementSha256": protected_digest(freeze_ack),
+    }
+
+
+def protected_public_abort_acknowledgement(proof: dict[str, Any]) -> str:
+    return "[PROTECTED PUBLIC ABORT PREVIEW] context=" + protected_digest(proof)
+
+
+def protected_public_abort_authorization(proof: dict[str, Any]) -> str:
+    return "[PROTECTED PUBLIC REACTIVATION ABORT] context=" + protected_digest(proof)
+
+
 
 
 def verify_committed_protected_provider(reviewed, plan, host, committed, record, config, records, *, freeze_ack):

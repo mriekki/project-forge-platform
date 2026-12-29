@@ -1,7 +1,7 @@
 {
   "schemaVersion": 2,
   "package": "@mriekki/project-forge",
-  "version": "4.50.0",
+  "version": "4.51.0",
   "components": {
     "core": {
       "revision": "2b8849b65e0d16df298e3556e15f8794a593bba1",
@@ -588,7 +588,7 @@
       }
     },
     "deployment": {
-      "revision": "2b8849b65e0d16df298e3556e15f8794a593bba1",
+      "revision": "cdbc3c5d24644ec067dadde0c903ab402e59c368",
       "distribution": "greenfield-project",
       "files": [
         {
@@ -674,7 +674,7 @@
         {
           "source": "src/project_forge_deployment/cloudflare_ingress.py",
           "destination": "tools/project-forge-deployment/project_forge_deployment/cloudflare_ingress.py",
-          "sha256": "d9ab04b941062cc58d3fa2c57e27c2ffe940b8048cf0ec2dfa33b85041e35de3"
+          "sha256": "60aaf1e12991976c4949cb74eb7e1058c4a4333b49090ad177fb0e487b43336b"
         },
         {
           "source": "src/project_forge_deployment/cloudflare_ingress_remote.py",
@@ -949,12 +949,12 @@
         {
           "source": "src/project_forge_deployment/remote_auth_driver.py",
           "destination": "tools/project-forge-deployment/project_forge_deployment/remote_auth_driver.py",
-          "sha256": "a6071f76c8906dff473f46ba0936ff5f8eab882b47d52abcde341037b2a6dc63"
+          "sha256": "11a56b6329fe9e7adc1a52d60e798140649390e7ac1cae71b537c949a1b76096"
         },
         {
           "source": "src/project_forge_deployment/remote_auth_state.py",
           "destination": "tools/project-forge-deployment/project_forge_deployment/remote_auth_state.py",
-          "sha256": "3a02415cce9dbc3edde97b0e8af1a0dd632ad17877316cb70203f3bf4925f164"
+          "sha256": "fc56a3925a4c0445c4cd96fb6f8bf3c4a63bedddf4c4df9aeb4085dd3103723c"
         },
         {
           "source": "src/project_forge_deployment/remote_auth_public.py",
@@ -964,12 +964,12 @@
         {
           "source": "src/project_forge_deployment/remote_auth_public_scope.py",
           "destination": "tools/project-forge-deployment/project_forge_deployment/remote_auth_public_scope.py",
-          "sha256": "6c2811d78591f9d2867e075b4f067f8256ad0889a2d3b705c3e6104476292c68"
+          "sha256": "69887558f8a158efd2c10c309312fa3d0bbf3599d7ba95048b1a831c2b1f2e39"
         },
         {
           "source": "src/project_forge_deployment/remote_auth_public_session.py",
           "destination": "tools/project-forge-deployment/project_forge_deployment/remote_auth_public_session.py",
-          "sha256": "afb55fab09b9d4baf90fe2981f879b3374a3798f91f5d7be458a7b30bcfd90a0"
+          "sha256": "ff1d4961db586a35284ea26fc366e14cdc9f5e641c5159f699b3238909428da7"
         },
         {
           "source": "src/project_forge_deployment/registry_access.py",

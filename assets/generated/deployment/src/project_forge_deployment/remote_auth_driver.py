@@ -417,9 +417,11 @@ def render_remote_state_program(
     operations = {"reserve", "prepare", "inspect", "observe", "capture-start", "arm", "capture-stop",
                   "select", "enroll", "serve", "stop", "reconcile-stop", "resume", "rotate", "backup", "recover-stop",
                   "boot-reconcile", "rollout-prepare", "rollout",
-                  "public-reconcile", "public-rollback", *ISOLATED_RECOVERY_ACTIONS,
+                  "public-reconcile", "public-rollback", "public-abort-preview", "public-abort-apply",
+                  *ISOLATED_RECOVERY_ACTIONS,
                   *CONNECTOR_ACTIONS, *LINK_ACTIONS, *PUBLIC_ACTIONS}
     exact_pending = operation in ("recover-stop", "public-reconcile", "public-rollback",
+                                  "public-abort-preview", "public-abort-apply",
                                   "connector-recover-stop", "recovery-complete", "recovery-observe",
                                   "recovery-stop-only", "recovery-start", "recovery-close",
                                   *CONNECTOR_RECOVERY_ACTIONS, *LINK_ACTIONS)
@@ -599,6 +601,10 @@ def render_remote_state_program(
             fields.update(("publicIntent", "provider"))
         if operation in ("public-reconcile", "public-rollback"):
             fields.add("publicAction")
+        if operation in ("public-abort-preview", "public-abort-apply"):
+            fields.update(("provider", "publicAction", "freezeAcknowledgement"))
+            if operation == "public-abort-apply":
+                fields.update(("publicAbortAcknowledgement", "publicAbortAuthorization"))
         if operation in LINK_ACTIONS:
             fields.update(("provider", "cleanupAcknowledgement"))
         if operation == "connector-recover-stop":
@@ -638,7 +644,8 @@ def render_remote_state_program(
             production_recovery_admission(operation, production, evidence, candidate.as_payload())
         if set(evidence) != fields:
             raise DeploymentKitError("Exact typed remote Auth operation inputs required.")
-        if (operation in PUBLIC_ACTIONS or operation in ("public-reconcile", "public-rollback", *LINK_ACTIONS)
+        if (operation in PUBLIC_ACTIONS or operation in ("public-reconcile", "public-rollback",
+                "public-abort-preview", "public-abort-apply", *LINK_ACTIONS)
                 or (operation in ("boot-reconcile", "rollout", "rollout-prepare") and "publicIntent" in evidence)):
             if preparation.public_ingress is None:
                 raise DeploymentKitError("Protected public session requires fresh opt-in preparation.")
@@ -650,12 +657,25 @@ def render_remote_state_program(
                 ):
                     raise DeploymentKitError("Exact explicit marker-only cleanup acknowledgement required.")
             else:
-                validate_public_intent(evidence["publicIntent"],
-                                       evidence["publicAction"] if operation in ("public-reconcile", "public-rollback")
-                                       else ("public-reactivate" if operation in ("boot-reconcile", "rollout", "rollout-prepare")
-                                             else operation))
-                if evidence["publicIntent"]["routeIdentitySha256"] != preparation.public_ingress.route_identity_sha256:
-                    raise DeploymentKitError("Protected public intent differs from the exact route.")
+                if operation in ("public-abort-preview", "public-abort-apply"):
+                    if (evidence["publicAction"] != "public-reactivate"
+                            or evidence["freezeAcknowledgement"] != (
+                                "[CLOUDFLARE EXTERNAL CHANGE FREEZE] ACTIVE scope="
+                                + preparation.public_ingress.scope)):
+                        raise DeploymentKitError("Exact reactivation scope and active provider freeze required.")
+                    if operation == "public-abort-apply" and (
+                            not re.fullmatch(r"\[PROTECTED PUBLIC ABORT PREVIEW\] context=[0-9a-f]{64}",
+                                                evidence["publicAbortAcknowledgement"])
+                            or not re.fullmatch(r"\[PROTECTED PUBLIC REACTIVATION ABORT\] context=[0-9a-f]{64}",
+                                                evidence["publicAbortAuthorization"])):
+                        raise DeploymentKitError("Exact separate public abort acknowledgement and authority required.")
+                else:
+                    validate_public_intent(evidence["publicIntent"],
+                                           evidence["publicAction"] if operation in ("public-reconcile", "public-rollback")
+                                           else ("public-reactivate" if operation in ("boot-reconcile", "rollout", "rollout-prepare")
+                                                 else operation))
+                    if evidence["publicIntent"]["routeIdentitySha256"] != preparation.public_ingress.route_identity_sha256:
+                        raise DeploymentKitError("Protected public intent differs from the exact route.")
             provider = evidence["provider"]
             if (not isinstance(provider, dict) or set(provider) != {"accountId", "zoneId", "tunnelId"}
                     or any(not isinstance(provider[key], str) or not re.fullmatch(r"[0-9a-f]{32}", provider[key])
@@ -3821,18 +3841,17 @@ def protected_public_transition(store, candidate, operation, spec, intent, provi
             enrolled()
             config = public_module.public_serving_config(private_caddy_config(candidate, plan),
                                                          public_plan, plan["applicationName"])
-            staged = "/config/project-forge-protected-public.Caddyfile"
-            docker_observe("exec", "-i", cid, "sh", "-c",
-                           "umask 077; set -C; cat > " + staged, input_text=config.decode("utf-8"))
-            docker_observe("exec", cid, "caddy", "validate", "--config", staged, "--adapter", "caddyfile")
-            expected_config = json.loads(docker_observe("exec", cid, "caddy", "adapt", "--config",
-                                                         staged, "--adapter", "caddyfile"))
+            config_args = ("--config", "/dev/stdin", "--adapter", "caddyfile")
+            config_text = config.decode("utf-8")
+            docker_observe("exec", "-i", cid, "caddy", "validate", *config_args, input_text=config_text)
+            expected_config = json.loads(docker_observe(
+                "exec", "-i", cid, "caddy", "adapt", *config_args, input_text=config_text))
             public_module.verify_config_delta(private_adapted_config(cid), expected_config, expected_config)
             config_hash = public_module.digest(expected_config)
             store.record_public_step(op_id, "reloadIntent", config_hash)
             closed()
-            docker_observe("exec", cid, "caddy", "reload", "--config", staged,
-                           "--adapter", "caddyfile", "--address", public_module.ADMIN_ADDRESS)
+            docker_observe("exec", "-i", cid, "caddy", "reload", *config_args,
+                           "--address", public_module.ADMIN_ADDRESS, input_text=config_text)
             facts = public_module.observe_socket_custody(public_plan, require_socket=True)
             opened = {**record, "binding": binding, "exposure": "open",
                       "openConfigSha256": config_hash, "socketIdentity": facts["socket"]}
@@ -3927,6 +3946,182 @@ def protected_public_reconcile(store, candidate, spec, intent, provider, action,
                     "Read-only reconciliation cannot change the interrupted operation.")
             server.acknowledge(initial, completed=True)
             return
+
+
+def protected_public_abort(store, candidate, spec, evidence):
+    """Preview or explicitly abort one exact closed interrupted reactivation."""
+    state = store.inspect()
+    pending = state.get("pending")
+    op_id = request["operationId"]
+    intent = pending.get("publicIntent") if isinstance(pending, dict) else None
+    record = state.get("publicIngress")
+    provider = evidence["provider"]
+    require(operation in ("public-abort-preview", "public-abort-apply")
+            and state["phase"] == "HOLD" and state["holdReasons"] == ["pending-operation"]
+            and isinstance(pending, dict) and pending["operationId"] == op_id
+            and pending["action"] == "public-reactivate"
+            and "publicRollback" not in pending
+            and isinstance(record, dict) and public_plan is not None
+            and record.get("exposure") == "configured-closed"
+            and isinstance(record.get("binding"), dict)
+            and evidence["publicAction"] == "public-reactivate",
+            "Exact interrupted public reactivation required.")
+    public_module.validate_public_intent(intent, "public-reactivate", record=record)
+    plan = runtime_plan(candidate, spec)
+    prior = state["lastResult"]["evidence"]
+    expected_link = scope_module.link_value(public_plan.scope, store.root.name, pending, record)
+    checkpoint = pending.get("publicAbort")
+    expected_state = [state]
+    expected_observation = [None]
+
+    def observe():
+        verify_held_locks()
+        current = store.inspect()
+        require(current == expected_state[0], "Interrupted public owner journal changed.")
+        current_pending = current.get("pending")
+        require(isinstance(current_pending, dict) and current_pending["operationId"] == op_id
+                and current_pending["action"] == "public-reactivate"
+                and current_pending["publicIntent"] == intent,
+                "Exact interrupted public operation changed.")
+        runtime = held_runtime(store, candidate, spec, current)
+        pair = [item for item in runtime["containers"] if item["role"] in ("proxy", "application")
+                and item["state"] != "absent"]
+        require(len(pair) == 2 and {item["role"] for item in pair} == {"proxy", "application"}
+                and all(item["state"] == ("running" if item["running"] else "exited") for item in pair)
+                and pair[0]["running"] == pair[1]["running"],
+                "Exact running or stopped runtime pair required for public abort.")
+        proxy = next(item for item in pair if item["role"] == "proxy")
+        marker = verify_public_host(store, proxy_id=proxy["containerId"])
+        require({key: marker[field] for key, field in
+                 (("accountId", "ACCOUNT_ID"), ("zoneId", "ZONE_ID"), ("tunnelId", "TUNNEL_ID"))}
+                == provider and all(record["binding"].get(key) == value
+                                    for key, value in provider.items()),
+                "Interrupted public provider identity changed.")
+        require(exact_caddy_file(candidate, plan, tls_inputs(store, plan)) == prior["proxyConfigSha256"],
+                "Committed private proxy configuration changed.")
+        verify_unix_closed()
+        if proxy["running"]:
+            verify_public_closed(proxy["containerId"], running=True)
+        else:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+                probe.settimeout(1)
+                require(probe.connect_ex(("127.0.0.1", spec["runtime"]["loopbackPort"])) != 0,
+                        "Private proxy listener has not closed.")
+        verify_public_directory(record)
+        link = scope_module.scope_link(public_route_root())
+        require(link == expected_link or (link is None and checkpoint is not None),
+                "Exact pending protected scope marker or checkpointed removal required.")
+        if checkpoint is not None:
+            require(checkpoint["scopeLinkSha256"] == public_module.digest(expected_link),
+                    "Abort checkpoint differs from the exact scope exclusion.")
+        scope_module.verify_pending_owner(public_plan.scope, expected_link, owner_root=store.owner_root)
+        link_state = "exact" if link is not None else "missing-after-checkpoint"
+        return {
+            "operationId": op_id,
+            "planSha256": intent["planSha256"],
+            "intentSha256": public_module.digest(intent),
+            "pending": current_pending,
+            "record": record,
+            "scopeLinkSha256": public_module.digest(expected_link),
+            "scopeLinkState": link_state,
+            "localExposure": "closed",
+            "ownerStateSha256": public_module.digest(current),
+            "custodySha256": public_module.digest({
+                "runtime": runtime, "record": record, "provider": provider,
+                "proxyRunning": proxy["running"], "scopeLink": link_state}),
+        }
+
+    initial = observe()
+    expected_observation[0] = initial
+
+    def verify_holder():
+        require(observe() == expected_observation[0],
+                "Public abort custody changed; obtain a fresh preview.")
+
+    def check_abort_proof(proof):
+        require(isinstance(proof, dict) and set(proof) == {
+            "operationId", "planSha256", "intentSha256", "routeIdentitySha256", "provider",
+            "configSha256", "dnsSha256", "dnsRecordSha256", "freezeScope",
+            "freezeAcknowledgementSha256", "ownerStateSha256", "scopeLinkSha256",
+            "scopeLinkState", "localExposure", "custodySha256"},
+            "Exact provider and local abort proof required.")
+        require(proof["operationId"] == op_id
+                and proof["planSha256"] == intent["planSha256"]
+                and proof["intentSha256"] == public_module.digest(intent)
+                and proof["routeIdentitySha256"] == public_plan.route_identity_sha256
+                and proof["provider"] == provider
+                and proof["configSha256"] == intent["previousConfigSha256"]
+                and proof["dnsRecordSha256"] == intent["previousDnsSha256"]
+                and proof["freezeScope"] == public_plan.scope
+                and proof["freezeAcknowledgementSha256"] ==
+                    public_module.digest(evidence["freezeAcknowledgement"])
+                and proof["ownerStateSha256"] == initial["ownerStateSha256"]
+                and proof["scopeLinkSha256"] == initial["scopeLinkSha256"]
+                and proof["scopeLinkState"] == initial["scopeLinkState"]
+                and proof["localExposure"] == "closed"
+                and proof["custodySha256"] == initial["custodySha256"],
+                "Public abort proof differs from the exact intent, freeze or custody.")
+        for key in ("dnsSha256", "dnsRecordSha256"):
+            require(isinstance(proof[key], str) and re.fullmatch(r"[0-9a-f]{64}", proof[key]),
+                    "Malformed fresh public provider digest.")
+
+    server = session_module.Server(session_module.Channel(0, 1), op_id, verify_holder)
+    server.hello()
+    while True:
+        command, args = server.next()
+        if command == "check":
+            require(args == {"step": "finish", "effect": "read"},
+                    "Public abort holder permits only exact read-only provider checks.")
+            server.acknowledge(initial)
+            continue
+        if operation == "public-abort-preview":
+            require(command == "finish" and set(args) == {"binding"}
+                    and isinstance(args["binding"], dict) and set(args["binding"]) == {"proof"},
+                    "Read-only public abort preview requires exact provider proof.")
+            proof = args["binding"]["proof"]
+            check_abort_proof(proof)
+            verify_holder()
+            ack = "[PROTECTED PUBLIC ABORT PREVIEW] context=" + public_module.digest(proof)
+            authorization = "[PROTECTED PUBLIC REACTIVATION ABORT] context=" + public_module.digest(proof)
+            server.acknowledge({"operationId": op_id, "proof": proof,
+                                "acknowledgement": ack, "recoveryAuthorization": authorization,
+                                "writeAuthorized": False}, completed=True)
+            return
+        require(command == "abort-apply" and set(args) == {"proof", "acknowledgement"},
+                "Public abort apply requires exact preview acknowledgement.")
+        proof = args["proof"]
+        check_abort_proof(proof)
+        expected_ack = "[PROTECTED PUBLIC ABORT PREVIEW] context=" + public_module.digest(proof)
+        expected_authorization = "[PROTECTED PUBLIC REACTIVATION ABORT] context=" + public_module.digest(proof)
+        require(args["acknowledgement"] == expected_ack
+                and evidence["publicAbortAcknowledgement"] == expected_ack
+                and evidence["publicAbortAuthorization"] == expected_authorization,
+                "Separate exact public abort acknowledgement and recovery authorization required.")
+        verify_holder()
+        checkpoint = store.record_public_abort_checkpoint(op_id, proof)
+        state = store.inspect()
+        expected_state[0] = state
+        expected_observation[0] = observe()
+        verify_holder()
+        scope_module.remove_pending_link(public_plan.scope, public_route_root(), expected_link, checkpoint,
+                                         owner_root=store.owner_root)
+        require(scope_module.scope_link(public_route_root()) is None,
+                "Exact protected scope marker removal was not durable.")
+        scope_state = observe()
+        expected_observation[0] = scope_state
+        store.complete_public_abort(op_id, checkpoint)
+        completed = store.inspect()
+        require(completed["phase"] == state["committedPhase"]
+                and completed["pending"] is None and not completed["holdReasons"]
+                and completed["sequence"] == state["sequence"]
+                and completed["publicIngress"] == record
+                and completed["lastResult"] == state["lastResult"]
+                and scope_module.scope_link(public_route_root()) is None,
+                "Protected abort did not restore the exact prior closed custody.")
+        server.acknowledge({"operationId": op_id, "aborted": True,
+                            "phase": completed["phase"], "publicExposure": record["exposure"],
+                            "providerWrites": False}, completed=True)
+        return
 
 
 def protected_completed_link(store, candidate, spec, provider, cleanup_ack):
@@ -4543,7 +4738,7 @@ try:
         else:
             recovery_review_sha = state_module.production_recovery_admission(
                 operation, request["production"], request.get("evidence") or {}, candidate)
-        if public_plan is not None and operation not in ("observe", "select", "recover-stop", "public-reconcile", "public-rollback", "public-reconcile-link", "public-cleanup-link", "connector-reconcile-plan", "connector-cleanup-link", "connector-recover-stop", "rollout-prepare", "rollout"):
+        if public_plan is not None and operation not in ("observe", "select", "recover-stop", "public-reconcile", "public-rollback", "public-abort-preview", "public-abort-apply", "public-reconcile-link", "public-cleanup-link", "connector-reconcile-plan", "connector-cleanup-link", "connector-recover-stop", "rollout-prepare", "rollout"):
             scope_module.guard_scope(public_plan.scope, public_route_root(), owner_root=store.owner_root)
         if operation == "reserve":
             result = store.reserve()
@@ -4588,6 +4783,9 @@ try:
             result = protected_public_reconcile(store, candidate, request["evidence"]["preparation"],
                 request["evidence"]["publicIntent"], request["evidence"]["provider"],
                 request["evidence"]["publicAction"], rollback=operation == "public-rollback")
+        elif operation in ("public-abort-preview", "public-abort-apply"):
+            result = protected_public_abort(store, candidate, request["evidence"]["preparation"],
+                                            request["evidence"])
         elif operation in public_module.PUBLIC_ACTIONS:
             public_inputs = request["evidence"]
             if "rolloutOperationId" in public_inputs:
@@ -4616,7 +4814,9 @@ try:
             and isinstance((request.get("evidence") or {}).get("publicIntent"), dict)
         )
         if (operation not in public_module.PUBLIC_ACTIONS
-                and operation not in ("public-reconcile", "public-rollback", "public-reconcile-link", "public-cleanup-link", "connector-maintenance", "connector-reconcile-plan", "connector-cleanup-link")
+                and operation not in ("public-reconcile", "public-rollback", "public-abort-preview",
+                    "public-abort-apply", "public-reconcile-link", "public-cleanup-link",
+                    "connector-maintenance", "connector-reconcile-plan", "connector-cleanup-link")
                 and not is_public_boot):
             print(json.dumps(result, sort_keys=True, separators=(",", ":")))
 finally:
@@ -5257,6 +5457,93 @@ class RemoteAuthHostDriver:
                     "rollbackDelta": delta, "rollbackAcknowledgement": protected_rollback_acknowledgement(delta) if delta else None}
         return self._public_session(program, execute)
 
+    def public_abort_preview(self, preparation: RemoteAuthPreparation, *, operation_id: str,
+                             api_token: str, freeze_ack: str) -> dict[str, Any]:
+        return self._public_abort(preparation, operation_id=operation_id, api_token=api_token,
+                                  freeze_ack=freeze_ack, apply=False)
+
+    def public_abort_apply(self, preparation: RemoteAuthPreparation, *, operation_id: str,
+                           api_token: str, freeze_ack: str, acknowledgement: str,
+                           recovery_authorization: str, authorization: str = "",
+                           route_authorization: str = "") -> dict[str, Any]:
+        return self._public_abort(preparation, operation_id=operation_id, api_token=api_token,
+            freeze_ack=freeze_ack, apply=True, acknowledgement=acknowledgement,
+            recovery_authorization=recovery_authorization, authorization=authorization,
+            route_authorization=route_authorization)
+
+    def _public_abort(self, preparation: RemoteAuthPreparation, *, operation_id: str, api_token: str,
+                      freeze_ack: str, apply: bool, acknowledgement: str = "",
+                      recovery_authorization: str = "", authorization: str = "",
+                      route_authorization: str = "") -> dict[str, Any]:
+        from .cloudflare_ingress import (
+            cloudflare_ingress_status, cloudflare_api, protected_public_abort_snapshot,
+            protected_public_abort_acknowledgement, protected_public_abort_authorization,
+            _required_preplan_change_freeze_acknowledgement,
+        )
+        self._require_private_scope()
+        preparation.validate_candidate(self.candidate)
+        route = preparation.public_ingress
+        operation = "public-abort-apply" if apply else "public-abort-preview"
+        if (route is None or not isinstance(operation_id, str)
+                or not re.fullmatch(r"[0-9a-f]{32}", operation_id)
+                or not isinstance(api_token, str) or not api_token.strip()
+                or freeze_ack != _required_preplan_change_freeze_acknowledgement(route.scope)):
+            raise DeploymentKitError("Exact interrupted public scope and continuing freeze required.")
+        if apply:
+            if self.production:
+                validate_production_authority(operation, authorization, route_authorization,
+                                              "public-reactivate")
+            elif authorization or route_authorization:
+                raise DeploymentKitError("Unexpected Production authority for non-Production public abort.")
+            if (not isinstance(acknowledgement, str) or not acknowledgement
+                    or not isinstance(recovery_authorization, str) or not recovery_authorization):
+                raise DeploymentKitError("Separate exact public abort acknowledgement and recovery authorization required.")
+        elif acknowledgement or recovery_authorization or authorization or route_authorization:
+            raise DeploymentKitError("Read-only public abort preview cannot accept apply authority.")
+        host = cloudflare_ingress_status(self.target_name, route.scope)
+        if (host.get("scope") != route.scope or host.get("state") != "ready"
+                or host.get("authenticatedOrigin") is not True):
+            raise DeploymentKitError("Exact ready authenticated provider scope required for public abort.")
+        provider = {key: host[key] for key in ("accountId", "zoneId", "tunnelId")}
+        evidence = {"preparation": preparation.as_payload(), "provider": provider,
+                    "publicAction": "public-reactivate", "freezeAcknowledgement": freeze_ack}
+        if apply:
+            evidence.update(publicAbortAcknowledgement=acknowledgement,
+                            publicAbortAuthorization=recovery_authorization)
+        program = render_remote_state_program(operation, self.candidate, operation_id=operation_id,
+            evidence=evidence, non_production=self.non_production,
+            **self._production_render_args(authorization, route_authorization))
+
+        def execute(client):
+            if client.operation_id != operation_id:
+                raise DeploymentKitError("Public abort holder differs from the exact pending operation.")
+            initial = client.exchange("check", step="finish", effect="read")
+            config = cloudflare_api.get_tunnel_configuration(
+                api_token, provider["accountId"], provider["tunnelId"])
+            if client.exchange("check", step="finish", effect="read") != initial:
+                raise DeploymentKitError("Public abort holder observation changed after tunnel read.")
+            records = cloudflare_api.list_dns_records(api_token, provider["zoneId"], name=route.authority)
+            if client.exchange("check", step="finish", effect="read") != initial:
+                raise DeploymentKitError("Public abort holder observation changed after DNS read.")
+            proof = protected_public_abort_snapshot(route, host, initial["pending"]["publicIntent"],
+                initial["record"], config, records, operation_id=operation_id, freeze_ack=freeze_ack)
+            proof.update({key: initial[key] for key in (
+                "ownerStateSha256", "scopeLinkSha256", "scopeLinkState", "localExposure", "custodySha256")})
+            ack = protected_public_abort_acknowledgement(proof)
+            recovery = protected_public_abort_authorization(proof)
+            if apply:
+                if acknowledgement != ack or recovery_authorization != recovery:
+                    raise DeploymentKitError("Fresh public abort proof differs from separately acknowledged preview.")
+                return client.exchange("abort-apply", proof=proof, acknowledgement=ack)
+            result = client.exchange("finish", binding={"proof": proof})
+            if (result.get("operationId") != operation_id or result.get("proof") != proof
+                    or result.get("acknowledgement") != ack
+                    or result.get("recoveryAuthorization") != recovery
+                    or result.get("writeAuthorized") is not False):
+                raise DeploymentKitError("Public abort preview acknowledgement changed.")
+            return result
+        return self._public_session(program, execute)
+
     def public_reconcile_link(self, preparation, reviewed, *, operation_id, api_token,
                               freeze_ack, cleanup_ack="", authorization=""):
         from .cloudflare_ingress import (
@@ -5734,7 +6021,8 @@ def main(argv: list[str] | None = None) -> int:
         description="Protected remote Auth lifecycle with explicit Production classification and authority.")
     parser.add_argument("action", choices=("reserve", "prepare", "inspect", "observe", "capture-start",
         "arm", "capture-stop", "select", "enroll", "serve", "stop", "reconcile-stop", "resume", "rotate", "backup",
-        "recover-stop", "forward-open", "forward-close", "public-plan", "public-reconcile", "public-rollback", *LINK_ACTIONS,
+        "recover-stop", "forward-open", "forward-close", "public-plan", "public-reconcile", "public-rollback",
+        "public-abort-preview", "public-abort-apply", *LINK_ACTIONS,
         *sorted(PUBLIC_ACTIONS), *CONNECTOR_ACTIONS, *ISOLATED_RECOVERY_ACTIONS))
     parser.add_argument("--recovery-selection-file", type=Path, help="Private fresh isolated destination selection")
     parser.add_argument("--recovery-plan", type=Path, help="New private reviewed isolated recovery plan, or exact existing review")
@@ -5750,6 +6038,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--successor-plan", type=Path, help="New exclusive private successor Auth plan after connector maintenance or exact reconstruction")
     parser.add_argument("--public-action", choices=sorted(PUBLIC_ACTIONS), help="Action to plan, read-only")
     parser.add_argument("--rollback-ack", default="", help="Exact reconciliation-derived rollback acknowledgement")
+    parser.add_argument("--abort-ack", default="", help="Exact public abort preview acknowledgement")
+    parser.add_argument("--abort-authorize", default="", help="Separate exact public reactivation abort authorization")
     parser.add_argument("--cleanup-ack", default="", help="Exact reconciliation-derived marker-only cleanup acknowledgement")
     parser.add_argument("--freeze", default="", help="Exact active or reviewed context-bound scope freeze")
     mode = parser.add_mutually_exclusive_group()
@@ -5758,7 +6048,7 @@ def main(argv: list[str] | None = None) -> int:
     mode.add_argument("--production", action="store_true",
                       help="Explicit exact reviewed Production classification")
     parser.add_argument("--selection-file", type=Path, help="Private explicitly selected capture JSON for enrollment")
-    parser.add_argument("--operation-id", help="Exact observed pending operation ID for stop-only recovery")
+    parser.add_argument("--operation-id", help="Exact observed pending operation ID for recovery")
     parser.add_argument("--ca-file", type=Path, help="Reviewed public TLS CA for preparation or forwarding")
     parser.add_argument("--local-port", type=int, help="Optional workstation loopback port for forward-open")
     parser.add_argument("--certificate-file", type=Path)
@@ -5785,10 +6075,14 @@ def main(argv: list[str] | None = None) -> int:
         if not args.production and args.route_authorize:
             raise DeploymentKitError("Additional route authorization is Production-only.")
         if args.production and args.action != "public-rollback":
-            validate_production_authority(args.action, args.authorize, args.route_authorize)
+            validate_production_authority(args.action, args.authorize, args.route_authorize,
+                "public-reactivate" if args.action == "public-abort-apply" else None)
         private_files = (args.certificate_file, args.key_file, args.client_secret_file)
         preparing_runtime = args.action == "prepare" and spec.runtime is not None
-        public_action = args.action in PUBLIC_ACTIONS or args.action in ("public-plan", "public-reconcile", "public-rollback", *LINK_ACTIONS)
+        public_abort_action = args.action in ("public-abort-preview", "public-abort-apply")
+        public_action = args.action in PUBLIC_ACTIONS or args.action in (
+            "public-plan", "public-reconcile", "public-rollback", *LINK_ACTIONS,
+            "public-abort-preview", "public-abort-apply")
         link_action = args.action in LINK_ACTIONS
         connector_action = args.action in CONNECTOR_ACTIONS
         recovery_action = args.action in ISOLATED_RECOVERY_ACTIONS
@@ -5818,15 +6112,21 @@ def main(argv: list[str] | None = None) -> int:
                 raise DeploymentKitError("Supply exact Production connector review, freeze and operation-specific authority/files.")
         elif args.host_authorize or args.successor_plan is not None:
             raise DeploymentKitError("Connector-only authorization or successor plan supplied for another action.")
-        if not connector_action and ((not link_action and (args.provider_plan is not None) != public_action)
+        if not connector_action and ((not link_action and (args.provider_plan is not None) !=
+                                      (public_action and not public_abort_action))
                 or (args.public_action is not None) != (args.action == "public-plan")
                 or bool(args.freeze) != public_action
                 or bool(args.rollback_ack) != (args.action == "public-rollback")
+                or bool(args.abort_ack) != (args.action == "public-abort-apply")
+                or bool(args.abort_authorize) != (args.action == "public-abort-apply")
                 or bool(args.cleanup_ack) != (args.action == "public-cleanup-link")
                 or (args.action in ("public-plan", "public-reconcile", *LINK_ACTIONS) and args.authorize
-                    and not (args.production and args.action == "public-cleanup-link"))):
+                    and not (args.production and args.action == "public-cleanup-link"))
+                or (args.action == "public-abort-preview" and args.authorize)
+                or (args.action == "public-abort-apply" and args.authorize and not args.production)):
             raise DeploymentKitError("Supply only the exact private provider inputs for the selected action.")
         if ((args.operation_id is not None) != (args.action in ("recover-stop", "public-reconcile", "public-rollback",
+                "public-abort-preview", "public-abort-apply",
                 "connector-recover-stop", "recovery-complete","recovery-start","recovery-close","recovery-observe",
                 "recovery-stop-only", *LINK_ACTIONS, *CONNECTOR_RECOVERY_ACTIONS))
                 or (args.selection_file is not None) != (args.action == "enroll")
@@ -5895,7 +6195,15 @@ def main(argv: list[str] | None = None) -> int:
             token = os.environ.get(CLOUDFLARE_API_TOKEN_ENV, "")
             if not token.strip():
                 raise DeploymentKitError("Set the existing Cloudflare API token environment variable locally.")
-            if args.action == "public-plan":
+            if args.action == "public-abort-preview":
+                result = driver.public_abort_preview(spec, operation_id=args.operation_id,
+                    api_token=token, freeze_ack=args.freeze)
+            elif args.action == "public-abort-apply":
+                result = driver.public_abort_apply(spec, operation_id=args.operation_id,
+                    api_token=token, freeze_ack=args.freeze, acknowledgement=args.abort_ack,
+                    recovery_authorization=args.abort_authorize, authorization=args.authorize,
+                    **({"route_authorization": args.route_authorize} if args.production else {}))
+            elif args.action == "public-plan":
                 if os.path.lexists(args.provider_plan):
                     raise DeploymentKitError("Protected provider planning requires a new private file.")
                 reviewed = driver.public_plan(spec, args.public_action, api_token=token,
