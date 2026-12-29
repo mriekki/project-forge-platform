@@ -35,6 +35,7 @@ CONNECTOR_ACTIONS = ("connector-maintenance-plan", "connector-maintenance", "con
 ISOLATED_RECOVERY_ACTIONS = ("recovery-plan", "recovery-prepare", "recovery-complete", "recovery-start",
                              "recovery-close", "recovery-observe", "recovery-stop-only")
 ISOLATED_RECOVERY_WRITE = "[ISOLATED AUTH RECOVERY WRITE]"
+ROLLOUT_RECOVERY_ACTIONS = ("rollout-recover-prepare", "rollout-recover")
 PRODUCTION_CLOSURE_ACTIONS = frozenset(("capture-stop", "stop", "reconcile-stop", "recover-stop", "connector-recover-stop"))
 from .errors import DeploymentKitError
 from .remote_auth_state import (
@@ -59,6 +60,7 @@ _SOURCE = Path(__file__).with_name("remote_auth_state.py")
 _PUBLIC_SOURCE = Path(__file__).with_name("remote_auth_public.py")
 _SCOPE_SOURCE = Path(__file__).with_name("remote_auth_public_scope.py")
 _SESSION_SOURCE = Path(__file__).with_name("remote_auth_public_session.py")
+_SQLITE_SCHEMA_SOURCE = Path(__file__).with_name("sqlite_schema.py")
 
 
 @dataclass(frozen=True)
@@ -416,7 +418,7 @@ def render_remote_state_program(
 ) -> str:
     operations = {"reserve", "prepare", "inspect", "observe", "capture-start", "arm", "capture-stop",
                   "select", "enroll", "serve", "stop", "reconcile-stop", "resume", "rotate", "backup", "recover-stop",
-                  "boot-reconcile", "rollout-prepare", "rollout",
+                  "boot-reconcile", "rollout-prepare", "rollout", *ROLLOUT_RECOVERY_ACTIONS,
                   "public-reconcile", "public-rollback", "public-abort-preview", "public-abort-apply",
                   *ISOLATED_RECOVERY_ACTIONS,
                   *CONNECTOR_ACTIONS, *LINK_ACTIONS, *PUBLIC_ACTIONS}
@@ -424,7 +426,7 @@ def render_remote_state_program(
                                   "public-abort-preview", "public-abort-apply",
                                   "connector-recover-stop", "recovery-complete", "recovery-observe",
                                   "recovery-stop-only", "recovery-start", "recovery-close",
-                                  *CONNECTOR_RECOVERY_ACTIONS, *LINK_ACTIONS)
+                                  *ROLLOUT_RECOVERY_ACTIONS, *CONNECTOR_RECOVERY_ACTIONS, *LINK_ACTIONS)
     if (operation not in operations or
             (exact_pending and (not isinstance(operation_id, str) or
                 re.fullmatch(r"[0-9a-f]{32}", operation_id) is None)) or
@@ -457,9 +459,11 @@ def render_remote_state_program(
             raise DeploymentKitError("Exact typed remote Auth operation inputs required.")
         preparation = RemoteAuthPreparation.from_payload(evidence["preparation"])
         fields = {"preparation", "selection"} if operation == "enroll" else {"preparation"}
-        if operation in ("rollout-prepare", "rollout"):
+        if operation in ROLLOUT_RECOVERY_ACTIONS or operation in ("rollout-prepare", "rollout"):
             from .remote_auth_state import ROLLOUT_IMAGE_RE, validate_production_recovery_review, validate_rollout_schema
-            fields.update(("successor", "backup", "backupWindow"))
+            recovering = operation in ROLLOUT_RECOVERY_ACTIONS
+            fields.update(("successor", "recordPolicy", "backupWindow") if recovering else
+                          ("successor", "backup", "backupWindow"))
             successor = evidence.get("successor")
             window = evidence.get("backupWindow")
             if (not isinstance(successor, dict) or set(successor) != {
@@ -468,7 +472,7 @@ def render_remote_state_program(
                     or not isinstance(successor["imageReference"], str)
                     or ROLLOUT_IMAGE_RE.fullmatch(successor["imageReference"]) is None
                     or type(successor["migrationMountsSupported"]) is not bool
-                    or type(evidence.get("backup")) is not bool
+                    or (not recovering and type(evidence.get("backup")) is not bool)
                     or (window is not None and (not isinstance(window, str) or not Path(window).is_absolute()
                                                 or len(window) > 512 or ".." in Path(window).parts))):
                 raise DeploymentKitError("Exact typed rollout inputs and immutable successor required.")
@@ -485,9 +489,12 @@ def render_remote_state_program(
                                                     successor_candidate.as_payload(), successor_preparation.as_payload())
             elif successor["productionRecoveryReview"] is not None:
                 raise DeploymentKitError("Non-Production rollout cannot carry a Production recovery review.")
-            if "publicIntent" in evidence or "provider" in evidence:
+            if recovering and evidence.get("recordPolicy") is not None:
+                from .remote_auth_state import validate_rollout_record_policy
+                validate_rollout_record_policy(evidence["recordPolicy"])
+            if not recovering and ("publicIntent" in evidence or "provider" in evidence):
                 fields.update(("publicIntent", "provider"))
-            if operation == "rollout":
+            if operation in ("rollout", "rollout-recover"):
                 fields.update(("expectedState", "writeAuthorization"))
                 _safe_sha(evidence.get("expectedState"), "reviewed rollout")
                 if evidence.get("writeAuthorization") != ("[PRODUCTION WRITE]" if production else "[APP DEPLOY WRITE]"):
@@ -737,6 +744,7 @@ def render_remote_state_program(
     public_source = _PUBLIC_SOURCE.read_text(encoding="utf-8")
     scope_source = _SCOPE_SOURCE.read_text(encoding="utf-8")
     session_source = _SESSION_SOURCE.read_text(encoding="utf-8")
+    schema_source = _SQLITE_SCHEMA_SOURCE.read_text(encoding="utf-8")
     bootstrap = f'''import base64
 import fcntl
 import hashlib
@@ -746,6 +754,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import socket
 import sqlite3
 import ssl
@@ -790,6 +799,10 @@ session_module = types.ModuleType("project_forge_deployment.remote_auth_public_s
 session_module.__package__ = "project_forge_deployment"
 sys.modules[session_module.__name__] = session_module
 exec(compile({session_source!r}, "<remote-auth-public-session>", "exec"), session_module.__dict__)
+schema_module = types.ModuleType("project_forge_deployment.sqlite_schema")
+schema_module.__package__ = "project_forge_deployment"
+sys.modules[schema_module.__name__] = schema_module
+exec(compile({schema_source!r}, "<sqlite-schema>", "exec"), schema_module.__dict__)
 '''
     bootstrap += _REMOTE_RUNNER
     return bootstrap
@@ -846,29 +859,9 @@ def stopped_rollout_database(path, owner, *, timeout=10):
             (current.st_dev, current.st_ino, current.st_ctime_ns),
             "Stopped SQLite changed during schema verification.")
 
-def rollout_schema_fingerprint(connection):
-    version = connection.execute("PRAGMA user_version").fetchone()[0]
-    rows = connection.execute(
-        "SELECT type, name, tbl_name, sql FROM main.sqlite_schema "
-        "WHERE substr(name, 1, 7) <> 'sqlite_' ORDER BY type, name LIMIT 4097"
-    )
-    inventory = hashlib.sha256(b"[")
-    count = size = 0
-    for row in rows:
-        encoded = state_module._canonical(row).rstrip(b"\n")
-        size += len(encoded)
-        require(count < 4096 and size <= 1048576, "SQLite schema is outside supported bounds.")
-        if count:
-            inventory.update(b",")
-        inventory.update(encoded)
-        count += 1
-    require(0 <= version <= 2147483647 and count > 0, "SQLite schema or version is invalid.")
-    inventory.update(b"]\n")
-    return {"version": version, "sha256": inventory.hexdigest()}
-
 def observe_stopped_rollout_schema(path, owner):
     with stopped_rollout_database(path, owner) as connection:
-        return rollout_schema_fingerprint(connection)
+        return schema_module.rollout_schema_fingerprint(connection)
 
 def observe_serving_rollout_schema(path, owner):
     # Planning only: the stopped database must reproduce this before any change.
@@ -882,29 +875,60 @@ def observe_serving_rollout_schema(path, owner):
         deadline = time.monotonic() + 10
         connection.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
         connection.execute("BEGIN")
-        return rollout_schema_fingerprint(connection)
+        return schema_module.rollout_schema_fingerprint(connection)
     finally:
         connection.close()
 
-def rollout_record_inventory(path, owner, projection=None):
+def rollout_record_inventory(path, owner, projection=None, *, policy=None, phase=None):
     def identifier(name):
         require(isinstance(name, str) and 0 < len(name) <= 256 and "\0" not in name,
                 "SQLite inventory has an unsupported identifier.")
         return '"' + name.replace('"', '""') + '"'
 
+    def value(typed):
+        return bytes.fromhex(typed["value"]) if typed["type"] == "blob" else typed["value"]
+
+    def same_typed(actual, expected):
+        return ((expected["type"] == "null" and actual is None)
+                or (expected["type"] == "integer" and type(actual) is int and actual == value(expected))
+                or (expected["type"] == "text" and type(actual) is str and actual == value(expected))
+                or (expected["type"] == "blob" and type(actual) is bytes and actual == value(expected)))
+
+    require((policy is None and phase is None) or (policy is not None and phase in ("before", "after")),
+            "Exact rollout record policy phase required.")
+    if policy is not None:
+        state_module.validate_rollout_record_policy(policy)
     with stopped_rollout_database(path, owner, timeout=45) as connection:
         tables = {}
+        table_info = {}
         for schema, name, kind, *_ in connection.execute("PRAGMA main.table_list"):
             if schema == "main" and not name.startswith("sqlite_") and kind != "view":
                 require(kind == "table" and len(tables) < 128,
                         "SQLite inventory requires bounded ordinary application tables.")
-                tables[name] = [
-                    row[0] for row in connection.execute(
-                        "SELECT name FROM pragma_table_xinfo(?, 'main') ORDER BY cid", (name,))
-                ]
+                table_info[name] = list(connection.execute(
+                    "SELECT name, pk, hidden FROM pragma_table_xinfo(?, 'main') ORDER BY cid", (name,)))
+                tables[name] = [row[0] for row in table_info[name]]
         if projection is None:
             projection = tables
         require(bool(projection), "SQLite inventory has no application tables.")
+        changes = {}
+        if policy is not None:
+            for change in policy["changes"]:
+                name, column, key = change["table"], change["column"], change["key"]
+                require(name in projection and name in tables and column in projection[name]
+                        and key["column"] in projection[name]
+                        and [item[0] for item in table_info[name] if item[1]] == [key["column"]]
+                        and all(item[2] == 0 for item in table_info[name]
+                                if item[0] in (column, key["column"])),
+                        "Rollout record policy requires an existing ordinary column and single primary key.")
+                key_name = identifier(key["column"])
+                rows = connection.execute(
+                    f'SELECT {identifier(column)} FROM main.{identifier(name)} '
+                    f'WHERE typeof({key_name}) = ? AND {key_name} = ? COLLATE BINARY LIMIT 2',
+                    (key["value"]["type"], value(key["value"]))).fetchall()
+                require(len(rows) == 1 and same_typed(rows[0][0], change[phase]),
+                        "Rollout record policy does not match the exact observed cell.")
+                changes.setdefault((name, column), []).append(change)
         fingerprints = {}
         for name, columns in projection.items():
             require(name in tables and 0 < len(columns) <= 128 and set(columns) <= set(tables[name]),
@@ -913,8 +937,27 @@ def rollout_record_inventory(path, owner, projection=None):
             order = ", ".join(item for field in fields
                               for item in (f"typeof({field})", f"{field} COLLATE BINARY"))
             digest = hashlib.sha256()
-            statement = f'SELECT {", ".join(fields)} FROM main.{identifier(name)} ORDER BY {order}'
-            for row in connection.execute(statement):
+            params = []
+            normalized = []
+            for column, field in zip(columns, fields):
+                expression = field
+                field_params = []
+                if phase == "after":
+                    for change in changes.get((name, column), []):
+                        key = change["key"]
+                        key_name = identifier(key["column"])
+                        expression = (f'CASE WHEN typeof({key_name}) = ? AND '
+                                      f'{key_name} = ? COLLATE BINARY THEN ? ELSE {expression} END')
+                        field_params[0:0] = [key["value"]["type"], value(key["value"]), value(change["before"])]
+                normalized.append(f"{expression} AS {field}")
+                params.extend(field_params)
+            statement = (
+                f'WITH projected AS (SELECT {", ".join(normalized)} FROM main.{identifier(name)}) '
+                f'SELECT {", ".join(fields)} FROM projected ORDER BY {order}'
+                if phase == "after" else
+                f'SELECT {", ".join(fields)} FROM main.{identifier(name)} ORDER BY {order}'
+            )
+            for row in connection.execute(statement, params):
                 # Preserve SQLite storage classes, nulls and embedded NULs.
                 digest.update(state_module._canonical([
                     {"blob": value.hex()} if isinstance(value, bytes)
@@ -923,6 +966,25 @@ def rollout_record_inventory(path, owner, projection=None):
                 ]))
             fingerprints[name] = digest.hexdigest()
     return projection, fingerprints
+
+
+def rollout_verify_result(snapshot, result, owner, source, target, policy=None):
+    require(observe_stopped_rollout_schema(snapshot, owner) == source
+            and observe_stopped_rollout_schema(result, owner) == target,
+            "Rollout rehearsal or working store has an unexpected schema.")
+    with stopped_rollout_database(result, owner, timeout=45) as connection:
+        require(connection.execute("PRAGMA integrity_check").fetchall() == [("ok",)],
+                "Rollout result failed SQLite integrity verification.")
+    if policy is None:
+        projection, before = rollout_record_inventory(snapshot, owner)
+        _, after = rollout_record_inventory(result, owner, projection)
+    else:
+        projection, before = rollout_record_inventory(snapshot, owner, policy=policy, phase="before")
+        _, after = rollout_record_inventory(result, owner, projection, policy=policy, phase="after")
+    require(before == after, "Rollout result changed records outside the exact reviewed policy.")
+    _, full_result = rollout_record_inventory(result, owner)
+    return public_module.digest({"schema": target, "records": full_result})
+
 
 def observe_rollout_window(directory_fd, name, scope, owner):
     directory = os.fstat(directory_fd)
@@ -1495,10 +1557,11 @@ def retained_job(store, pending, candidate, prefix, args, *, input_text=None, ti
             not info["State"]["Error"], "Protected one-shot job did not complete cleanly.")
     return output
 
-def close_completed_jobs(store, pending, candidate):
+def close_completed_jobs(store, pending, candidate, *, proven_commit=False):
     # Called only after the operation-specific result has been verified.
     effects = store.inspect()["pending"].get("effects", {})
-    for prefix in ("jobChown", "jobInit", "jobArm", "jobEnroll", "jobRotate", "jobBackup", "jobSourceReview", "jobMigrate"):
+    for prefix in ("jobChown", "jobInit", "jobArm", "jobEnroll", "jobRotate", "jobBackup", "jobSourceReview",
+                   "jobRehearsal", "jobMigrate"):
         if prefix + "ContainerId" not in effects:
             continue
         cid = effects[prefix + "ContainerId"]
@@ -1507,9 +1570,12 @@ def close_completed_jobs(store, pending, candidate):
                 cid not in docker_observe("container", "ls", "--all", "--quiet", "--no-trunc").splitlines()):
             continue
         info = verified_effect_container(candidate, cid, effects[prefix + "ConfigSha256"])
-        require(not info["State"]["Running"] and info["State"]["Status"] == "exited" and
+        # A migration may commit and then exit uncleanly. Only a rollout that
+        # independently proved the committed records may retire that stopped job.
+        proven = proven_commit and prefix == "jobMigrate"
+        require(not info["State"]["Running"] and info["State"]["Status"] == "exited" and (proven or (
                 info["State"]["ExitCode"] == 0 and not info["State"]["OOMKilled"] and
-                not info["State"]["Error"], "Protected one-shot job closure is uncertain.")
+                not info["State"]["Error"])), "Protected one-shot job closure is uncertain.")
         # Retain identity and proven clean exit even if remove acknowledgement
         # or the final journal receipt is lost. Never remove a running job.
         if not closed:
@@ -1538,12 +1604,30 @@ def app_job(candidate, spec, roots, names, mode, *, readonly=False, backup=False
             "Unsupported protected application observation.")
     return docker_observe("run", "--rm", *args, timeout=60)
 
-def rollout_offline_job(store, successor, pending, capability, names, paths, *, predecessor_app):
+def rollout_offline_mounts(data_root, volume):
+    # SQLite needs the volume root for its sidecars. Every other entry (keys,
+    # fences) is a read-only mount point, so it cannot be changed or removed.
+    mounts = ["--mount", f'type=volume,source={volume},target=/data,volume-nocopy']
+    database = {"project.sqlite", "project.sqlite-wal", "project.sqlite-shm", "project.sqlite-journal"}
+    entries = sorted(set(os.listdir(data_root)) - database)
+    require(len(entries) <= 64, "Protected data root has too many entries to isolate the migration.")
+    for entry in entries:
+        path = Path(data_root) / entry
+        mode = path.lstat().st_mode
+        require((stat.S_ISREG(mode) or stat.S_ISDIR(mode)) and not set(entry) & set(',"\r\n'),
+                "Protected data entry cannot be isolated from the migration.")
+        mounts += ["--mount", f'type=bind,source={path},target=/data/{entry},readonly']
+    return mounts
+
+
+def rollout_offline_job(store, successor, pending, capability, names, paths, *, predecessor_app, material):
     intent = pending["rolloutIntent"]
     operation_id = pending["operationId"]
     current = store.inspect()["pending"]
     require(current["operationId"] == operation_id and current["rolloutIntent"] == intent
-            and [step["name"] for step in current["rolloutSteps"]] == ["closed", "backup-verified"]
+            and [step["name"] for step in current["rolloutSteps"]] ==
+                (["closed", "backup-verified", "rehearsal-verified"] if intent["version"] == 2
+                 else ["closed", "backup-verified"])
             and not any(key.startswith("jobMigrate") for key in current.get("effects", {})),
             "Exact verified backup and a fresh migration intent are required; reconcile an interrupted job.")
     image_id = "sha256:" + successor["imageConfigIdSha256"]
@@ -1564,13 +1648,16 @@ def rollout_offline_job(store, successor, pending, capability, names, paths, *, 
             and public_module.digest(source) == intent["sourceSchemaSha256"]
             and public_module.digest(target) == intent["targetSchemaSha256"],
             "The stopped store does not have the exact reviewed predecessor schema.")
+    require(rollout_material(paths, names, successor)[1] == material,
+            "Stopped source records, keys or control material changed before live migration.")
+    mounts = rollout_offline_mounts(paths[names["data"]], names["data"])
     store.record_rollout_step(operation_id, "migration-intent", intent["capabilitySha256"])
     try:
         retained_job(store, pending, successor, "jobMigrate", [
             "--pull", "never", "--network", "none", "--no-healthcheck",
             "--user", f'{owner[0]}:{owner[1]}', "--cap-drop", "ALL",
             "--security-opt", "no-new-privileges", "--read-only", "--tmpfs", "/tmp:rw,nosuid,nodev",
-            "--mount", f'type=volume,source={names["data"]},target=/data,volume-nocopy',
+            *mounts,
             "--entrypoint", capability["migration"]["entrypoint"],
             image_id, source["sha256"], target["sha256"],
         ], timeout=60)
@@ -1967,6 +2054,80 @@ def complete_runtime(store, candidate, pending, roots, paths, evidence, names, *
         "clientMaterialSha256": material, "proofSha256": proof,
     })
 
+
+def unrecorded_rollout_rehearsal(store, candidate, pending):
+    if (pending["action"] != "rollout"
+            or (pending["rolloutIntent"]["version"] != 2 and "rolloutRecovery" not in pending)
+            or "jobRehearsalContainerId" in pending.get("effects", {})):
+        return None
+    intent = pending["rolloutIntent"]
+    name = "pf-auth-" + candidate["storeId"] + "-" + pending["operationId"] + "-jobrehearsal"
+    ids = docker_observe("container", "ls", "--all", "--quiet", "--no-trunc",
+                         "--filter", "name=^/" + name + "$").splitlines()
+    if not ids:
+        return None
+    require(len(ids) == 1 and re.fullmatch(r"[0-9a-f]{64}", ids[0]),
+            "Unrecorded rehearsal identity is ambiguous.")
+    info = inspect_one("container", ids[0])
+    image = inspect_one("image", intent["imageReference"])
+    capability = rollout_schema_capability(image, intent["imageReference"],
+                                            intent["successor"]["imageConfigIdSha256"])
+    require(public_module.digest(capability) == intent["capabilitySha256"] and capability["migration"] is not None,
+            "Unrecorded rehearsal image differs from the reviewed migration.")
+    directory = store.root / ("rehearsal-" + pending["operationId"]) / "work"
+    mounts = info.get("Mounts") or []
+    host = info["HostConfig"]
+    state = info["State"]
+    require(info["Id"] == ids[0] and info["Name"] == "/" + name
+            and info["Image"] == "sha256:" + intent["successor"]["imageConfigIdSha256"]
+            and state["Status"] == "created" and not state["Running"]
+            and state["StartedAt"] == "0001-01-01T00:00:00Z"
+            and not host["AutoRemove"] and host["RestartPolicy"]["Name"] == "no"
+            and not host["Privileged"] and host["NetworkMode"] == "none"
+            and info["Config"]["User"] == f'{candidate["runtimeUid"]}:{candidate["runtimeGid"]}'
+            and info["Config"]["Entrypoint"] == [capability["migration"]["entrypoint"]]
+            and info["Config"]["Cmd"] == [capability["migration"]["source"]["sha256"],
+                                           capability["target"]["sha256"]]
+            and len(mounts) == 1 and mounts[0]["Type"] == "bind"
+            and mounts[0]["Source"] == str(directory) and mounts[0]["Destination"] == "/data"
+            and mounts[0]["RW"] is True,
+            "Unrecorded rehearsal is not the exact never-started disposable job.")
+    require_labels(info, runtime_labels(candidate, "jobRehearsal"))
+    return info
+
+
+def unrecorded_rollout_app(candidate, spec, pending, network_id):
+    # A crash between create and record leaves a successor that has never run.
+    if pending["action"] != "rollout" or "appContainerId" in pending.get("effects", {}):
+        return None
+    plan = runtime_plan(candidate, spec)
+    name = plan["applicationName"]
+    ids = docker_observe("container", "ls", "--all", "--quiet", "--no-trunc",
+                         "--filter", "name=^/" + name + "$").splitlines()
+    if len(ids) != 1:
+        return None
+    info = inspect_one("container", ids[0])
+    state, host, config = info["State"], info["HostConfig"], info["Config"]
+    mounts = {(mount["Type"], mount.get("Name"), mount["Destination"], mount["RW"]) for mount in info["Mounts"]}
+    # The predecessor shares this name, but never the successor image.
+    if not (info["Name"] == "/" + name
+            and info["Image"] == "sha256:" + state_module.rollout_release(pending)["imageConfigIdSha256"]
+            and state["Status"] == "created" and not state["Running"]
+            and state["StartedAt"] == "0001-01-01T00:00:00Z"
+            and not host["AutoRemove"] and host["RestartPolicy"]["Name"] == "no" and not host["Privileged"]
+            and config["User"] == f'{candidate["runtimeUid"]}:{candidate["runtimeGid"]}'
+            and config["Cmd"] == ["remote-serve"]
+            and config["Entrypoint"] == inspect_one("image", info["Image"])["Config"].get("Entrypoint")
+            and host["NetworkMode"] == network_id and host["CapDrop"] == ["ALL"] and not host["CapAdd"]
+            and host["SecurityOpt"] == ["no-new-privileges"] and not host["PortBindings"]
+            and mounts == {("volume", spec["dataVolume"], "/data", True),
+                           ("volume", spec["controlVolume"], "/control", True),
+                           ("volume", plan["secretVolume"], "/run/secrets", False)}):
+        return None
+    require_labels(info, runtime_labels(candidate, "application"))
+    return info
+
+
 def held_runtime(store, candidate, spec, state):
     # Stop-only inspection deliberately does not run Auth, read proof bytes,
     # restart anything, or attempt to decide whether the pending effect succeeded.
@@ -1984,7 +2145,7 @@ def held_runtime(store, candidate, spec, state):
             ("rollbackApp", "application", plan["applicationName"]),
             *((job, job, "pf-auth-" + candidate["storeId"] + "-" + pending["operationId"] + "-" + job.lower())
               for job in ("jobChown", "jobInit", "jobArm", "jobEnroll", "jobRotate", "jobBackup",
-                          "jobSourceReview", "jobMigrate")),
+                          "jobSourceReview", "jobRehearsal", "jobMigrate")),
         ):
             key = prefix + "ContainerId"
             if key not in source:
@@ -1995,14 +2156,26 @@ def held_runtime(store, candidate, spec, state):
                     isinstance(fingerprint, str) and re.fullmatch(r"[0-9a-f]{64}", fingerprint) is not None,
                     "Recorded recovery identity is incomplete.")
             image = plan["proxyImageId"] if role == "proxy" else candidate["imageConfigIdSha256"]
-            if pending["action"] == "rollout" and source is effects and prefix in ("app", "jobMigrate"):
-                image = pending["rolloutIntent"]["successor"]["imageConfigIdSha256"]
+            if pending["action"] == "rollout" and source is effects and prefix in ("app", "jobRehearsal", "jobMigrate"):
+                release = (state_module.rollout_release(pending) if prefix == "app"
+                           else pending["rolloutIntent"]["successor"])
+                image = release["imageConfigIdSha256"]
             records[cid] = (role, name, fingerprint, image)
     # Any created container not durably recorded before start is uncertain.
     # No lookup by name or label alone can grant stop authority.
     actual = set(docker_observe("container", "ls", "--all", "--quiet", "--no-trunc").splitlines())
     owned = set(docker_observe("container", "ls", "--all", "--quiet", "--no-trunc",
                     "--filter", "label=com.project-forge.remote-auth.store=" + candidate["storeId"]).splitlines())
+    if owned - set(records):
+        unrecorded = unrecorded_rollout_rehearsal(store, candidate, pending)
+        if unrecorded is not None:
+            cid = unrecorded["Id"]
+            records[cid] = ("jobRehearsal", unrecorded["Name"].removeprefix("/"),
+                            effect_fingerprint(unrecorded), pending["rolloutIntent"]["successor"]["imageConfigIdSha256"])
+        orphan = unrecorded_rollout_app(candidate, spec, pending, effects.get("networkId", prior.get("networkId")))
+        if orphan is not None:
+            records[orphan["Id"]] = ("application", plan["applicationName"], effect_fingerprint(orphan),
+                                     orphan["Image"].removeprefix("sha256:"))
     require(owned <= set(records) and owned == actual.intersection(records),
             "An unrecorded protected container or changed ownership prevents exact recovery.")
     actual_names = set(docker_observe("container", "ls", "--all", "--format", "{{.Names}}").splitlines())
@@ -2398,7 +2571,7 @@ def connector_siblings(selected, route_root):
 
 
 
-def source_file_inventory(selected, candidate):
+def source_file_inventory(selected, candidate, *, file_limit=2**31, expected_hashes=None):
     inventory = {}
     def walk(path, key, depth):
         require(depth <= 2 and len(inventory) < 400 and os.path.realpath(path) == str(path),
@@ -2419,7 +2592,7 @@ def source_file_inventory(selected, candidate):
                     "Source recovery directory changed during observation.")
         else:
             require(stat.S_ISREG(before.st_mode) and before.st_nlink == 1
-                    and stat.S_IMODE(before.st_mode) == 0o600 and 0 < before.st_size <= 2**31,
+                    and stat.S_IMODE(before.st_mode) == 0o600 and 0 < before.st_size <= file_limit,
                     "Source recovery file is unsafe or outside selected bounds.")
             with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC), "rb") as stream:
                 opened = os.fstat(stream.fileno())
@@ -2438,6 +2611,9 @@ def source_file_inventory(selected, candidate):
                  before.st_mtime_ns, before.st_ctime_ns), "Source recovery material changed.")
     for kind, path in selected.items():
         walk(path, kind, 0)
+    if expected_hashes is not None:
+        require({key: entry["sha256"] for key, entry in inventory.items() if "sha256" in entry}
+                == expected_hashes, "Canonical rollout backup files differ from the verified inventory.")
     return public_module.digest(inventory)
 
 
@@ -2452,12 +2628,30 @@ def isolated_source_material(paths, names, backup_id, candidate):
     return source_file_inventory(selected, candidate)
 
 
-def rollout_material(paths, names, candidate, projection=None):
-    data, control = (Path(paths[names[key]]) for key in ("data", "control"))
-    custody = source_file_inventory(
-        {"keys": data / "keys", "runtime": data / "runtime.lock", "control": control}, candidate)
+def rollout_verification_digest(snapshot, result, candidate, intent, backup, material, source, target, policy=None):
+    require(public_module.digest(source) == intent["sourceSchemaSha256"]
+            and public_module.digest(target) == intent["targetSchemaSha256"],
+            "Rollout verification schemas differ from the reviewed intent.")
     owner = (candidate["runtimeUid"], candidate["runtimeGid"])
-    columns, records = rollout_record_inventory(data / "project.sqlite", owner, projection)
+    backup_material = source_file_inventory({"backup": snapshot}, candidate, file_limit=(1 << 63) - 1)
+    verified = rollout_verify_result(snapshot, result, owner, source, target, policy)
+    require(source_file_inventory({"backup": snapshot}, candidate, file_limit=(1 << 63) - 1) == backup_material,
+            "Rollout backup changed during verification.")
+    return public_module.digest({"intent": intent, "backup": backup, "backupMaterial": backup_material,
+                                 "closedMaterial": material, "policy": policy, "result": verified})
+
+
+def rollout_custody(paths, names, candidate):
+    data, control = (Path(paths[names[key]]) for key in ("data", "control"))
+    return source_file_inventory(
+        {"keys": data / "keys", "runtime": data / "runtime.lock", "control": control}, candidate)
+
+
+def rollout_material(paths, names, candidate, projection=None, *, policy=None, phase=None):
+    custody = rollout_custody(paths, names, candidate)
+    owner = (candidate["runtimeUid"], candidate["runtimeGid"])
+    columns, records = rollout_record_inventory(
+        Path(paths[names["data"]]) / "project.sqlite", owner, projection, policy=policy, phase=phase)
     return columns, public_module.digest({"custody": custody, "records": records})
 
 
@@ -2503,6 +2697,8 @@ def rollout_prepare_host(store, candidate, spec, evidence, fd, name, *, verify_s
     resuming = observed["holdReasons"] == ["pending-operation"] and pending["action"] == "rollout"
     require(resuming or observed["phase"] in ("serving", "stopped"),
             "Rollout requires committed serving or stopped custody; reconcile HOLD first.")
+    require(not resuming or "rolloutRecovery" not in pending,
+            "A recovery successor was authorized for this held rollout; continue with rollout-recover-prepare.")
     public = observed.get("publicIngress")
     plan, names, paths, roots, tls, prior = protected_inputs(store, candidate, spec, observed)
     if public is not None:
@@ -2580,7 +2776,9 @@ def rollout_prepare_host(store, candidate, spec, evidence, fd, name, *, verify_s
         old_window, new_window = rollout_window_subject(
             fd, name, scope, release, prior.get("productionRecoveryReviewSha256"), successor_release, review)
     intent = {
-        "version": 1, "sequence": observed["sequence"], "predecessor": release,
+        "version": (pending["rolloutIntent"]["version"] if resuming
+                    else 2 if operation_kind == "migrate-schema" else 1),
+        "sequence": observed["sequence"], "predecessor": release,
         "successor": successor_release, "imageReference": successor["imageReference"],
         "capabilitySha256": public_module.digest(capability),
         "sourceSchemaSha256": public_module.digest(source),
@@ -2595,10 +2793,12 @@ def rollout_prepare_host(store, candidate, spec, evidence, fd, name, *, verify_s
     subject = {"scopeSha256": observed["scopeSha256"], "currentPhase": observed["committedPhase"], "rolloutIntent": intent,
                "backupWindow": evidence["backupWindow"], "operation": operation_kind,
                "sourceSchema": source, "targetSchema": capability["target"]}
+    if operation_kind == "migrate-schema" and capability["version"] == 2:
+        subject["recordPolicy"] = capability["migration"]["recordPolicy"]
     return subject, (successor_candidate, successor_spec, capability, observed, plan, names, paths, roots, tls, prior)
 
 
-def rollout_verify_backup(store, pending, candidate, spec, roots, paths, names, observed_auth):
+def rollout_verify_backup(store, pending, candidate, spec, roots, names, observed_auth):
     result = json.loads(app_job(candidate, spec, roots, names, "remote-backup", backup=True,
                                 store=store, pending=pending))
     backup_id = result.get("BackupId")
@@ -2609,20 +2809,154 @@ def rollout_verify_backup(store, pending, candidate, spec, roots, paths, names, 
             and result.get("EarliestExpiry") == observed_auth["earliestExpiry"]
             and result.get("KeyCount") == observed_auth["keyCount"],
             "Canonical pre-rollout backup does not match enrolled Auth observation.")
-    reference = {"backupId": backup_id, "backupInventorySha256": inventory}
-    rollout_backup_path(candidate, paths, names, reference, observed_auth["IdentitySha256"])
     close_completed_jobs(store, pending, candidate)
-    return reference
+    return {"backupId": backup_id, "backupInventorySha256": inventory}
 
 
 def rollout_backup_path(candidate, paths, names, reference, scope_identity):
     backup = Path(paths[names["backup"]]) / reference["backupId"]
     owner = {"uid": candidate["runtimeUid"], "gid": candidate["runtimeGid"]}
-    require(private_file(backup / "complete", limit=256, **owner).decode() ==
-            scope_identity + ":" + candidate["storeId"]
-            and digest_file(backup / "inventory.json", limit=65536, **owner) == reference["backupInventorySha256"],
+    marker = (scope_identity + ":" + candidate["storeId"]).encode()
+    inventory = private_file(backup / "inventory.json", limit=65536, **owner)
+    require(private_file(backup / "complete", limit=256, **owner) == marker
+            and hashlib.sha256(inventory).hexdigest() == reference["backupInventorySha256"],
             "Independent canonical backup completion or inventory is missing.")
+    record = json.loads(inventory)
+    files = record.get("files") if isinstance(record, dict) else None
+    required = {"project.sqlite", "keyring.proof", "runtime.lock", "administrator.lock", "enrollment-setup.json"}
+    require(isinstance(files, dict) and required <= set(files)
+            and any(key.startswith("keys/") for key in files)
+            and all((key in required or re.fullmatch(r"keys/[^/]+", key))
+                    and isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value)
+                    for key, value in files.items())
+            and record.get("schemaVersion") == 1 and record.get("backupId") == reference["backupId"]
+            and record.get("sourceScopeSha256") == scope_identity and record.get("storeId") == candidate["storeId"],
+            "Canonical rollout backup inventory has the wrong scope or file set.")
+    hashes = {f"backup/{key}": value for key, value in files.items()}
+    hashes["backup/inventory.json"] = reference["backupInventorySha256"]
+    hashes["backup/complete"] = hashlib.sha256(marker).hexdigest()
+    source_file_inventory({"backup": backup}, candidate, file_limit=(1 << 63) - 1, expected_hashes=hashes)
     return backup / "project.sqlite"
+
+
+def rollout_dispose_rehearsal(store, candidate, pending):
+    operation_id = pending["operationId"]
+    require(re.fullmatch(r"[0-9a-f]{32}", operation_id), "Exact rollout operation required for copy cleanup.")
+    directory = store.root / ("rehearsal-" + operation_id)
+    current = store.inspect()["pending"]
+    effects = current.get("effects", {})
+    cid = effects.get("jobRehearsalContainerId")
+    if cid is None:
+        unrecorded = unrecorded_rollout_rehearsal(store, candidate, current)
+        if unrecorded is not None:
+            docker_observe("container", "rm", unrecorded["Id"])
+    try:
+        info = directory.lstat()
+    except FileNotFoundError:
+        return
+    require(stat.S_ISDIR(info.st_mode) and not stat.S_ISLNK(info.st_mode)
+            and os.path.realpath(directory) == str(directory)
+            and (info.st_uid, info.st_gid) == (store.owner_uid, store.owner_gid)
+            and stat.S_IMODE(info.st_mode) == 0o700
+            and shutil.rmtree.avoids_symlink_attacks,
+            "Disposable rollout copy cannot be safely removed.")
+    present = set(docker_observe("container", "ls", "--all", "--quiet", "--no-trunc").splitlines())
+    if cid in present:
+        job = verified_effect_container(candidate, cid, effects["jobRehearsalConfigSha256"])
+        require(not job["State"]["Running"], "Running rehearsal cannot release its disposable copy.")
+        docker_observe("container", "rm", cid)
+    shutil.rmtree(directory)
+    os.fsync(store._directory_fd)
+
+
+def rollout_rehearsal(store, candidate, successor, pending, capability, snapshot, backup, material, source, target,
+                      *, policy=None):
+    operation_id = pending["operationId"]
+    current = store.inspect()["pending"]
+    completed = [step["name"] for step in current["rolloutSteps"]]
+    # A legacy (v1) held migration is replayed only while its recovery proof is open.
+    replay = current["rolloutIntent"]["version"] == 1
+    require(current["operationId"] == operation_id and completed[:2] == ["closed", "backup-verified"]
+            and (("migration-intent" in completed and "rolloutRecovery" in current
+                  and "verificationSha256" not in current["rolloutRecovery"]) if replay else len(completed) == 2),
+            "Rehearsal requires the exact stopped rollout and verified backup.")
+    intent, effects = current["rolloutIntent"], current.get("effects", {})
+    owner = (candidate["runtimeUid"], candidate["runtimeGid"])
+    directory = store.root / ("rehearsal-" + operation_id)
+    work = directory / "work"
+    copy = work / "project.sqlite"
+    if policy is None:
+        policy = capability["migration"].get("recordPolicy")
+    if "jobRehearsalContainerId" not in effects:
+        rollout_dispose_rehearsal(store, candidate, pending)
+        original_backup = source_file_inventory({"backup": snapshot}, candidate, file_limit=(1 << 63) - 1)
+        if policy is not None:
+            rollout_record_inventory(snapshot, owner, policy=policy, phase="before")
+        os.mkdir(directory, 0o700)
+        os.fsync(store._directory_fd)
+        os.mkdir(work, 0o700)
+        os.chown(work, *owner)
+        directory_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        try:
+            os.fsync(directory_fd)
+        finally:
+            os.close(directory_fd)
+        source_fd = os.open(snapshot, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        try:
+            dest_fd = os.open(copy, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+            try:
+                os.fchown(dest_fd, *owner)
+                with os.fdopen(os.dup(source_fd), "rb") as source_stream, \
+                        os.fdopen(os.dup(dest_fd), "wb") as target_stream:
+                    shutil.copyfileobj(source_stream, target_stream, length=1024 * 1024)
+                    target_stream.flush()
+                os.fsync(dest_fd)
+            finally:
+                os.close(dest_fd)
+        finally:
+            os.close(source_fd)
+        directory_fd = os.open(work, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        try:
+            os.fsync(directory_fd)
+        finally:
+            os.close(directory_fd)
+        require(source_file_inventory({"backup": snapshot}, candidate, file_limit=(1 << 63) - 1) == original_backup
+                and observe_stopped_rollout_schema(copy, owner) == source
+                and rollout_record_inventory(copy, owner) == rollout_record_inventory(snapshot, owner),
+                "Disposable copy differs from the verified backup.")
+        image_id = "sha256:" + successor["imageConfigIdSha256"]
+        image = inspect_one("image", intent["imageReference"])
+        require(rollout_schema_capability(image, intent["imageReference"], successor["imageConfigIdSha256"])
+                == capability and public_module.digest(capability) == intent["capabilitySha256"]
+                and not (set(image["Config"].get("Volumes") or {}) - {"/data"}),
+                "Rehearsal image differs from the reviewed immutable capability.")
+        retained_job(store, pending, successor, "jobRehearsal", [
+            "--pull", "never", "--network", "none", "--no-healthcheck",
+            "--user", f'{owner[0]}:{owner[1]}', "--cap-drop", "ALL",
+            "--security-opt", "no-new-privileges", "--read-only", "--tmpfs", "/tmp:rw,nosuid,nodev",
+            "--pids-limit", "128", "--memory", "1g",
+            "--mount", f'type=bind,source={work},target=/data',
+            "--entrypoint", capability["migration"]["entrypoint"],
+            image_id, source["sha256"], target["sha256"],
+        ], timeout=60)
+        current = store.inspect()["pending"]
+        effects = current["effects"]
+    cid = effects["jobRehearsalContainerId"]
+    present = set(docker_observe("container", "ls", "--all", "--quiet", "--no-trunc").splitlines())
+    if cid in present:
+        job = verified_effect_container(successor, cid, effects["jobRehearsalConfigSha256"])
+        require(not job["State"]["Running"] and job["State"]["Status"] == "exited"
+                and job["State"]["ExitCode"] == 0 and not job["State"]["OOMKilled"]
+                and not job["State"]["Error"], "Rehearsal migration did not complete cleanly.")
+    else:
+        require(effects.get("jobRehearsalClosed") == "yes", "Rehearsal job identity is missing.")
+    if effects.get("jobRehearsalClosed") != "yes":
+        store.record_effects(operation_id, {"jobRehearsalClosed": "yes"})
+    verified = rollout_verification_digest(snapshot, copy, candidate, intent, backup, material, source, target, policy)
+    if not replay:
+        store.record_rollout_step(operation_id, "rehearsal-verified", verified)
+        rollout_dispose_rehearsal(store, candidate, pending)
+    return verified
 
 
 def restore_rollout_predecessor(store, candidate, spec, subject, context, columns, material, fd, name):
@@ -2644,7 +2978,7 @@ def restore_rollout_predecessor(store, candidate, spec, subject, context, column
             or rollout_material(paths, names, candidate, columns)[1] != material):
         return False
     present = set(docker_observe("container", "ls", "--all", "--quiet", "--no-trunc").splitlines())
-    for prefix in ("app", "jobBackup", "jobMigrate"):
+    for prefix in ("app", "jobBackup", "jobRehearsal", "jobMigrate"):
         cid = effects.get(prefix + "ContainerId")
         if cid in present:
             require(not verified_effect_container(candidate, cid, effects[prefix + "ConfigSha256"])["State"]["Running"],
@@ -2715,41 +3049,45 @@ def protected_rollout_host(store, candidate, spec, evidence, *, apply=False):
                 verified_effect_container(candidate, cid, prior[prefix + "ConfigSha256"])
             pending = begin_runtime(store, "rollout", rollout_intent=intent)
         op_id = pending["operationId"]
+        record_policy = (capability["migration"].get("recordPolicy")
+                         if subject["operation"] == "migrate-schema" else None)
         try:
             if resuming:
                 if public is not None:
                     active_scope_link = scope_module.link_value(public_plan.scope, store.root.name, pending, public)
                     public = close_public_after_stop(store, caddy_id)
+                orphan = unrecorded_rollout_app(candidate, spec, pending, prior["networkId"])
+                if orphan is not None:
+                    docker_observe("container", "rm", orphan["Id"])
                 require("closed" in steps, "Initial stopped custody was not proven; use separate recovery.")
                 material = steps["closed"]
                 # A privately admitted successor may have written its own startup records.
                 admitted_before = "private-health" in steps
                 if intent["backupRequired"]:
-                    require("backup-verified" in steps and "rolloutBackupId" in effects
-                            and "rolloutBackupInventorySha256" in effects,
-                            "A canonical backup could not be reconstructed from the held rollout.")
-                    backup = {"backupId": effects["rolloutBackupId"],
-                              "backupInventorySha256": effects["rolloutBackupInventorySha256"]}
-                    require(public_module.digest(backup) == steps["backup-verified"],
-                            "Retained backup identity differs from the rollout journal.")
-                    snapshot = rollout_backup_path(candidate, paths, names, backup, prior["scopeIdentitySha256"])
-                    require(observe_stopped_rollout_schema(snapshot, owner) == subject["sourceSchema"],
-                            "Retained backup does not have the reviewed source schema.")
+                    backup, snapshot = held_rollout_backup(candidate, paths, names, effects, steps, prior,
+                                                           subject["sourceSchema"])
                     columns, source_records = rollout_record_inventory(snapshot, owner)
-                    require(admitted_before
-                            or rollout_record_inventory(database, owner, columns)[1] == source_records,
-                            "Retained backup records differ from the held working store.")
+                    if not admitted_before and not (intent["version"] == 2 and "migration-intent" in steps):
+                        require(rollout_record_inventory(database, owner, columns)[1] == source_records,
+                                "Retained backup records differ from the held working store.")
                     result.update(backup)
                 else:
                     columns, _ = rollout_material(paths, names, candidate)
                 if subject["operation"] == "migrate-schema":
+                    if intent["version"] == 2:
+                        if "rehearsal-verified" not in steps:
+                            steps["rehearsal-verified"] = rollout_rehearsal(
+                                store, candidate, successor, pending, capability, snapshot, backup,
+                                material, subject["sourceSchema"], subject["targetSchema"])
+                        else:
+                            rollout_dispose_rehearsal(store, successor, pending)
                     if "migration-intent" in steps:
                         require("jobMigrateContainerId" in effects
                                 and observe_stopped_rollout_schema(database, owner) == subject["targetSchema"],
                                 "An interrupted migration did not prove the exact committed schema; never rerun it.")
                     else:
                         rollout_offline_job(store, successor, pending, capability, names, paths,
-                                            predecessor_app=app_id)
+                                            predecessor_app=app_id, material=material)
             else:
                 admitted_before = False
                 if observed["phase"] == "serving":
@@ -2768,7 +3106,7 @@ def protected_rollout_host(store, candidate, spec, evidence, *, apply=False):
                 columns, material = rollout_material(paths, names, candidate)
                 store.record_rollout_step(op_id, "closed", material)
                 if intent["backupRequired"]:
-                    backup = rollout_verify_backup(store, pending, candidate, spec, roots, paths, names, source)
+                    backup = rollout_verify_backup(store, pending, candidate, spec, roots, names, source)
                     snapshot = rollout_backup_path(candidate, paths, names, backup, source["IdentitySha256"])
                     require(observe_stopped_rollout_schema(snapshot, owner) == subject["sourceSchema"]
                             and rollout_record_inventory(snapshot, owner, columns)[1] ==
@@ -2779,63 +3117,34 @@ def protected_rollout_host(store, candidate, spec, evidence, *, apply=False):
                     store.record_rollout_step(op_id, "backup-verified", public_module.digest(backup))
                     result.update(backup)
                 if subject["operation"] == "migrate-schema":
-                    rollout_offline_job(store, successor, pending, capability, names, paths, predecessor_app=app_id)
+                    if intent["version"] == 2:
+                        steps["rehearsal-verified"] = rollout_rehearsal(
+                            store, candidate, successor, pending, capability, snapshot, backup,
+                            material, subject["sourceSchema"], subject["targetSchema"])
+                    rollout_offline_job(store, successor, pending, capability, names, paths,
+                                        predecessor_app=app_id, material=material)
             require(observe_stopped_rollout_schema(database, owner) == subject["targetSchema"]
-                    and (admitted_before or rollout_material(paths, names, successor, columns)[1] == material),
+                    and (admitted_before or rollout_material(
+                        paths, names, successor, columns, policy=record_policy,
+                        phase="after" if record_policy is not None else None)[1] == material),
                     "Rollout changed protected SQLite records, keys, or control material.")
-            close_completed_jobs(store, pending, successor)
-            admitted = auth_observation(successor, successor_spec, roots, names, "enrolled")
-            require(admitted["IdentitySha256"] == prior["scopeIdentitySha256"],
-                    "Successor Auth observation changed the enrolled store identity.")
-            if "schema-verified" not in steps:
-                store.record_rollout_step(op_id, "schema-verified", intent["targetSchemaSha256"])
-            result.update(authPhase=admitted["phase"], accounts=str(admitted["accounts"]),
-                          keyCount=str(admitted["keyCount"]), earliestExpiry=admitted["earliestExpiry"])
-            if intent["recoveryReviewSha256"] is not None:
-                result["productionRecoveryReviewSha256"] = intent["recoveryReviewSha256"]
-            replacement = effects.get("appContainerId")
-            if app_id in docker_observe("container", "ls", "--all", "--quiet", "--no-trunc").splitlines():
-                require(not verified_effect_container(candidate, app_id, prior["appConfigSha256"])["State"]["Running"],
-                        "Predecessor must remain stopped during replacement.")
-                docker_observe("container", "rm", app_id)
-            assert_no_volume_writers(paths, allowed=() if replacement is None else (replacement,))
-            docker_observe("start", caddy_id)
-            if public is not None:
-                verify_started_proxy_closed(store, successor, plan, tls, caddy_id,
-                    prior["networkId"], prior["trustedProxyAddress"], prior["caddyConfigSha256"],
-                    prior["proxyConfigSha256"])
-            require(proxy_address(plan, caddy_id, prior["networkId"]) == prior["trustedProxyAddress"],
-                    "Private proxy peer changed; rollout remains held.")
-            if replacement is not None:
-                require(not verified_effect_container(successor, replacement, effects["appConfigSha256"])["State"]["Running"],
-                        "The retained successor must be stopped before reconciliation.")
-                docker_observe("start", replacement)
-                result["appContainerId"] = replacement
-            else:
-                result["appContainerId"] = start_application(
-                    store, pending, successor, successor_spec, plan, names, roots,
-                    prior["networkId"], prior["trustedProxyAddress"], "remote-serve")
-            private_health(successor, plan, tls)
-            observe_pair(successor, successor_spec, plan, names, paths, roots, tls, result,
-                         mode="remote-serve", app_running=True, proxy_running=True)
-            if "private-health" not in steps:
-                store.record_rollout_step(op_id, "private-health", public_module.digest(result["appContainerId"]))
-            if fd is not None:
-                scope = {"storeId": candidate["storeId"], "targetHostIdSha256": candidate["targetHostIdSha256"]}
-                _, _, window = observe_rollout_window(fd, name, scope, (0, 0))
-                if window != intent["successorWindowSha256"]:
-                    require("window-verified" not in steps, "Verified successor backup-window plan drifted.")
-                    window = refresh_rollout_window(fd, name, scope, (0, 0), intent["windowSha256"],
-                                                    intent["successor"], intent["recoveryReviewSha256"])
-                if "window-verified" not in steps:
-                    store.record_rollout_step(op_id, "window-verified", window)
-            return complete_runtime(store, successor, pending, roots, paths, result, names, public_update=public)
+            if intent["version"] == 2 and not admitted_before:
+                require(rollout_verification_digest(snapshot, database, candidate, intent, backup, material,
+                        subject["sourceSchema"], subject["targetSchema"], record_policy)
+                        == steps["rehearsal-verified"],
+                        "Live migration differs from its independently verified rehearsal.")
+            return admit_rollout_successor(
+                store, pending, candidate, successor, successor_spec, plan, names, paths, roots, tls, prior,
+                fd, name, result, public, release=intent["successor"], review=intent["recoveryReviewSha256"],
+                window_before=intent["windowSha256"], window_after=intent["successorWindowSha256"])
         except (RuntimeError, DeploymentKitError, OSError, ValueError, sqlite3.Error, subprocess.TimeoutExpired):
             held = store.inspect()
             if held["pending"] is None or held["pending"]["operationId"] != op_id:
                 raise
             stop_held_runtime(store, candidate, spec, held, operation_id=op_id)
             try:
+                if intent["version"] == 2:
+                    rollout_dispose_rehearsal(store, successor, pending)
                 restored = columns is not None and restore_rollout_predecessor(
                     store, candidate, spec, subject, context, columns, material, fd, name)
             except (RuntimeError, DeploymentKitError, OSError, ValueError, sqlite3.Error, subprocess.TimeoutExpired):
@@ -2846,6 +3155,263 @@ def protected_rollout_host(store, candidate, spec, evidence, *, apply=False):
             if restored:
                 raise RuntimeError("Rollout failed before successor admission; the proven-compatible "
                                    "predecessor was restored with public traffic closed.")
+            raise
+
+
+def admit_rollout_successor(store, pending, candidate, successor, successor_spec, plan, names, paths, roots,
+                            tls, prior, fd, name, result, public, *, release, review, window_before,
+                            window_after, proven_commit=False):
+    # The caller holds the lifecycle lock and has proven the stopped store.
+    op_id = pending["operationId"]
+    current = store.inspect()["pending"]
+    steps = {step["name"] for step in current["rolloutSteps"]}
+    effects = current.get("effects", {})
+    app_id, caddy_id = prior["appContainerId"], prior["caddyContainerId"]
+    close_completed_jobs(store, pending, successor, proven_commit=proven_commit)
+    admitted = auth_observation(successor, successor_spec, roots, names, "enrolled")
+    require(admitted["IdentitySha256"] == prior["scopeIdentitySha256"],
+            "Successor Auth observation changed the enrolled store identity.")
+    if "schema-verified" not in steps:
+        store.record_rollout_step(op_id, "schema-verified", current["rolloutIntent"]["targetSchemaSha256"])
+    result.update(authPhase=admitted["phase"], accounts=str(admitted["accounts"]),
+                  keyCount=str(admitted["keyCount"]), earliestExpiry=admitted["earliestExpiry"])
+    if review is not None:
+        result["productionRecoveryReviewSha256"] = review
+    replacement = effects.get("appContainerId")
+    if app_id in docker_observe("container", "ls", "--all", "--quiet", "--no-trunc").splitlines():
+        require(not verified_effect_container(candidate, app_id, prior["appConfigSha256"])["State"]["Running"],
+                "Predecessor must remain stopped during replacement.")
+        docker_observe("container", "rm", app_id)
+    assert_no_volume_writers(paths, allowed=() if replacement is None else (replacement,))
+    docker_observe("start", caddy_id)
+    if public is not None:
+        verify_started_proxy_closed(store, successor, plan, tls, caddy_id,
+            prior["networkId"], prior["trustedProxyAddress"], prior["caddyConfigSha256"],
+            prior["proxyConfigSha256"])
+    require(proxy_address(plan, caddy_id, prior["networkId"]) == prior["trustedProxyAddress"],
+            "Private proxy peer changed; rollout remains held.")
+    if replacement is not None:
+        require(not verified_effect_container(successor, replacement, effects["appConfigSha256"])["State"]["Running"],
+                "The retained successor must be stopped before reconciliation.")
+        docker_observe("start", replacement)
+        result["appContainerId"] = replacement
+    else:
+        result["appContainerId"] = start_application(
+            store, pending, successor, successor_spec, plan, names, roots,
+            prior["networkId"], prior["trustedProxyAddress"], "remote-serve")
+    private_health(successor, plan, tls)
+    observe_pair(successor, successor_spec, plan, names, paths, roots, tls, result,
+                 mode="remote-serve", app_running=True, proxy_running=True)
+    if "private-health" not in steps:
+        store.record_rollout_step(op_id, "private-health", public_module.digest(result["appContainerId"]))
+    if fd is not None:
+        scope = {"storeId": candidate["storeId"], "targetHostIdSha256": candidate["targetHostIdSha256"]}
+        _, _, window = observe_rollout_window(fd, name, scope, (0, 0))
+        if window != window_after:
+            require("window-verified" not in steps, "Verified successor backup-window plan drifted.")
+            window = refresh_rollout_window(fd, name, scope, (0, 0), window_before, release, review)
+        if "window-verified" not in steps:
+            store.record_rollout_step(op_id, "window-verified", window)
+    return complete_runtime(store, successor, pending, roots, paths, result, names, public_update=public)
+
+
+def held_rollout_backup(candidate, paths, names, effects, steps, prior, source):
+    require("backup-verified" in steps and "rolloutBackupId" in effects
+            and "rolloutBackupInventorySha256" in effects,
+            "A canonical backup could not be reconstructed from the held rollout.")
+    backup = {"backupId": effects["rolloutBackupId"],
+              "backupInventorySha256": effects["rolloutBackupInventorySha256"]}
+    require(public_module.digest(backup) == steps["backup-verified"],
+            "Retained backup identity differs from the rollout journal.")
+    snapshot = rollout_backup_path(candidate, paths, names, backup, prior["scopeIdentitySha256"])
+    require(observe_stopped_rollout_schema(snapshot, (candidate["runtimeUid"], candidate["runtimeGid"])) == source,
+            "Retained backup does not have the reviewed source schema.")
+    return backup, snapshot
+
+
+def rollout_recovery_subject(store, candidate, spec, evidence, fd, name, *, verify_successor):
+    # Read-only. Everything a recovery apply relies on is re-proven here.
+    observed = store.inspect()
+    pending = observed.get("pending")
+    require(observed["holdReasons"] == ["pending-operation"] and pending["action"] == "rollout"
+            and pending["operationId"] == request["operationId"],
+            "Recovery requires the exact held rollout operation.")
+    intent, effects = pending["rolloutIntent"], pending.get("effects", {})
+    steps = {step["name"]: step["sha256"] for step in pending["rolloutSteps"]}
+    recovery = pending.get("rolloutRecovery")
+    admitted = "private-health" in steps
+    require("migration-intent" in steps and "jobMigrateContainerId" in effects,
+            "Only a held rollout with a launched live migration needs recovery; resume it with rollout.")
+    require(not admitted or recovery is not None,
+            "This successor was already privately admitted; resume it with rollout.")
+    public = observed.get("publicIngress")
+    plan, names, paths, roots, tls, prior = protected_inputs(store, candidate, spec, observed)
+    if public is not None:
+        verify_held_locks()
+        link = scope_module.link_value(public_plan.scope, store.root.name, pending, public)
+        scope_module.verify_link(public_plan.scope, public_route_root(), link, owner_root=store.owner_root)
+    held = held_runtime(store, candidate, spec, observed)
+    require(not any(item["running"] for item in held["containers"]),
+            "Stop-only reconciliation must prove all rollout writers are closed before recovery.")
+    require(effects["jobMigrateContainerId"] in
+            docker_observe("container", "ls", "--all", "--quiet", "--no-trunc").splitlines()
+            or effects.get("jobMigrateClosed") == "yes",
+            "The original migration job identity is missing.")
+
+    original = rollout_schema_capability(inspect_one("image", intent["imageReference"]), intent["imageReference"],
+                                         intent["successor"]["imageConfigIdSha256"])
+    require(public_module.digest(original) == intent["capabilitySha256"] and original["migration"] is not None,
+            "The original migration image differs from the reviewed capability.")
+    source, target = original["migration"]["source"], original["target"]
+    require(public_module.digest(source) == intent["sourceSchemaSha256"]
+            and public_module.digest(target) == intent["targetSchemaSha256"],
+            "The original migration schemas differ from the held rollout.")
+    backup, snapshot = held_rollout_backup(candidate, paths, names, effects, steps, prior, source)
+
+    declared = evidence["recordPolicy"]
+    if intent["version"] == 1 and original["version"] == 1:
+        if declared is not None:
+            state_module.validate_rollout_record_policy(declared)
+        policy = declared
+    else:
+        require(declared is None, "The migration image already fixes its record policy; do not supply another.")
+        policy = original["migration"].get("recordPolicy")
+
+    successor = evidence["successor"]
+    capability = successor["schemaCapability"]
+    state_module.validate_rollout_schema(capability)
+    require(capability["target"] == target, "A recovery successor must preserve the committed schema exactly.")
+    release = {key: candidate[key] for key in ("specSha256", "imageConfigIdSha256")}
+    successor_spec = {**spec, "imageReference": successor["imageReference"]}
+    successor_release = {"specSha256": public_module.digest(successor_spec),
+                         "imageConfigIdSha256": successor["imageConfigIdSha256"]}
+    successor_candidate = {**candidate, **successor_release}
+    require(all(release[key] != successor_release[key] for key in release),
+            "A recovery successor must differ from the predecessor.")
+    review = None
+    if request["production"]:
+        review = state_module.validate_production_recovery_review(
+            successor["productionRecoveryReview"], successor_candidate, successor_spec)
+    if verify_successor:
+        image = inspect_one("image", successor["imageReference"])
+        require(rollout_schema_capability(image, successor["imageReference"],
+                                          successor["imageConfigIdSha256"]) == capability,
+                "Recovery successor image capability differs from the reviewed workstation image.")
+        runtime_plan(successor_candidate, successor_spec)
+
+    owner = (candidate["runtimeUid"], candidate["runtimeGid"])
+    database = Path(paths[names["data"]]) / "project.sqlite"
+    committed_schema = observe_stopped_rollout_schema(database, owner)
+    require(committed_schema == target,
+            "The working store is not at the committed target schema; recovery cannot proceed.")
+    columns, _ = rollout_record_inventory(snapshot, owner)
+    if admitted:
+        verification = recovery["verificationSha256"]
+    else:
+        require(rollout_material(paths, names, candidate, columns, policy=policy,
+                                 phase="after" if policy is not None else None)[1] == steps["closed"],
+                "Live records, keys or control material differ from the pre-migration state beyond the "
+                "reviewed record policy.")
+        verification = rollout_verification_digest(snapshot, database, candidate, intent, backup, steps["closed"],
+                                                   source, target, policy)
+        require(intent["version"] != 2 or verification == steps.get("rehearsal-verified"),
+                "Live migration differs from its independently verified rehearsal.")
+
+    scope = {"storeId": candidate["storeId"], "targetHostIdSha256": candidate["targetHostIdSha256"]}
+    window_path = None if fd is None else public_module.digest(evidence["backupWindow"])
+    require(window_path == intent["windowPathSha256"], "Recovery must use the rollout's original backup-window plan.")
+    if admitted:
+        window_before, window_after = recovery["windowSha256"], recovery["successorWindowSha256"]
+        require(fd is None or observe_rollout_window(fd, name, scope, (0, 0))[2] in (window_before, window_after),
+                "The backup window drifted from the admitted recovery.")
+    else:
+        window_before, window_after = rollout_window_subject(
+            fd, name, scope, release, prior.get("productionRecoveryReviewSha256"), successor_release, review)
+    identity = {
+        "imageReference": successor["imageReference"], "successor": successor_release,
+        "capabilitySha256": public_module.digest(capability),
+        "recordPolicySha256": None if policy is None else public_module.digest(policy),
+        "recoveryReviewSha256": review, "windowSha256": window_before, "successorWindowSha256": window_after,
+        "custodySha256": rollout_custody(paths, names, candidate),
+    }
+    # A successor may write records after admission, but never keys, fences or control files.
+    require(not admitted or identity["custodySha256"] == recovery["custodySha256"],
+            "Keys, fences or control files changed after private admission.")
+    proven = recovery is not None and "verificationSha256" in recovery
+    reuse = proven and all(recovery[key] == value for key, value in identity.items())
+    require(reuse or not admitted, "Only the privately admitted recovery successor may continue.")
+    require(not reuse or recovery["verificationSha256"] == verification,
+            "The committed store differs from the recorded recovery proof.")
+    subject = {
+        "operation": "recover-committed-migration", "scopeSha256": observed["scopeSha256"],
+        "heldOperationId": pending["operationId"], "rolloutIntent": intent,
+        "completedSteps": [step["name"] for step in pending["rolloutSteps"]], "backup": backup,
+        "backupWindow": evidence["backupWindow"], "sourceSchema": source, "targetSchema": target,
+        "recordPolicy": policy, "recovery": identity, "priorRecovery": recovery,
+        "liveMaterialSha256": rollout_material(paths, names, candidate)[1],
+        "originalMigrationReplayRequired": intent["version"] == 1 and not reuse,
+    }
+    context = (successor_candidate, successor_spec, original, observed, plan, names, paths, roots, tls, prior,
+               snapshot, backup, verification, reuse)
+    return subject, context
+
+
+def rollout_recovery_host(store, candidate, spec, evidence, *, apply=False):
+    global active_scope_link
+    with rollout_window_directory(evidence["backupWindow"]) as (fd, name):
+        subject, context = rollout_recovery_subject(store, candidate, spec, evidence, fd, name,
+                                                    verify_successor=apply)
+        expected = public_module.digest(subject)
+        if not apply:
+            return {**subject, "expectedState": expected}
+        require(expected == evidence["expectedState"], "Reviewed recovery subject changed; prepare again.")
+        (successor, successor_spec, original, observed, plan, names, paths, roots, tls, prior,
+         snapshot, backup, verification, reuse) = context
+        intent, identity = subject["rolloutIntent"], subject["recovery"]
+        pending = observed["pending"]
+        op_id = pending["operationId"]
+        effects = pending.get("effects", {})
+        material = next(step["sha256"] for step in pending["rolloutSteps"] if step["name"] == "closed")
+        original_successor = {**candidate, **intent["successor"]}
+        result = {key: value for key, value in prior.items()
+                  if key not in ("backupId", "backupInventorySha256", "productionRecoveryReviewSha256")}
+        result.update(backup)
+        public = observed.get("publicIngress")
+        try:
+            if public is not None:
+                active_scope_link = scope_module.link_value(public_plan.scope, store.root.name, pending, public)
+                public = close_public_after_stop(store, prior["caddyContainerId"])
+            rollout_dispose_rehearsal(store, original_successor, pending)
+            orphan = unrecorded_rollout_app(candidate, spec, pending, prior["networkId"])
+            if orphan is not None:
+                docker_observe("container", "rm", orphan["Id"])
+            if not reuse:
+                replaced_app = effects.get("appContainerId")
+                if replaced_app in docker_observe("container", "ls", "--all", "--quiet", "--no-trunc").splitlines():
+                    require(not verified_effect_container(candidate, replaced_app,
+                                                          effects["appConfigSha256"])["State"]["Running"],
+                            "The replaced successor must be stopped before recovery.")
+                    docker_observe("container", "rm", replaced_app)
+                store.begin_rollout_recovery(op_id, identity)
+                if intent["version"] == 1:
+                    require(rollout_rehearsal(store, candidate, original_successor, pending, original, snapshot,
+                                              backup, material, subject["sourceSchema"], subject["targetSchema"],
+                                              policy=subject["recordPolicy"]) == verification,
+                            "The committed live store differs from the isolated replay of the original migration.")
+                store.record_rollout_recovery_verified(op_id, verification)
+                rollout_dispose_rehearsal(store, original_successor, pending)
+            return admit_rollout_successor(
+                store, pending, candidate, successor, successor_spec, plan, names, paths, roots, tls, prior,
+                fd, name, result, public, release=identity["successor"],
+                review=identity["recoveryReviewSha256"], window_before=identity["windowSha256"],
+                window_after=identity["successorWindowSha256"], proven_commit=True)
+        except (RuntimeError, DeploymentKitError, OSError, ValueError, sqlite3.Error, subprocess.TimeoutExpired):
+            # A committed migration never restores the predecessor or the backup.
+            held = store.inspect()
+            if held["pending"] is None or held["pending"]["operationId"] != op_id:
+                raise
+            stop_held_runtime(store, candidate, spec, held, operation_id=op_id)
+            rollout_dispose_rehearsal(store, original_successor, pending)
             raise
 
 
@@ -4738,7 +5304,7 @@ try:
         else:
             recovery_review_sha = state_module.production_recovery_admission(
                 operation, request["production"], request.get("evidence") or {}, candidate)
-        if public_plan is not None and operation not in ("observe", "select", "recover-stop", "public-reconcile", "public-rollback", "public-abort-preview", "public-abort-apply", "public-reconcile-link", "public-cleanup-link", "connector-reconcile-plan", "connector-cleanup-link", "connector-recover-stop", "rollout-prepare", "rollout"):
+        if public_plan is not None and operation not in ("observe", "select", "recover-stop", "public-reconcile", "public-rollback", "public-abort-preview", "public-abort-apply", "public-reconcile-link", "public-cleanup-link", "connector-reconcile-plan", "connector-cleanup-link", "connector-recover-stop", "rollout-prepare", "rollout", "rollout-recover-prepare", "rollout-recover"):
             scope_module.guard_scope(public_plan.scope, public_route_root(), owner_root=store.owner_root)
         if operation == "reserve":
             result = store.reserve()
@@ -4750,6 +5316,9 @@ try:
         elif operation in ("rollout-prepare", "rollout"):
             result = protected_rollout_host(store, candidate, request["evidence"]["preparation"],
                                             request["evidence"], apply=operation == "rollout")
+        elif operation in ("rollout-recover-prepare", "rollout-recover"):
+            result = rollout_recovery_host(store, candidate, request["evidence"]["preparation"],
+                                           request["evidence"], apply=operation == "rollout-recover")
         elif operation == "boot-reconcile":
             result = boot_reconcile(store, candidate, request["evidence"]["preparation"],
                                     recovery_review_sha)
@@ -4927,13 +5496,8 @@ class RemoteAuthHostDriver:
             return self._run(action, evidence=evidence, operation_id=operation_id,
                              **({"authorization": authorization} if self.production else {}))
 
-    def rollout_prepare(self, preparation: RemoteAuthPreparation, publication: dict[str, Any], *,
-                        successor_review: dict[str, Any] | None, backup: bool, backup_window: str | None,
-                        api_token: str = "", preplan_freeze: str = "") -> tuple[dict, dict, dict | None]:
-        from .cloudflare_ingress import (
-            cloudflare_api, cloudflare_ingress_status, protected_provider_intent,
-            protected_provider_freeze_acknowledgement, review_protected_provider_plan,
-        )
+    def _rollout_successor(self, preparation: RemoteAuthPreparation, publication: dict[str, Any],
+                           successor_review: dict[str, Any] | None) -> dict[str, Any]:
         from .image_transfer import inspect_local_registry_image
         from .remote_auth_state import rollout_schema_capability
 
@@ -4945,11 +5509,21 @@ class RemoteAuthHostDriver:
         image, image_id = publication["registryImage"], publication["recordedLocalImageId"]
         inspected = inspect_local_registry_image(image)
         capability = rollout_schema_capability(inspected, image, image_id.removeprefix("sha256:"))
-        inputs = {"preparation": preparation.as_payload(), "successor": {
-            "imageReference": image, "imageConfigIdSha256": image_id.removeprefix("sha256:"),
-            "productionRecoveryReview": successor_review, "schemaCapability": capability,
-            "migrationMountsSupported": not (set(inspected["Config"].get("Volumes") or {}) - {"/data"}),
-        }, "backup": backup, "backupWindow": backup_window}
+        return {"imageReference": image, "imageConfigIdSha256": image_id.removeprefix("sha256:"),
+                "productionRecoveryReview": successor_review, "schemaCapability": capability,
+                "migrationMountsSupported": not (set(inspected["Config"].get("Volumes") or {}) - {"/data"})}
+
+    def rollout_prepare(self, preparation: RemoteAuthPreparation, publication: dict[str, Any], *,
+                        successor_review: dict[str, Any] | None, backup: bool, backup_window: str | None,
+                        api_token: str = "", preplan_freeze: str = "") -> tuple[dict, dict, dict | None]:
+        from .cloudflare_ingress import (
+            cloudflare_api, cloudflare_ingress_status, protected_provider_intent,
+            protected_provider_freeze_acknowledgement, review_protected_provider_plan,
+        )
+
+        inputs = {"preparation": preparation.as_payload(),
+                  "successor": self._rollout_successor(preparation, publication, successor_review),
+                  "backup": backup, "backupWindow": backup_window}
         reviewed = None
         current = self.inspect()
         route = preparation.public_ingress
@@ -5057,6 +5631,69 @@ class RemoteAuthHostDriver:
             response["publicExposure"] = "open"
         return response
 
+    def rollout_recover_prepare(self, preparation: RemoteAuthPreparation, publication: dict[str, Any], *,
+                                operation_id: str, successor_review: dict[str, Any] | None,
+                                backup_window: str | None, record_policy: dict[str, Any] | None = None,
+                                ) -> tuple[dict, dict]:
+        inputs = {"preparation": preparation.as_payload(),
+                  "successor": self._rollout_successor(preparation, publication, successor_review),
+                  "recordPolicy": record_policy, "backupWindow": backup_window}
+        return self._run("rollout-recover-prepare", evidence=inputs, operation_id=operation_id), inputs
+
+    def rollout_recover_apply(self, host_plan: dict[str, Any], inputs: dict[str, Any], *,
+                              write_authorization: str, authorization: str,
+                              on_commit: Callable[[dict[str, str]], None] | None = None) -> dict[str, Any]:
+        from .image_transfer import transfer_image
+
+        self._require_app_authority(authorization)
+        if write_authorization != ("[PRODUCTION WRITE]" if self.production else "[APP DEPLOY WRITE]"):
+            raise DeploymentKitError("The exact reviewed rollout write authority is required.")
+        successor = inputs["successor"]
+        operation_id = host_plan["heldOperationId"]
+        release = host_plan["recovery"]["successor"]
+        successor_candidate = RemoteAuthCandidate.from_payload({**self.candidate.as_payload(), **release})
+        driver = RemoteAuthHostDriver(self.target_name, successor_candidate, non_production=self.non_production,
+            production=self.production, production_recovery_review=successor["productionRecoveryReview"])
+
+        def committed(state: dict) -> bool:
+            last = state.get("lastResult") or {}
+            return (state.get("phase") == "serving" and last.get("action") == "rollout"
+                    and last.get("operationId") == operation_id
+                    and (last.get("rolloutRecovery") or {}).get("successor") == release)
+
+        with tunnel.session_lock(self._forward_scope()) as directory:
+            self._require_forward_closed(directory, "Close the exact private Auth forward before recovery.")
+            if self._run("rollout-recover-prepare", evidence=inputs, operation_id=operation_id) != host_plan:
+                raise DeploymentKitError("The exact reviewed recovery plan changed before image transfer.")
+            transferred = transfer_image(self.target_name, successor["imageReference"])
+            if (transferred.get("registryDigest") != successor["imageReference"]
+                    or transferred.get("remoteImageId") != "sha256:" + successor["imageConfigIdSha256"]):
+                raise DeploymentKitError("Transferred image differs from the reviewed release.")
+            try:
+                result = self._run("rollout-recover", operation_id=operation_id,
+                                   evidence={**inputs, "expectedState": host_plan["expectedState"],
+                                             "writeAuthorization": write_authorization},
+                                   authorization=authorization if self.production else "")
+            except DeploymentKitError as error:
+                try:
+                    result = driver.inspect()
+                except DeploymentKitError:
+                    raise error from None
+                if not committed(result):
+                    raise error from None
+            if not committed(result):
+                raise DeploymentKitError("The host did not return the exact recovered rollout.")
+            if on_commit is not None:
+                try:
+                    on_commit(release)
+                except (DeploymentKitError, OSError, ValueError) as error:
+                    raise DeploymentKitError(
+                        f"Recovery successor committed on the host; operator plan update failed for rollout "
+                        f"{operation_id}. Set the plan's preparation.imageReference to "
+                        f"{successor['imageReference']} and its candidate release to "
+                        f"{json.dumps(release, sort_keys=True)}.") from error
+        return {"phase": "serving", "release": release, "operationId": operation_id,
+                "publicExposure": (result.get("publicIngress") or {}).get("exposure", "not-configured")}
 
     def isolated_recovery_plan(self, preparation, selection):
         preparation.validate_candidate(self.candidate)
@@ -5844,7 +6481,7 @@ class RemoteAuthHostDriver:
                 input=program.encode("utf-8"),
                 capture_output=True,
                 check=False,
-                timeout=300 if operation == "rollout" else 120,
+                timeout=300 if operation in ("rollout", "rollout-recover") else 120,
             )
         except subprocess.TimeoutExpired as exc:
             raise DeploymentKitError(
@@ -5860,6 +6497,9 @@ class RemoteAuthHostDriver:
             detail = (f"SSH exit {completed.returncode}; inspect protected journal"
                       if operation in {"prepare", "enroll", "arm", "select", "rollout", *ISOLATED_RECOVERY_ACTIONS}
                       else stderr.strip() or f"SSH exit {completed.returncode}")
+            if operation in ROLLOUT_RECOVERY_ACTIONS and stderr.strip():
+                # Recovery input holds no secrets; surface only the refusal, never the traceback.
+                detail = stderr.strip().splitlines()[-1]
             raise DeploymentKitError(f"Remote Auth {operation} failed: {detail}")
         try:
             result = json.loads(stdout)
@@ -5931,7 +6571,8 @@ def _rollout_main(argv: list[str]) -> int:
     from .remote_auth_public import digest
 
     parser = argparse.ArgumentParser(prog="project-forge-deploy remote-auth")
-    parser.add_argument("action", choices=("rollout-status", "rollout-prepare", "rollout"))
+    parser.add_argument("action", choices=("rollout-status", "rollout-prepare", "rollout",
+                                           *ROLLOUT_RECOVERY_ACTIONS))
     parser.add_argument("--plan", type=Path, required=True)
     parser.add_argument("--owner-repo", required=True)
     parser.add_argument("--environment", required=True)
@@ -5944,6 +6585,9 @@ def _rollout_main(argv: list[str]) -> int:
     window.add_argument("--no-backup-window", action="store_true")
     parser.add_argument("--without-backup", action="store_true")
     parser.add_argument("--freeze", default="")
+    parser.add_argument("--operation-id", help="Exact held rollout operation ID to recover")
+    parser.add_argument("--record-policy", type=Path,
+                        help="Private reviewed record declaration, only for a legacy held migration")
     parser.add_argument("--expected-state")
     parser.add_argument("--write-authorize", default="")
     parser.add_argument("--authorize", default="")
@@ -5962,10 +6606,15 @@ def _rollout_main(argv: list[str]) -> int:
         spec.validate_candidate(candidate)
         driver = RemoteAuthHostDriver(plan["target"], candidate,
                                       production=args.production, non_production=not args.production)
-        applying = args.action == "rollout"
+        applying = args.action in ("rollout", "rollout-recover")
+        recovering = args.action in ROLLOUT_RECOVERY_ACTIONS
         if applying != bool(args.expected_state) or (not applying and any(
                 (args.write_authorize, args.authorize, args.route_authorize))):
             raise DeploymentKitError("Only apply accepts exact reviewed state and mutation authority.")
+        if recovering != bool(args.operation_id) or (args.record_policy is not None and not recovering) or (
+                recovering and (args.without_backup or args.freeze or args.route_authorize)):
+            raise DeploymentKitError("Supply the held operation and record policy only to recover a held rollout; "
+                                     "recovery keeps public traffic closed.")
         if args.action == "rollout-status":
             if any((args.publication_run_id, args.source_commit, args.successor_review,
                     args.backup_window, args.no_backup_window, args.without_backup, args.freeze)):
@@ -5974,6 +6623,10 @@ def _rollout_main(argv: list[str]) -> int:
             result = {"phase": status["phase"], "holdReasons": status["holdReasons"],
                       "release": {key: status[key] for key in ("imageConfigIdSha256", "specSha256")},
                       "publicExposure": (status.get("publicIngress") or {}).get("exposure", "not-configured")}
+            pending = status.get("pending")
+            if pending and pending.get("action") == "rollout":
+                result.update(operationId=pending["operationId"],
+                              completedSteps=[step["name"] for step in pending["rolloutSteps"]])
         else:
             if (not isinstance(args.publication_run_id, int) or args.publication_run_id <= 0
                     or not isinstance(args.source_commit, str) or not re.fullmatch(r"[0-9a-f]{40}", args.source_commit)
@@ -5983,11 +6636,17 @@ def _rollout_main(argv: list[str]) -> int:
             receipt = publication_status(args.owner_repo, args.publication_run_id)
             if receipt["sourceCommit"] != args.source_commit:
                 raise DeploymentKitError("Publication receipt does not identify the exact checked-out Project commit.")
+            successor_review = _read_private_json(args.successor_review) if args.successor_review else None
             token = os.environ.get(CLOUDFLARE_API_TOKEN_ENV, "")
-            host_plan, inputs, reviewed = driver.rollout_prepare(
-                spec, receipt, successor_review=_read_private_json(args.successor_review) if args.successor_review else None,
-                backup=not args.without_backup, backup_window=args.backup_window, api_token=token,
-                preplan_freeze=args.freeze)
+            if recovering:
+                host_plan, inputs = driver.rollout_recover_prepare(
+                    spec, receipt, operation_id=args.operation_id, successor_review=successor_review,
+                    backup_window=args.backup_window, record_policy=(
+                        None if args.record_policy is None else _read_private_json(args.record_policy, maximum=65536)))
+            else:
+                host_plan, inputs, reviewed = driver.rollout_prepare(
+                    spec, receipt, successor_review=successor_review, backup=not args.without_backup,
+                    backup_window=args.backup_window, api_token=token, preplan_freeze=args.freeze)
             expected = digest({"hostPlan": host_plan, "publication": receipt})
             if applying:
                 if args.expected_state != expected:
@@ -6000,9 +6659,14 @@ def _rollout_main(argv: list[str]) -> int:
                         "preparation": {**plan["preparation"], "imageReference": receipt["registryImage"]},
                     })
 
-                result = driver.rollout_apply(spec, host_plan, inputs, reviewed, write_authorization=args.write_authorize,
-                                             authorization=args.authorize, route_authorization=args.route_authorize,
-                                             api_token=token, on_commit=advance_plan)
+                if recovering:
+                    result = driver.rollout_recover_apply(
+                        host_plan, inputs, write_authorization=args.write_authorize,
+                        authorization=args.authorize, on_commit=advance_plan)
+                else:
+                    result = driver.rollout_apply(spec, host_plan, inputs, reviewed, write_authorization=args.write_authorize,
+                                                 authorization=args.authorize, route_authorization=args.route_authorize,
+                                                 api_token=token, on_commit=advance_plan)
             else:
                 result = {**host_plan, "expectedState": expected, "publicationRunId": args.publication_run_id,
                           "sourceCommit": args.source_commit, "production": args.production}
@@ -6015,7 +6679,7 @@ def _rollout_main(argv: list[str]) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
-    if argv and argv[0] in ("rollout-status", "rollout-prepare", "rollout"):
+    if argv and argv[0] in ("rollout-status", "rollout-prepare", "rollout", *ROLLOUT_RECOVERY_ACTIONS):
         return _rollout_main(argv)
     parser = argparse.ArgumentParser(prog="project-forge-deploy remote-auth",
         description="Protected remote Auth lifecycle with explicit Production classification and authority.")

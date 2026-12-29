@@ -26,6 +26,37 @@ The adapter accepts explicit non-secret `--maintenance-env NAME=value` inputs re
 
 For a Production-class environment with a custom name, add `--production` to mutating SQLite commands. The literal environment name `production` remains Production-class automatically.
 
+## Offline schema fingerprint
+
+Check the installed Deployment Kit launcher before using this capability:
+
+```text
+project-forge-deploy sqlite schema-fingerprint --help
+project-forge-deploy sqlite schema-fingerprint --backup-copy <path>
+```
+
+Use only an already verified, complete, standalone backup copy on local
+POSIX storage. Keep it offline and quiescent throughout inspection. Use a
+caller-owned private directory (for example mode `0700`) and a caller-owned
+regular file (for example mode `0600`) with one link. Use a symlink-free path
+with no `..` segments and no WAL, journal, or SHM companion, even an empty one.
+Do not point this command at a live store.
+
+Success writes one JSON object with exactly `version` (SQLite `user_version`)
+and `sha256` (the canonical rollout schema SHA-256). The command opens SQLite
+immutable and read-only; it does not contact a target, recover a journal, or
+write the database or sidecars. Refusal exits nonzero with empty stdout and a
+fixed diagnostic. Refusals include unsafe paths or permissions, sidecars,
+observed changes, incomplete or invalid databases, and inspection bounds:
+1 GiB per copy, a 10-second SQLite inspection budget, and a nonempty schema
+with at most 4,096 entries and 1 MiB of encoded row bytes.
+
+The result identifies only the starting schema. It says nothing about the
+target schema, row preservation, backup authenticity, or restore readiness.
+Keep application schema versions separate from SQLite `user_version`. Release
+availability is tracked in Source #205; adoption in existing Projects is
+tracked in Source #201.
+
 ## Standalone migration and rollback-check preview and image source
 
 For `sqlite migrate` (including `--first-install`) and `sqlite rollback-check`,
