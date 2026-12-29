@@ -1,7 +1,7 @@
 {
   "schemaVersion": 2,
   "package": "@mriekki/project-forge",
-  "version": "4.49.0",
+  "version": "4.50.0",
   "defaultProfile": "greenfield-project",
   "profiles": {
     "greenfield-project": {
@@ -67,7 +67,7 @@
   },
   "components": {
     "core": {
-      "revision": "aa429bf5244684f1a3a583d4e73672640ee7c208",
+      "revision": "2b8849b65e0d16df298e3556e15f8794a593bba1",
       "version": "4.6.0",
       "distribution": "greenfield-workspace",
       "descriptor": "assets/core/distribution.json",
@@ -83,7 +83,7 @@
       }
     },
     "deployment": {
-      "revision": "aa429bf5244684f1a3a583d4e73672640ee7c208",
+      "revision": "2b8849b65e0d16df298e3556e15f8794a593bba1",
       "distribution": "greenfield-project",
       "descriptor": "assets/deployment/distribution.json",
       "sourceRoot": "assets/generated/deployment",

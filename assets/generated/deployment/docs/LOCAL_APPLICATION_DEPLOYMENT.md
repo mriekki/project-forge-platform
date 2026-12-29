@@ -239,6 +239,47 @@ requires the existing reviewed backup/compatibility and recovery policies.
 No live Task Tracker, FMP or shared infrastructure is touched.
 
 
+### Dedicated enrollment image retention and reset
+
+Deploy Local builds the exact commit under a scoped `pf-rollout/` staging
+tag and continues to use the immutable image ID in the plan and journal.
+Protected `init-apply` pins the first image as
+`pf-enrolled/<appSlug>:<environment>`. Rollout backfills a missing predecessor
+pin when the image still exists, and moves the pin only after the successor
+passes the enrolled HTTPS health check. A conflicting pin stops the operation.
+Ordinary `docker image prune` leaves tagged images alone; this does not promise
+protection against explicit image removal or `docker image prune --all`.
+Separate preparation may leave a staging tag: remove it only after confirming
+the exact image is no longer needed by a pending rollout.
+
+To start over with a **disposable dedicated schema-v3 workstation enrollment**,
+back up anything you want to keep. Use `local https trust-status` for the exact
+enrollment; if installed, use `local https trust-remove --thumbprint <exact>`
+as a separate authorized operation. Then run `local https reset` with the same
+`--owner-repo`, `--app-slug`, and `--environment`. Enter
+`[LOCAL HTTPS AUTH RESET]` and then `[DELETE LOCAL ENROLLMENT DATA]`.
+Reset permanently deletes the enrolled volumes, removes the verified local
+runtime and its state, and returns `not-configured`. It does not remove
+Windows trust or independent backups. It can proceed when the enrollment's
+image was pruned, but refuses foreign attachments or ambiguous ownership.
+If cleanup is interrupted, rerun the same exact authorized reset; do not
+delete the remaining state manually. Legacy `local https remove` is unchanged.
+
+If the Windows import wrapper times out, finish or dismiss the original consent
+dialog before starting another operation. After late consent, use
+`local https trust-reconcile --action bind-completed --thumbprint <exact>
+--windows-sid <exact>` with the same enrollment identity. Binding requires the
+completed worker's receipt and a matching `CurrentUser\Root` observation; it
+does not install or remove a root. Older attempts without a receipt still
+require the existing reconciliation procedure.
+
+For native prune acceptance, use an isolated disposable Docker Desktop
+environment and a disposable enrolled Project. Apply two compatible rollouts.
+After each, confirm that the active tag resolves to the enrolled image ID, run
+`docker image prune -f` **only inside that isolated engine**, and verify
+`forge_cli.py deploy local --status --json` returns `blockers: []`.
+Never prune a shared or real consumer engine as a test.
+
 ### Explicit schema migration for enrolled local HTTPS Auth
 
 An enrolled serving application can use the existing `local https stop-plan`,

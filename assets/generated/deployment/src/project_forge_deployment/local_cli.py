@@ -300,7 +300,8 @@ def build_parser() -> argparse.ArgumentParser:
     _add_https_identity(trust_reconcile)
     trust_reconcile.add_argument(
         "--action", required=True,
-        choices=("checkpoint", "absent", "keep-unowned", "remove-uncertain", "bind-project", "restore-project"),
+        choices=("checkpoint", "absent", "keep-unowned", "remove-uncertain", "bind-project",
+                 "bind-completed", "restore-project"),
     )
     trust_reconcile.add_argument("--thumbprint", required=True)
     trust_reconcile.add_argument("--windows-sid", required=True)
@@ -308,6 +309,9 @@ def build_parser() -> argparse.ArgumentParser:
     https_remove = https_actions.add_parser("remove", help="Stop the app and remove its exact HTTPS resources")
     _add_https_identity(https_remove)
     https_remove.add_argument("--json", action="store_true")
+    https_reset = https_actions.add_parser("reset", help="Delete only the exact disposable enrolled runtime and its data")
+    _add_https_identity(https_reset)
+    https_reset.add_argument("--json", action="store_true")
     https_recover = https_actions.add_parser("recover", help="Clean an exact partial or blocked HTTPS lifecycle")
     _add_https_identity(https_recover)
     https_recover.add_argument("--plan-sha256", help="Reviewed exact stop-only enrollment recovery digest")
@@ -671,6 +675,13 @@ def _local_https_main(args: argparse.Namespace) -> int:
         _print(local_https_auth.reconcile_local_https_auth_trust(
             identity, action=args.action, thumbprint=args.thumbprint, windows_sid=args.windows_sid,
         ), as_json=args.json)
+        return 0
+    if args.https_command == "reset":
+        _confirm(args, local_https_auth.LOCAL_HTTPS_AUTH_RESET_PHRASE,
+                 f"reset {args.owner_repo}/{args.app_slug} ({args.environment})", json_output=args.json)
+        _confirm(args, local_https_auth.LOCAL_HTTPS_AUTH_RESET_DATA_PHRASE,
+                 "permanently delete the enrolled data volumes", json_output=args.json)
+        _print(local_https_auth.reset_local_https_auth(owner), as_json=args.json)
         return 0
     if args.https_command == "remove":
         status = local_https_auth.local_https_auth_status_for_identity(**identity)

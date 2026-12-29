@@ -876,7 +876,10 @@ def review_protected_provider_plan(
     """
     if preplan_freeze != _required_preplan_change_freeze_acknowledgement(plan.scope):
         raise DeploymentKitError("Protected provider planning requires the exact scope freeze.")
-    if (set(host) != _STATUS_KEYS or host["scope"] != plan.scope
+    host_keys = host.keys()
+    if (not _STATUS_KEYS <= host_keys
+            or not host_keys <= _STATUS_KEYS | {"targetName", "verifiedAddress", "mutated"}
+            or host["scope"] != plan.scope
             or host["state"] != "ready" or host["authenticatedOrigin"] is not True):
         raise DeploymentKitError("Protected provider planning requires the exact ready authenticated scope.")
     if _first_level_public_hostname(plan.authority, host["zoneName"]) != plan.authority:

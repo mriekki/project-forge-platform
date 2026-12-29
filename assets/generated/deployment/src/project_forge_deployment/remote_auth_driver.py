@@ -19,7 +19,7 @@ import stat
 import subprocess
 import sys
 import time
-from typing import Any
+from typing import Any, Callable
 from urllib.parse import urlsplit
 
 from . import tunnel
@@ -416,7 +416,7 @@ def render_remote_state_program(
 ) -> str:
     operations = {"reserve", "prepare", "inspect", "observe", "capture-start", "arm", "capture-stop",
                   "select", "enroll", "serve", "stop", "reconcile-stop", "resume", "rotate", "backup", "recover-stop",
-                  "boot-reconcile",
+                  "boot-reconcile", "rollout-prepare", "rollout",
                   "public-reconcile", "public-rollback", *ISOLATED_RECOVERY_ACTIONS,
                   *CONNECTOR_ACTIONS, *LINK_ACTIONS, *PUBLIC_ACTIONS}
     exact_pending = operation in ("recover-stop", "public-reconcile", "public-rollback",
@@ -432,7 +432,8 @@ def render_remote_state_program(
         if non_production or candidate.production_binding is None:
             raise DeploymentKitError("Exact exclusive Production classification required.")
         validate_production_authority(operation, authorization, route_authorization,
-                                      (evidence or {}).get("publicAction"))
+                                      ("public-reactivate" if operation == "rollout" and
+                                       "publicIntent" in (evidence or {}) else (evidence or {}).get("publicAction")))
     elif operation == "boot-reconcile":
         if (authorization or route_authorization or (production and (
                 non_production or candidate.production_binding is None)) or
@@ -454,6 +455,50 @@ def render_remote_state_program(
             raise DeploymentKitError("Exact typed remote Auth operation inputs required.")
         preparation = RemoteAuthPreparation.from_payload(evidence["preparation"])
         fields = {"preparation", "selection"} if operation == "enroll" else {"preparation"}
+        if operation in ("rollout-prepare", "rollout"):
+            from .remote_auth_state import ROLLOUT_IMAGE_RE, validate_production_recovery_review, validate_rollout_schema
+            fields.update(("successor", "backup", "backupWindow"))
+            successor = evidence.get("successor")
+            window = evidence.get("backupWindow")
+            if (not isinstance(successor, dict) or set(successor) != {
+                    "imageReference", "imageConfigIdSha256", "productionRecoveryReview", "schemaCapability",
+                    "migrationMountsSupported"}
+                    or not isinstance(successor["imageReference"], str)
+                    or ROLLOUT_IMAGE_RE.fullmatch(successor["imageReference"]) is None
+                    or type(successor["migrationMountsSupported"]) is not bool
+                    or type(evidence.get("backup")) is not bool
+                    or (window is not None and (not isinstance(window, str) or not Path(window).is_absolute()
+                                                or len(window) > 512 or ".." in Path(window).parts))):
+                raise DeploymentKitError("Exact typed rollout inputs and immutable successor required.")
+            _safe_sha(successor["imageConfigIdSha256"], "successor rollout image")
+            validate_rollout_schema(successor["schemaCapability"])
+            successor_preparation = RemoteAuthPreparation.from_payload({
+                **preparation.as_payload(), "imageReference": successor["imageReference"]})
+            successor_candidate = RemoteAuthCandidate.from_payload({
+                **candidate.as_payload(), "imageConfigIdSha256": successor["imageConfigIdSha256"],
+                "specSha256": successor_preparation.digest()})
+            successor_preparation.validate_candidate(successor_candidate)
+            if production:
+                validate_production_recovery_review(successor["productionRecoveryReview"],
+                                                    successor_candidate.as_payload(), successor_preparation.as_payload())
+            elif successor["productionRecoveryReview"] is not None:
+                raise DeploymentKitError("Non-Production rollout cannot carry a Production recovery review.")
+            if "publicIntent" in evidence or "provider" in evidence:
+                fields.update(("publicIntent", "provider"))
+            if operation == "rollout":
+                fields.update(("expectedState", "writeAuthorization"))
+                _safe_sha(evidence.get("expectedState"), "reviewed rollout")
+                if evidence.get("writeAuthorization") != ("[PRODUCTION WRITE]" if production else "[APP DEPLOY WRITE]"):
+                    raise DeploymentKitError("Exact reviewed rollout write authorization required.")
+                if not production and "publicIntent" in evidence:
+                    fields.add("publicWriteAuthorization")
+                    if evidence.get("publicWriteAuthorization") != "[PUBLIC INGRESS ROUTE WRITE]":
+                        raise DeploymentKitError("Exact existing-route write authorization required.")
+        if operation == "public-reactivate" and "rolloutOperationId" in evidence:
+            fields.add("rolloutOperationId")
+            rollout_id = evidence["rolloutOperationId"]
+            if not isinstance(rollout_id, str) or not re.fullmatch(r"[0-9a-f]{32}", rollout_id):
+                raise DeploymentKitError("Exact completed rollout operation ID required.")
         if operation == "boot-reconcile":
             fields.update(("bootAuthorization", "bootAuthorizationPath"))
             authorization_record = evidence.get("bootAuthorization")
@@ -594,7 +639,7 @@ def render_remote_state_program(
         if set(evidence) != fields:
             raise DeploymentKitError("Exact typed remote Auth operation inputs required.")
         if (operation in PUBLIC_ACTIONS or operation in ("public-reconcile", "public-rollback", *LINK_ACTIONS)
-                or (operation == "boot-reconcile" and "publicIntent" in evidence)):
+                or (operation in ("boot-reconcile", "rollout", "rollout-prepare") and "publicIntent" in evidence)):
             if preparation.public_ingress is None:
                 raise DeploymentKitError("Protected public session requires fresh opt-in preparation.")
             if operation in LINK_ACTIONS:
@@ -607,7 +652,8 @@ def render_remote_state_program(
             else:
                 validate_public_intent(evidence["publicIntent"],
                                        evidence["publicAction"] if operation in ("public-reconcile", "public-rollback")
-                                       else ("public-reactivate" if operation == "boot-reconcile" else operation))
+                                       else ("public-reactivate" if operation in ("boot-reconcile", "rollout", "rollout-prepare")
+                                             else operation))
                 if evidence["publicIntent"]["routeIdentitySha256"] != preparation.public_ingress.route_identity_sha256:
                     raise DeploymentKitError("Protected public intent differs from the exact route.")
             provider = evidence["provider"]
@@ -681,6 +727,7 @@ import os
 from pathlib import Path
 import re
 import socket
+import sqlite3
 import ssl
 import stat
 import subprocess
@@ -688,6 +735,7 @@ import sys
 import time
 import types
 import uuid
+from contextlib import contextmanager
 from datetime import datetime, timezone, timedelta
 from urllib.parse import urlsplit
 
@@ -731,6 +779,204 @@ _REMOTE_RUNNER = r'''
 def require(condition, message):
     if not condition:
         raise RuntimeError(message)
+
+def rollout_schema_capability(image, reference, config_id):
+    return state_module.rollout_schema_capability(image, reference, config_id)
+
+def rollout_schema_operation(source, capability):
+    if source == capability["target"]:
+        return "preserve-schema"
+    migration = capability["migration"]
+    require(migration is not None and source == migration["source"],
+            "The observed schema is not an admitted source for the successor image.")
+    return "migrate-schema"
+
+@contextmanager
+def stopped_rollout_database(path, owner, *, timeout=10):
+    def identity(file, maximum):
+        info = file.lstat()
+        require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+                and (info.st_uid, info.st_gid) == owner and not info.st_mode & 0o022
+                and info.st_size <= maximum,
+                "Stopped SQLite file or sidecar has unsafe identity.")
+        return info
+
+    require(str(path.resolve(strict=True)) == str(path), "Stopped SQLite path is linked.")
+    info = identity(path, (1 << 63) - 1)
+
+    def verify_checkpoint():
+        for suffix in ("-wal", "-journal"):
+            try:
+                identity(path.with_name(path.name + suffix), 0)
+            except FileNotFoundError:
+                pass
+
+    verify_checkpoint()
+    connection = sqlite3.connect(path.as_uri() + "?mode=ro&immutable=1", uri=True)
+    try:
+        connection.execute("PRAGMA trusted_schema=OFF")
+        deadline = time.monotonic() + timeout
+        connection.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
+        yield connection
+    finally:
+        connection.close()
+    verify_checkpoint()
+    current = identity(path, (1 << 63) - 1)
+    require((info.st_dev, info.st_ino, info.st_ctime_ns) ==
+            (current.st_dev, current.st_ino, current.st_ctime_ns),
+            "Stopped SQLite changed during schema verification.")
+
+def rollout_schema_fingerprint(connection):
+    version = connection.execute("PRAGMA user_version").fetchone()[0]
+    rows = connection.execute(
+        "SELECT type, name, tbl_name, sql FROM main.sqlite_schema "
+        "WHERE substr(name, 1, 7) <> 'sqlite_' ORDER BY type, name LIMIT 4097"
+    )
+    inventory = hashlib.sha256(b"[")
+    count = size = 0
+    for row in rows:
+        encoded = state_module._canonical(row).rstrip(b"\n")
+        size += len(encoded)
+        require(count < 4096 and size <= 1048576, "SQLite schema is outside supported bounds.")
+        if count:
+            inventory.update(b",")
+        inventory.update(encoded)
+        count += 1
+    require(0 <= version <= 2147483647 and count > 0, "SQLite schema or version is invalid.")
+    inventory.update(b"]\n")
+    return {"version": version, "sha256": inventory.hexdigest()}
+
+def observe_stopped_rollout_schema(path, owner):
+    with stopped_rollout_database(path, owner) as connection:
+        return rollout_schema_fingerprint(connection)
+
+def observe_serving_rollout_schema(path, owner):
+    # Planning only: the stopped database must reproduce this before any change.
+    info = path.lstat()
+    require(str(path.resolve(strict=True)) == str(path) and stat.S_ISREG(info.st_mode)
+            and info.st_nlink == 1 and (info.st_uid, info.st_gid) == owner,
+            "Serving SQLite file has unsafe identity.")
+    connection = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=5)
+    try:
+        connection.execute("PRAGMA trusted_schema=OFF")
+        deadline = time.monotonic() + 10
+        connection.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
+        connection.execute("BEGIN")
+        return rollout_schema_fingerprint(connection)
+    finally:
+        connection.close()
+
+def rollout_record_inventory(path, owner, projection=None):
+    def identifier(name):
+        require(isinstance(name, str) and 0 < len(name) <= 256 and "\0" not in name,
+                "SQLite inventory has an unsupported identifier.")
+        return '"' + name.replace('"', '""') + '"'
+
+    with stopped_rollout_database(path, owner, timeout=45) as connection:
+        tables = {}
+        for schema, name, kind, *_ in connection.execute("PRAGMA main.table_list"):
+            if schema == "main" and not name.startswith("sqlite_") and kind != "view":
+                require(kind == "table" and len(tables) < 128,
+                        "SQLite inventory requires bounded ordinary application tables.")
+                tables[name] = [
+                    row[0] for row in connection.execute(
+                        "SELECT name FROM pragma_table_xinfo(?, 'main') ORDER BY cid", (name,))
+                ]
+        if projection is None:
+            projection = tables
+        require(bool(projection), "SQLite inventory has no application tables.")
+        fingerprints = {}
+        for name, columns in projection.items():
+            require(name in tables and 0 < len(columns) <= 128 and set(columns) <= set(tables[name]),
+                    "Successor no longer exposes every predecessor record column.")
+            fields = list(map(identifier, columns))
+            order = ", ".join(item for field in fields
+                              for item in (f"typeof({field})", f"{field} COLLATE BINARY"))
+            digest = hashlib.sha256()
+            statement = f'SELECT {", ".join(fields)} FROM main.{identifier(name)} ORDER BY {order}'
+            for row in connection.execute(statement):
+                # Preserve SQLite storage classes, nulls and embedded NULs.
+                digest.update(state_module._canonical([
+                    {"blob": value.hex()} if isinstance(value, bytes)
+                    else {"real": value.hex()} if isinstance(value, float)
+                    else value for value in row
+                ]))
+            fingerprints[name] = digest.hexdigest()
+    return projection, fingerprints
+
+def observe_rollout_window(directory_fd, name, scope, owner):
+    directory = os.fstat(directory_fd)
+    require(stat.S_ISDIR(directory.st_mode) and (directory.st_uid, directory.st_gid) == owner
+            and not directory.st_mode & 0o022,
+            "Backup-window plan directory is not controlled by the host authority.")
+    require(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.json", name) is not None,
+            "Invalid backup-window plan filename.")
+    with os.fdopen(os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
+                           dir_fd=directory_fd), "rb") as stream:
+        info = os.fstat(stream.fileno())
+        require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+                and (info.st_uid, info.st_gid) == owner and not info.st_mode & 0o7022
+                and 0 < info.st_size <= 65536,
+                "Backup-window plan must be a bounded single-link file owned by the host authority.")
+        content = stream.read(65537)
+        current = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
+        require((current.st_dev, current.st_ino, current.st_mtime_ns, current.st_ctime_ns, current.st_size) ==
+                (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns, len(content))
+                and len(content) == info.st_size,
+                "Backup-window plan changed while reading.")
+    value = json.loads(content, object_pairs_hook=state_module._unique_pairs)
+    fields = {"schemaVersion", "scope", "release", "productionRecoveryReviewSha256", "schedule"}
+    require(isinstance(value, dict) and set(value) == fields and type(value["schemaVersion"]) is int
+            and value["schemaVersion"] == 1 and value["scope"] == scope
+            and isinstance(value["schedule"], dict) and isinstance(value["release"], dict)
+            and set(value["release"]) == {"imageConfigIdSha256", "specSha256"},
+            "Unsupported backup-window plan or incorrect host/store scope.")
+    for digest in value["release"].values():
+        state_module._safe_sha(digest, "backup-window release")
+    if value["productionRecoveryReviewSha256"] is not None:
+        state_module._safe_sha(value["productionRecoveryReviewSha256"], "backup-window recovery review")
+    return value, info, hashlib.sha256(content).hexdigest()
+
+def refresh_rollout_window(directory_fd, name, scope, owner, expected, release, review):
+    # The caller holds the lifecycle lock. All host plan writers must use it.
+    current, info, observed = observe_rollout_window(directory_fd, name, scope, owner)
+    require(observed == expected, "Backup-window plan differs from the reviewed digest.")
+    for key in ("imageConfigIdSha256", "specSha256"):
+        state_module._safe_sha(release.get(key), "successor backup-window release")
+    require(set(release) == set(current["release"]), "Unexpected successor backup-window release fields.")
+    if review is not None:
+        state_module._safe_sha(review, "successor backup-window recovery review")
+    updated = {**current, "release": release, "productionRecoveryReviewSha256": review}
+    content = state_module._canonical(updated)
+    require(len(content) <= 65536, "Successor backup-window plan exceeds its size limit.")
+    temporary = ".rollout-window-" + uuid.uuid4().hex
+    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC,
+                 0o600, dir_fd=directory_fd)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            new_info = os.fstat(stream.fileno())
+            if (new_info.st_uid, new_info.st_gid) != owner:
+                os.fchown(stream.fileno(), *owner)
+            os.fchmod(stream.fileno(), stat.S_IMODE(info.st_mode))
+            stream.write(content)
+            stream.flush()
+            os.fsync(stream.fileno())
+        _, seen, digest = observe_rollout_window(directory_fd, name, scope, owner)
+        require(digest == expected and (seen.st_dev, seen.st_ino, seen.st_ctime_ns) ==
+                (info.st_dev, info.st_ino, info.st_ctime_ns),
+                "Backup-window plan changed before replacement.")
+        os.replace(temporary, name, src_dir_fd=directory_fd, dst_dir_fd=directory_fd)
+        os.fsync(directory_fd)
+    finally:
+        try:
+            os.unlink(temporary, dir_fd=directory_fd)
+        except FileNotFoundError:
+            pass
+    readback, final, digest = observe_rollout_window(directory_fd, name, scope, owner)
+    require(readback == updated and digest == hashlib.sha256(content).hexdigest()
+            and stat.S_IMODE(final.st_mode) == stat.S_IMODE(info.st_mode),
+            "Backup-window plan replacement did not verify.")
+    return digest
 
 def docker_observe(*args, timeout=30, input_text=None):
     # Do not inherit a remote Docker context, endpoint or credentials.
@@ -1232,17 +1478,22 @@ def retained_job(store, pending, candidate, prefix, args, *, input_text=None, ti
 def close_completed_jobs(store, pending, candidate):
     # Called only after the operation-specific result has been verified.
     effects = store.inspect()["pending"].get("effects", {})
-    for prefix in ("jobChown", "jobInit", "jobArm", "jobEnroll", "jobRotate", "jobBackup", "jobSourceReview"):
-        if prefix + "ContainerId" not in effects or prefix + "Closed" in effects:
+    for prefix in ("jobChown", "jobInit", "jobArm", "jobEnroll", "jobRotate", "jobBackup", "jobSourceReview", "jobMigrate"):
+        if prefix + "ContainerId" not in effects:
             continue
         cid = effects[prefix + "ContainerId"]
+        closed = prefix + "Closed" in effects
+        if closed and (pending["action"] != "rollout" or
+                cid not in docker_observe("container", "ls", "--all", "--quiet", "--no-trunc").splitlines()):
+            continue
         info = verified_effect_container(candidate, cid, effects[prefix + "ConfigSha256"])
         require(not info["State"]["Running"] and info["State"]["Status"] == "exited" and
                 info["State"]["ExitCode"] == 0 and not info["State"]["OOMKilled"] and
                 not info["State"]["Error"], "Protected one-shot job closure is uncertain.")
         # Retain identity and proven clean exit even if remove acknowledgement
         # or the final journal receipt is lost. Never remove a running job.
-        store.record_effects(pending["operationId"], {prefix + "Closed": "yes"})
+        if not closed:
+            store.record_effects(pending["operationId"], {prefix + "Closed": "yes"})
         docker_observe("container", "rm", cid)
 
 def app_job(candidate, spec, roots, names, mode, *, readonly=False, backup=False, selection=None,
@@ -1266,6 +1517,52 @@ def app_job(candidate, spec, roots, names, mode, *, readonly=False, backup=False
     require(mode in ("remote-select", "remote-evidence", "remote-maintenance-evidence"),
             "Unsupported protected application observation.")
     return docker_observe("run", "--rm", *args, timeout=60)
+
+def rollout_offline_job(store, successor, pending, capability, names, paths, *, predecessor_app):
+    intent = pending["rolloutIntent"]
+    operation_id = pending["operationId"]
+    current = store.inspect()["pending"]
+    require(current["operationId"] == operation_id and current["rolloutIntent"] == intent
+            and [step["name"] for step in current["rolloutSteps"]] == ["closed", "backup-verified"]
+            and not any(key.startswith("jobMigrate") for key in current.get("effects", {})),
+            "Exact verified backup and a fresh migration intent are required; reconcile an interrupted job.")
+    image_id = "sha256:" + successor["imageConfigIdSha256"]
+    image = inspect_one("image", intent["imageReference"])
+    observed = rollout_schema_capability(image, intent["imageReference"], successor["imageConfigIdSha256"])
+    require(observed == capability and public_module.digest(capability) == intent["capabilitySha256"]
+            and capability["migration"] is not None
+            and not (set(image["Config"].get("Volumes") or {}) - {"/data"}),
+            "Offline migration image or mount declaration differs from the reviewed capability.")
+    require(not inspect_one("container", predecessor_app)["State"]["Running"],
+            "The predecessor app must be stopped before protected migration.")
+    assert_no_volume_writers(paths, allowed=(predecessor_app,))
+    source = capability["migration"]["source"]
+    target = capability["target"]
+    owner = (successor["runtimeUid"], successor["runtimeGid"])
+    database = Path(paths[names["data"]]) / "project.sqlite"
+    require(observe_stopped_rollout_schema(database, owner) == source
+            and public_module.digest(source) == intent["sourceSchemaSha256"]
+            and public_module.digest(target) == intent["targetSchemaSha256"],
+            "The stopped store does not have the exact reviewed predecessor schema.")
+    store.record_rollout_step(operation_id, "migration-intent", intent["capabilitySha256"])
+    try:
+        retained_job(store, pending, successor, "jobMigrate", [
+            "--pull", "never", "--network", "none", "--no-healthcheck",
+            "--user", f'{owner[0]}:{owner[1]}', "--cap-drop", "ALL",
+            "--security-opt", "no-new-privileges", "--read-only", "--tmpfs", "/tmp:rw,nosuid,nodev",
+            "--mount", f'type=volume,source={names["data"]},target=/data,volume-nocopy',
+            "--entrypoint", capability["migration"]["entrypoint"],
+            image_id, source["sha256"], target["sha256"],
+        ], timeout=60)
+    except subprocess.TimeoutExpired:
+        effects = store.inspect()["pending"].get("effects", {})
+        cid = effects.get("jobMigrateContainerId")
+        if cid is not None and verified_effect_container(
+                successor, cid, effects["jobMigrateConfigSha256"])["State"]["Running"]:
+            docker_observe("stop", "--time", "5", cid, timeout=15)
+        raise RuntimeError("Offline migration timed out; reconcile the retained migration and stopped schema.") from None
+    require(observe_stopped_rollout_schema(database, owner) == target,
+            "Offline migration did not commit the reviewed successor schema.")
 
 def key_status(observation):
     count = int(observation["keyCount"])
@@ -1442,7 +1739,8 @@ def start_proxy(store, pending, candidate, plan, tls, network_id):
             store.inspect()["pending"]["effects"]["proxyConfigSha256"])
     return cid
 
-def start_application(store, pending, candidate, spec, plan, names, roots, network_id, address, mode):
+def start_application(store, pending, candidate, spec, plan, names, roots, network_id, address, mode, *,
+                      prefix="app"):
     cid = docker_observe("create", "--pull", "never", "--name", plan["applicationName"],
                          "--network", network_id, "--network-alias", plan["applicationName"],
                          "--restart", "no", "--user", f'{candidate["runtimeUid"]}:{candidate["runtimeGid"]}',
@@ -1450,9 +1748,9 @@ def start_application(store, pending, candidate, spec, plan, names, roots, netwo
                          *label_args(runtime_labels(candidate, "application")),
                          *runtime_mounts(names, secret=True), *env_args(app_environment(candidate, spec, roots, address)),
                          "sha256:" + candidate["imageConfigIdSha256"], mode)
-    remember_container(store, pending, candidate, "application", "app", cid)
+    remember_container(store, pending, candidate, "application", prefix, cid)
     docker_observe("start", cid)
-    verified_effect_container(candidate, cid, store.inspect()["pending"]["effects"]["appConfigSha256"])
+    verified_effect_container(candidate, cid, store.inspect()["pending"]["effects"][prefix + "ConfigSha256"])
     return cid
 
 def capability_names(values):
@@ -1624,7 +1922,8 @@ def private_health(candidate, plan, tls):
             details.append(role + "-diagnostic-unavailable")
     raise RuntimeError("Exact private HTTPS application admission was not observed: " + ", ".join(details))
 
-def complete_runtime(store, candidate, pending, roots, paths, evidence, names, *, public_update=None):
+def complete_runtime(store, candidate, pending, roots, paths, evidence, names, *, public_update=None,
+                     rolled_back=False):
     require({kind: volume_fact(name, candidate)[0] for kind, name in names.items()}
             == {kind: roots[kind] for kind in names},
             "Protected root identity changed during lifecycle effect.")
@@ -1637,10 +1936,11 @@ def complete_runtime(store, candidate, pending, roots, paths, evidence, names, *
             "Protected client material or key proof changed unexpectedly.")
     verify_host_identity(candidate)
     effects = store.inspect()["pending"].get("effects", {})
-    for key in ("appConfigSha256", "caddyConfigSha256"):
-        if key in effects:
-            evidence[key] = effects[key]
-    return finish_runtime(store, pending, public_update=public_update, evidence={
+    for key, effect in (("appConfigSha256", "rollbackAppConfigSha256" if rolled_back else "appConfigSha256"),
+                        ("caddyConfigSha256", "caddyConfigSha256")):
+        if effect in effects:
+            evidence[key] = effects[effect]
+    return finish_runtime(store, pending, public_update=public_update, rolled_back=rolled_back, evidence={
         **evidence, "dataRootObservationSha256": roots["data"],
         "controlRootObservationSha256": roots["control"],
         "oidcRootSha256": roots["secret"], "backupRootSha256": roots["backup"],
@@ -1661,8 +1961,10 @@ def held_runtime(store, candidate, spec, state):
         for prefix, role, name in (
             ("caddy", "proxy", plan["proxyName"]),
             ("app", "application", plan["applicationName"]),
+            ("rollbackApp", "application", plan["applicationName"]),
             *((job, job, "pf-auth-" + candidate["storeId"] + "-" + pending["operationId"] + "-" + job.lower())
-              for job in ("jobChown", "jobInit", "jobArm", "jobEnroll", "jobRotate", "jobBackup", "jobSourceReview")),
+              for job in ("jobChown", "jobInit", "jobArm", "jobEnroll", "jobRotate", "jobBackup",
+                          "jobSourceReview", "jobMigrate")),
         ):
             key = prefix + "ContainerId"
             if key not in source:
@@ -1672,7 +1974,10 @@ def held_runtime(store, candidate, spec, state):
             require(re.fullmatch(r"[0-9a-f]{64}", cid) is not None and
                     isinstance(fingerprint, str) and re.fullmatch(r"[0-9a-f]{64}", fingerprint) is not None,
                     "Recorded recovery identity is incomplete.")
-            records[cid] = (role, name, fingerprint)
+            image = plan["proxyImageId"] if role == "proxy" else candidate["imageConfigIdSha256"]
+            if pending["action"] == "rollout" and source is effects and prefix in ("app", "jobMigrate"):
+                image = pending["rolloutIntent"]["successor"]["imageConfigIdSha256"]
+            records[cid] = (role, name, fingerprint, image)
     # Any created container not durably recorded before start is uncertain.
     # No lookup by name or label alone can grant stop authority.
     actual = set(docker_observe("container", "ls", "--all", "--quiet", "--no-trunc").splitlines())
@@ -1695,14 +2000,12 @@ def held_runtime(store, candidate, spec, state):
     volumes = {"data": spec["dataVolume"], "control": spec["controlVolume"],
                "secret": plan["secretVolume"], "backup": plan["backupVolume"]}
     result = []
-    for cid, (role, name, fingerprint) in records.items():
+    for cid, (role, name, fingerprint, image) in records.items():
         if cid not in actual:
             result.append({"containerId": cid, "role": role, "state": "absent", "running": False})
             continue
         info = verified_effect_container(candidate, cid, fingerprint)
-        require(info["Name"] == "/" + name and
-                info["Image"] == "sha256:" + (plan["proxyImageId"] if role == "proxy"
-                                              else candidate["imageConfigIdSha256"]),
+        require(info["Name"] == "/" + name and info["Image"] == "sha256:" + image,
                 "Exact recovery container name or image changed.")
         require_labels(info, runtime_labels(candidate, role))
         for mount in info["Mounts"]:
@@ -1750,9 +2053,9 @@ def held_runtime(store, candidate, spec, state):
     return {"phase": "HOLD", "admitted": False, "pendingOperationId": pending["operationId"],
             "pendingAction": pending["action"], "containers": sorted(result, key=lambda entry: entry["containerId"])}
 
-def stop_held_runtime(store, candidate, spec, state):
+def stop_held_runtime(store, candidate, spec, state, *, operation_id=None):
     observed = held_runtime(store, candidate, spec, state)
-    require(request["operationId"] == observed["pendingOperationId"],
+    require((request["operationId"] if operation_id is None else operation_id) == observed["pendingOperationId"],
             "Stop-only recovery authorization does not name the exact pending operation.")
     # Close proxy first, then exact app and one-shot writers; never remove
     # containers, clear HOLD, promote phase, retry an effect or alter data.
@@ -2075,16 +2378,7 @@ def connector_siblings(selected, route_root):
 
 
 
-def isolated_source_material(paths, names, backup_id, candidate):
-    # Hash complete single-store source/control and the exact selected
-    # backup. Do not return paths, account data, key material or raw DB.
-    # A broader application-data layout is outside the selected profile.
-    selected = {kind: Path(paths[names[kind]]) for kind in ("data", "control")}
-    selected["backup"] = Path(paths[names["backup"]]) / backup_id
-    require(set(os.listdir(selected["data"])) == {"keys", "project.sqlite", "runtime.lock"}
-            and set(os.listdir(selected["control"])) == {
-                "administrator.lock", "enrollment-setup.json", "keyring.proof"},
-            "Source has unsupported or incomplete single-store material.")
+def source_file_inventory(selected, candidate):
     inventory = {}
     def walk(path, key, depth):
         require(depth <= 2 and len(inventory) < 400 and os.path.realpath(path) == str(path),
@@ -2125,6 +2419,414 @@ def isolated_source_material(paths, names, backup_id, candidate):
     for kind, path in selected.items():
         walk(path, kind, 0)
     return public_module.digest(inventory)
+
+
+def isolated_source_material(paths, names, backup_id, candidate):
+    # Hash complete single-store source/control and the exact selected backup.
+    selected = {kind: Path(paths[names[kind]]) for kind in ("data", "control")}
+    selected["backup"] = Path(paths[names["backup"]]) / backup_id
+    require(set(os.listdir(selected["data"])) == {"keys", "project.sqlite", "runtime.lock"}
+            and set(os.listdir(selected["control"])) == {
+                "administrator.lock", "enrollment-setup.json", "keyring.proof"},
+            "Source has unsupported or incomplete single-store material.")
+    return source_file_inventory(selected, candidate)
+
+
+def rollout_material(paths, names, candidate, projection=None):
+    data, control = (Path(paths[names[key]]) for key in ("data", "control"))
+    custody = source_file_inventory(
+        {"keys": data / "keys", "runtime": data / "runtime.lock", "control": control}, candidate)
+    owner = (candidate["runtimeUid"], candidate["runtimeGid"])
+    columns, records = rollout_record_inventory(data / "project.sqlite", owner, projection)
+    return columns, public_module.digest({"custody": custody, "records": records})
+
+
+@contextmanager
+def rollout_window_directory(path):
+    if path is None:
+        yield None, None
+        return
+    selected = Path(path)
+    require(selected.is_absolute() and str(selected) == path and len(path) <= 512
+            and len(selected.parts) >= 3 and ".." not in selected.parts,
+            "Exact absolute backup-window plan path required.")
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    fd = os.open("/", flags)
+    try:
+        for part in selected.parts[1:-1]:
+            previous = fd
+            child = os.open(part, flags, dir_fd=previous)
+            fd = child
+            os.close(previous)
+            info = os.fstat(fd)
+            require(info.st_uid == 0 and not info.st_mode & 0o022,
+                    "Backup-window path traverses a directory writable outside the host authority.")
+        yield fd, selected.name
+    finally:
+        os.close(fd)
+
+
+def rollout_window_subject(fd, name, scope, predecessor, predecessor_review, successor, successor_review):
+    if fd is None:
+        return None, None
+    value, _, digest = observe_rollout_window(fd, name, scope, (0, 0))
+    require(value["release"] == predecessor and
+            value["productionRecoveryReviewSha256"] == predecessor_review,
+            "Backup-window plan is not bound to the exact predecessor release and review.")
+    updated = {**value, "release": successor, "productionRecoveryReviewSha256": successor_review}
+    return digest, hashlib.sha256(state_module._canonical(updated)).hexdigest()
+
+
+def rollout_prepare_host(store, candidate, spec, evidence, fd, name, *, verify_successor):
+    observed = store.inspect()
+    pending = observed.get("pending")
+    resuming = observed["holdReasons"] == ["pending-operation"] and pending["action"] == "rollout"
+    require(resuming or observed["phase"] in ("serving", "stopped"),
+            "Rollout requires committed serving or stopped custody; reconcile HOLD first.")
+    public = observed.get("publicIngress")
+    plan, names, paths, roots, tls, prior = protected_inputs(store, candidate, spec, observed)
+    if public is not None:
+        verify_held_locks()
+        if resuming:
+            link = scope_module.link_value(public_plan.scope, store.root.name, pending, public)
+            scope_module.verify_link(public_plan.scope, public_route_root(), link, owner_root=store.owner_root)
+        else:
+            scope_module.guard_scope(public_plan.scope, public_route_root(), owner_root=store.owner_root)
+    running = observed["committedPhase"] == "serving"
+    if resuming:
+        held = held_runtime(store, candidate, spec, observed)
+        require(not any(item["running"] for item in held["containers"]),
+                "Stop-only reconciliation must prove all rollout writers are closed before retry.")
+    else:
+        observe_pair(candidate, spec, plan, names, paths, roots, tls, prior, mode="remote-serve",
+                     app_running=running, proxy_running=running)
+        if public is not None:
+            require(observe_public_exposure(public, prior["caddyContainerId"], running) == public["exposure"],
+                    "Public exposure differs from committed custody.")
+    restore_public = public is not None and public["exposure"] == "open"
+    require(restore_public == ("publicIntent" in evidence),
+            "Rollout needs an exact existing-binding provider plan if and only if public exposure is open.")
+    reactivation = None
+    if restore_public:
+        closed = {**public, "exposure": "configured-closed", "openConfigSha256": None, "socketIdentity": None}
+        public_module.validate_public_intent(evidence["publicIntent"], "public-reactivate", record=closed)
+        require(all(public["binding"][key] == value for key, value in evidence["provider"].items()),
+                "Reviewed provider differs from the existing binding.")
+        reactivation = public_module.digest({"intent": evidence["publicIntent"], "provider": evidence["provider"]})
+    release = {key: candidate[key] for key in ("specSha256", "imageConfigIdSha256")}
+    successor = evidence["successor"]
+    successor_spec = {**spec, "imageReference": successor["imageReference"]}
+    successor_release = {"specSha256": public_module.digest(successor_spec),
+                         "imageConfigIdSha256": successor["imageConfigIdSha256"]}
+    successor_candidate = {**candidate, **successor_release}
+    review = None
+    if request["production"]:
+        review = state_module.validate_production_recovery_review(
+            successor["productionRecoveryReview"], successor_candidate, successor_spec)
+    capability = successor["schemaCapability"]
+    state_module.validate_rollout_schema(capability)
+    if verify_successor:
+        image = inspect_one("image", successor["imageReference"])
+        require(rollout_schema_capability(image, successor["imageReference"],
+                                         successor["imageConfigIdSha256"]) == capability
+                and successor["migrationMountsSupported"] is
+                    (not (set(image["Config"].get("Volumes") or {}) - {"/data"})),
+                "Target successor image capability differs from the reviewed workstation image.")
+        runtime_plan(successor_candidate, successor_spec)
+    if resuming:
+        source = capability["target"]
+        source_sha = pending["rolloutIntent"]["sourceSchemaSha256"]
+        if public_module.digest(source) != source_sha and capability["migration"] is not None:
+            source = capability["migration"]["source"]
+        require(public_module.digest(source) == source_sha,
+                "The reviewed source schema cannot be reconstructed from the successor capability.")
+    else:
+        observe_schema = observe_serving_rollout_schema if running else observe_stopped_rollout_schema
+        source = observe_schema(
+            Path(paths[names["data"]]) / "project.sqlite", (candidate["runtimeUid"], candidate["runtimeGid"]))
+    operation_kind = rollout_schema_operation(source, capability)
+    if operation_kind == "migrate-schema":
+        require(evidence["backup"] is True and successor["migrationMountsSupported"] is True,
+                "Offline migration requires a verified backup and a supported image mount declaration.")
+    scope = {"storeId": candidate["storeId"], "targetHostIdSha256": candidate["targetHostIdSha256"]}
+    window_path_sha = None if fd is None else public_module.digest(evidence["backupWindow"])
+    if resuming and fd is not None:
+        old_window = pending["rolloutIntent"]["windowSha256"]
+        new_window = pending["rolloutIntent"]["successorWindowSha256"]
+        _, _, seen_window = observe_rollout_window(fd, name, scope, (0, 0))
+        require(seen_window in (old_window, new_window),
+                "The backup window is neither the reviewed predecessor nor the verified successor plan.")
+    else:
+        old_window, new_window = rollout_window_subject(
+            fd, name, scope, release, prior.get("productionRecoveryReviewSha256"), successor_release, review)
+    intent = {
+        "version": 1, "sequence": observed["sequence"], "predecessor": release,
+        "successor": successor_release, "imageReference": successor["imageReference"],
+        "capabilitySha256": public_module.digest(capability),
+        "sourceSchemaSha256": public_module.digest(source),
+        "targetSchemaSha256": public_module.digest(capability["target"]),
+        "backupRequired": evidence["backup"], "publicRecordSha256": public_module.digest(public) if public else None,
+        "restorePublic": restore_public, "publicReactivationSha256": reactivation,
+        "recoveryReviewSha256": review, "windowSha256": old_window, "successorWindowSha256": new_window,
+        "windowPathSha256": window_path_sha,
+    }
+    state_module._validate_rollout_intent(intent, production=request["production"])
+    require(not resuming or pending["rolloutIntent"] == intent, "Only the original exact held rollout may resume.")
+    subject = {"scopeSha256": observed["scopeSha256"], "currentPhase": observed["committedPhase"], "rolloutIntent": intent,
+               "backupWindow": evidence["backupWindow"], "operation": operation_kind,
+               "sourceSchema": source, "targetSchema": capability["target"]}
+    return subject, (successor_candidate, successor_spec, capability, observed, plan, names, paths, roots, tls, prior)
+
+
+def rollout_verify_backup(store, pending, candidate, spec, roots, paths, names, observed_auth):
+    result = json.loads(app_job(candidate, spec, roots, names, "remote-backup", backup=True,
+                                store=store, pending=pending))
+    backup_id = result.get("BackupId")
+    inventory = result.get("InventorySha256")
+    require(isinstance(backup_id, str) and re.fullmatch(r"[0-9a-f]{32}", backup_id)
+            and isinstance(inventory, str) and re.fullmatch(r"[0-9a-f]{64}", inventory)
+            and result.get("ScopeIdentitySha256") == observed_auth["IdentitySha256"]
+            and result.get("EarliestExpiry") == observed_auth["earliestExpiry"]
+            and result.get("KeyCount") == observed_auth["keyCount"],
+            "Canonical pre-rollout backup does not match enrolled Auth observation.")
+    reference = {"backupId": backup_id, "backupInventorySha256": inventory}
+    rollout_backup_path(candidate, paths, names, reference, observed_auth["IdentitySha256"])
+    close_completed_jobs(store, pending, candidate)
+    return reference
+
+
+def rollout_backup_path(candidate, paths, names, reference, scope_identity):
+    backup = Path(paths[names["backup"]]) / reference["backupId"]
+    owner = {"uid": candidate["runtimeUid"], "gid": candidate["runtimeGid"]}
+    require(private_file(backup / "complete", limit=256, **owner).decode() ==
+            scope_identity + ":" + candidate["storeId"]
+            and digest_file(backup / "inventory.json", limit=65536, **owner) == reference["backupInventorySha256"],
+            "Independent canonical backup completion or inventory is missing.")
+    return backup / "project.sqlite"
+
+
+def restore_rollout_predecessor(store, candidate, spec, subject, context, columns, material, fd, name):
+    # Restart the predecessor only on exact evidence that schema, records, keys,
+    # control material and backup window are untouched. Otherwise stay in HOLD.
+    plan, names, paths, roots, tls, prior = context[4:]
+    pending = store.inspect()["pending"]
+    steps = {step["name"] for step in pending["rolloutSteps"]}
+    effects = pending.get("effects", {})
+    if "closed" not in steps or "private-health" in steps:
+        return False
+    if fd is not None:
+        scope = {"storeId": candidate["storeId"], "targetHostIdSha256": candidate["targetHostIdSha256"]}
+        if observe_rollout_window(fd, name, scope, (0, 0))[2] != pending["rolloutIntent"]["windowSha256"]:
+            return False
+    database = Path(paths[names["data"]]) / "project.sqlite"
+    owner = (candidate["runtimeUid"], candidate["runtimeGid"])
+    if (observe_stopped_rollout_schema(database, owner) != subject["sourceSchema"]
+            or rollout_material(paths, names, candidate, columns)[1] != material):
+        return False
+    present = set(docker_observe("container", "ls", "--all", "--quiet", "--no-trunc").splitlines())
+    for prefix in ("app", "jobBackup", "jobMigrate"):
+        cid = effects.get(prefix + "ContainerId")
+        if cid in present:
+            require(not verified_effect_container(candidate, cid, effects[prefix + "ConfigSha256"])["State"]["Running"],
+                    "Failed rollout containers must be stopped before predecessor restore.")
+            docker_observe("container", "rm", cid)
+    app_id, caddy_id = prior["appContainerId"], prior["caddyContainerId"]
+    retained = app_id in present
+    if retained:
+        require(not verified_effect_container(candidate, app_id, prior["appConfigSha256"])["State"]["Running"],
+                "Predecessor must be stopped before restore.")
+    assert_no_volume_writers(paths, allowed=(app_id,) if retained else ())
+    public = store.inspect().get("publicIngress")
+    if public is not None and public["exposure"] == "open":
+        public = {**public, "exposure": "configured-closed", "openConfigSha256": None, "socketIdentity": None}
+    docker_observe("start", caddy_id)
+    if public is not None:
+        verify_started_proxy_closed(store, candidate, plan, tls, caddy_id, prior["networkId"],
+            prior["trustedProxyAddress"], prior["caddyConfigSha256"], prior["proxyConfigSha256"])
+    require(proxy_address(plan, caddy_id, prior["networkId"]) == prior["trustedProxyAddress"],
+            "Private proxy peer changed; rollout remains held.")
+    if retained:
+        docker_observe("start", app_id)
+    else:
+        app_id = start_application(store, pending, candidate, spec, plan, names, roots, prior["networkId"],
+                                   prior["trustedProxyAddress"], "remote-serve", prefix="rollbackApp")
+    result = {**prior, "appContainerId": app_id}
+    private_health(candidate, plan, tls)
+    observe_pair(candidate, spec, plan, names, paths, roots, tls, result,
+                 mode="remote-serve", app_running=True, proxy_running=True)
+    if pending["fromPhase"] == "stopped":
+        docker_observe("stop", caddy_id)
+        docker_observe("stop", app_id)
+        observe_pair(candidate, spec, plan, names, paths, roots, tls, result,
+                     mode="remote-serve", app_running=False, proxy_running=False)
+    complete_runtime(store, candidate, pending, roots, paths, result, names, public_update=public,
+                     rolled_back=True)
+    return True
+
+
+def protected_rollout_host(store, candidate, spec, evidence, *, apply=False):
+    global active_scope_link
+    with rollout_window_directory(evidence["backupWindow"]) as (fd, name):
+        subject, context = rollout_prepare_host(store, candidate, spec, evidence, fd, name, verify_successor=apply)
+        expected = public_module.digest(subject)
+        if not apply:
+            return {**subject, "expectedState": expected}
+        require(expected == evidence["expectedState"], "Reviewed rollout subject changed; prepare again.")
+        intent = subject["rolloutIntent"]
+        (successor, successor_spec, capability, observed, plan, names, paths, roots, tls, prior) = context
+        app_id, caddy_id = prior["appContainerId"], prior["caddyContainerId"]
+        public = observed.get("publicIngress")
+        owner = (candidate["runtimeUid"], candidate["runtimeGid"])
+        database = Path(paths[names["data"]]) / "project.sqlite"
+        result = {key: value for key, value in prior.items()
+                  if key not in ("backupId", "backupInventorySha256", "productionRecoveryReviewSha256")}
+        steps = {}
+        effects = {}
+        columns = material = None
+        resuming = observed["phase"] == "HOLD"
+        if resuming:
+            pending = observed["pending"]
+            steps = {step["name"]: step["sha256"] for step in pending["rolloutSteps"]}
+            effects = pending.get("effects", {})
+            require("rollbackAppContainerId" not in effects,
+                    "An interrupted predecessor restore requires separate recovery.")
+        else:
+            for prefix, cid in (("app", app_id), ("caddy", caddy_id)):
+                verified_effect_container(candidate, cid, prior[prefix + "ConfigSha256"])
+            pending = begin_runtime(store, "rollout", rollout_intent=intent)
+        op_id = pending["operationId"]
+        try:
+            if resuming:
+                if public is not None:
+                    active_scope_link = scope_module.link_value(public_plan.scope, store.root.name, pending, public)
+                    public = close_public_after_stop(store, caddy_id)
+                require("closed" in steps, "Initial stopped custody was not proven; use separate recovery.")
+                material = steps["closed"]
+                # A privately admitted successor may have written its own startup records.
+                admitted_before = "private-health" in steps
+                if intent["backupRequired"]:
+                    require("backup-verified" in steps and "rolloutBackupId" in effects
+                            and "rolloutBackupInventorySha256" in effects,
+                            "A canonical backup could not be reconstructed from the held rollout.")
+                    backup = {"backupId": effects["rolloutBackupId"],
+                              "backupInventorySha256": effects["rolloutBackupInventorySha256"]}
+                    require(public_module.digest(backup) == steps["backup-verified"],
+                            "Retained backup identity differs from the rollout journal.")
+                    snapshot = rollout_backup_path(candidate, paths, names, backup, prior["scopeIdentitySha256"])
+                    require(observe_stopped_rollout_schema(snapshot, owner) == subject["sourceSchema"],
+                            "Retained backup does not have the reviewed source schema.")
+                    columns, source_records = rollout_record_inventory(snapshot, owner)
+                    require(admitted_before
+                            or rollout_record_inventory(database, owner, columns)[1] == source_records,
+                            "Retained backup records differ from the held working store.")
+                    result.update(backup)
+                else:
+                    columns, _ = rollout_material(paths, names, candidate)
+                if subject["operation"] == "migrate-schema":
+                    if "migration-intent" in steps:
+                        require("jobMigrateContainerId" in effects
+                                and observe_stopped_rollout_schema(database, owner) == subject["targetSchema"],
+                                "An interrupted migration did not prove the exact committed schema; never rerun it.")
+                    else:
+                        rollout_offline_job(store, successor, pending, capability, names, paths,
+                                            predecessor_app=app_id)
+            else:
+                admitted_before = False
+                if observed["phase"] == "serving":
+                    docker_observe("stop", caddy_id)
+                if public is not None:
+                    public = close_public_after_stop(store, caddy_id)
+                if observed["phase"] == "serving":
+                    docker_observe("stop", app_id)
+                observe_pair(candidate, spec, plan, names, paths, roots, tls, prior, mode="remote-serve",
+                             app_running=False, proxy_running=False)
+                require(observe_stopped_rollout_schema(database, owner) == subject["sourceSchema"],
+                        "Stopped source schema differs from the reviewed plan; rollout remains held.")
+                source = auth_observation(candidate, spec, roots, names, "enrolled", maintenance=True)
+                require(source["IdentitySha256"] == prior["scopeIdentitySha256"],
+                        "Source enrollment differs from the committed Auth evidence.")
+                columns, material = rollout_material(paths, names, candidate)
+                store.record_rollout_step(op_id, "closed", material)
+                if intent["backupRequired"]:
+                    backup = rollout_verify_backup(store, pending, candidate, spec, roots, paths, names, source)
+                    snapshot = rollout_backup_path(candidate, paths, names, backup, source["IdentitySha256"])
+                    require(observe_stopped_rollout_schema(snapshot, owner) == subject["sourceSchema"]
+                            and rollout_record_inventory(snapshot, owner, columns)[1] ==
+                                rollout_record_inventory(database, owner, columns)[1],
+                            "Canonical pre-rollout backup does not contain the exact stopped schema and records.")
+                    store.record_effects(op_id, {"rolloutBackupId": backup["backupId"],
+                                                 "rolloutBackupInventorySha256": backup["backupInventorySha256"]})
+                    store.record_rollout_step(op_id, "backup-verified", public_module.digest(backup))
+                    result.update(backup)
+                if subject["operation"] == "migrate-schema":
+                    rollout_offline_job(store, successor, pending, capability, names, paths, predecessor_app=app_id)
+            require(observe_stopped_rollout_schema(database, owner) == subject["targetSchema"]
+                    and (admitted_before or rollout_material(paths, names, successor, columns)[1] == material),
+                    "Rollout changed protected SQLite records, keys, or control material.")
+            close_completed_jobs(store, pending, successor)
+            admitted = auth_observation(successor, successor_spec, roots, names, "enrolled")
+            require(admitted["IdentitySha256"] == prior["scopeIdentitySha256"],
+                    "Successor Auth observation changed the enrolled store identity.")
+            if "schema-verified" not in steps:
+                store.record_rollout_step(op_id, "schema-verified", intent["targetSchemaSha256"])
+            result.update(authPhase=admitted["phase"], accounts=str(admitted["accounts"]),
+                          keyCount=str(admitted["keyCount"]), earliestExpiry=admitted["earliestExpiry"])
+            if intent["recoveryReviewSha256"] is not None:
+                result["productionRecoveryReviewSha256"] = intent["recoveryReviewSha256"]
+            replacement = effects.get("appContainerId")
+            if app_id in docker_observe("container", "ls", "--all", "--quiet", "--no-trunc").splitlines():
+                require(not verified_effect_container(candidate, app_id, prior["appConfigSha256"])["State"]["Running"],
+                        "Predecessor must remain stopped during replacement.")
+                docker_observe("container", "rm", app_id)
+            assert_no_volume_writers(paths, allowed=() if replacement is None else (replacement,))
+            docker_observe("start", caddy_id)
+            if public is not None:
+                verify_started_proxy_closed(store, successor, plan, tls, caddy_id,
+                    prior["networkId"], prior["trustedProxyAddress"], prior["caddyConfigSha256"],
+                    prior["proxyConfigSha256"])
+            require(proxy_address(plan, caddy_id, prior["networkId"]) == prior["trustedProxyAddress"],
+                    "Private proxy peer changed; rollout remains held.")
+            if replacement is not None:
+                require(not verified_effect_container(successor, replacement, effects["appConfigSha256"])["State"]["Running"],
+                        "The retained successor must be stopped before reconciliation.")
+                docker_observe("start", replacement)
+                result["appContainerId"] = replacement
+            else:
+                result["appContainerId"] = start_application(
+                    store, pending, successor, successor_spec, plan, names, roots,
+                    prior["networkId"], prior["trustedProxyAddress"], "remote-serve")
+            private_health(successor, plan, tls)
+            observe_pair(successor, successor_spec, plan, names, paths, roots, tls, result,
+                         mode="remote-serve", app_running=True, proxy_running=True)
+            if "private-health" not in steps:
+                store.record_rollout_step(op_id, "private-health", public_module.digest(result["appContainerId"]))
+            if fd is not None:
+                scope = {"storeId": candidate["storeId"], "targetHostIdSha256": candidate["targetHostIdSha256"]}
+                _, _, window = observe_rollout_window(fd, name, scope, (0, 0))
+                if window != intent["successorWindowSha256"]:
+                    require("window-verified" not in steps, "Verified successor backup-window plan drifted.")
+                    window = refresh_rollout_window(fd, name, scope, (0, 0), intent["windowSha256"],
+                                                    intent["successor"], intent["recoveryReviewSha256"])
+                if "window-verified" not in steps:
+                    store.record_rollout_step(op_id, "window-verified", window)
+            return complete_runtime(store, successor, pending, roots, paths, result, names, public_update=public)
+        except (RuntimeError, DeploymentKitError, OSError, ValueError, sqlite3.Error, subprocess.TimeoutExpired):
+            held = store.inspect()
+            if held["pending"] is None or held["pending"]["operationId"] != op_id:
+                raise
+            stop_held_runtime(store, candidate, spec, held, operation_id=op_id)
+            try:
+                restored = columns is not None and restore_rollout_predecessor(
+                    store, candidate, spec, subject, context, columns, material, fd, name)
+            except (RuntimeError, DeploymentKitError, OSError, ValueError, sqlite3.Error, subprocess.TimeoutExpired):
+                held = store.inspect()
+                if held["pending"] is not None:
+                    stop_held_runtime(store, candidate, spec, held, operation_id=op_id)
+                raise
+            if restored:
+                raise RuntimeError("Rollout failed before successor admission; the proven-compatible "
+                                   "predecessor was restored with public traffic closed.")
+            raise
 
 
 def isolated_source_snapshot(store, candidate, spec, *, pending=None):
@@ -3549,14 +4251,14 @@ def verify_held_locks():
                 "Host transition lock identity changed while held.")
 
 
-def begin_runtime(store, action, *, public_intent=None):
+def begin_runtime(store, action, *, public_intent=None, rollout_intent=None):
     global active_scope_link
     if public_plan is not None:
         verify_held_locks()
         scope_module.guard_scope(public_plan.scope, public_route_root(), owner_root=store.owner_root)
     pending = store.begin(action, public_plan=public_plan.as_payload()
                           if public_plan is not None and action == "prepare" else None,
-                          public_intent=public_intent)
+                          public_intent=public_intent, rollout_intent=rollout_intent)
     if public_plan is not None:
         active_scope_link = scope_module.create_link(public_plan.scope, public_route_root(), store.root.name,
             pending, store.inspect()["publicIngress"], owner_root=store.owner_root)
@@ -3573,11 +4275,15 @@ def verify_public_link(store):
                                  owner_root=store.owner_root)
 
 
-def finish_runtime(store, pending, *, evidence, public_update=None):
+def finish_runtime(store, pending, *, evidence, public_update=None, rolled_back=False):
     if public_plan is not None:
         verify_public_link(store)
-    result = store.complete(pending["operationId"], identity=store._expected_identity(),
-                            evidence=evidence, public_update=public_update)
+    if pending["action"] == "rollout":
+        result = store.commit_rollout(pending["operationId"], evidence=evidence, public_update=public_update,
+                                      rolled_back=rolled_back)
+    else:
+        result = store.complete(pending["operationId"], identity=store._expected_identity(),
+                                evidence=evidence, public_update=public_update)
     if public_plan is not None:
         verify_held_locks()
         scope_module.finish_link(public_plan.scope, public_route_root(), active_scope_link,
@@ -3778,8 +4484,10 @@ if request["production"] is True:
         require(request["authorization"] == "" and request["routeAuthorization"] == "",
                 "Boot recovery cannot use interactive Production or route authority.")
     else:
-        state_module.validate_production_authority(operation, request["authorization"], request["routeAuthorization"],
-                                                  (request.get("evidence") or {}).get("publicAction"))
+        inputs = request.get("evidence") or {}
+        state_module.validate_production_authority(
+            operation, request["authorization"], request["routeAuthorization"],
+            "public-reactivate" if operation == "rollout" and "publicIntent" in inputs else inputs.get("publicAction"))
 else:
     require(production_binding is None and request["authorization"] == "" and request["routeAuthorization"] == "",
             "Production custody requires explicit Production mode.")
@@ -3835,7 +4543,7 @@ try:
         else:
             recovery_review_sha = state_module.production_recovery_admission(
                 operation, request["production"], request.get("evidence") or {}, candidate)
-        if public_plan is not None and operation not in ("observe", "select", "recover-stop", "public-reconcile", "public-rollback", "public-reconcile-link", "public-cleanup-link", "connector-reconcile-plan", "connector-cleanup-link", "connector-recover-stop"):
+        if public_plan is not None and operation not in ("observe", "select", "recover-stop", "public-reconcile", "public-rollback", "public-reconcile-link", "public-cleanup-link", "connector-reconcile-plan", "connector-cleanup-link", "connector-recover-stop", "rollout-prepare", "rollout"):
             scope_module.guard_scope(public_plan.scope, public_route_root(), owner_root=store.owner_root)
         if operation == "reserve":
             result = store.reserve()
@@ -3844,6 +4552,9 @@ try:
                                    request["evidence"].get("inputs"))
         elif operation == "inspect":
             result = store.inspect()
+        elif operation in ("rollout-prepare", "rollout"):
+            result = protected_rollout_host(store, candidate, request["evidence"]["preparation"],
+                                            request["evidence"], apply=operation == "rollout")
         elif operation == "boot-reconcile":
             result = boot_reconcile(store, candidate, request["evidence"]["preparation"],
                                     recovery_review_sha)
@@ -3878,6 +4589,16 @@ try:
                 request["evidence"]["publicIntent"], request["evidence"]["provider"],
                 request["evidence"]["publicAction"], rollback=operation == "public-rollback")
         elif operation in public_module.PUBLIC_ACTIONS:
+            public_inputs = request["evidence"]
+            if "rolloutOperationId" in public_inputs:
+                current = store.inspect()
+                last = current["lastResult"]
+                require(current["phase"] == "serving" and last["action"] == "rollout"
+                        and "rolloutRolledBack" not in last
+                        and last["operationId"] == public_inputs["rolloutOperationId"]
+                        and last["rolloutIntent"]["publicReactivationSha256"] == public_module.digest({
+                            "intent": public_inputs["publicIntent"], "provider": public_inputs["provider"]}),
+                        "Public reactivation differs from the exact just-committed rollout.")
             if request["production"] and operation != "public-remove":
                 current = store.inspect()
                 require(recovery_review_sha is not None and current["phase"] == "serving" and
@@ -3992,19 +4713,155 @@ class RemoteAuthHostDriver:
         # require proven closure before stopped custody or runtime replacement.
         with tunnel.session_lock(self._forward_scope()) as directory:
             receipt = self._read_forward(directory)
-            if action != "arm" and (receipt is not None and receipt["state"] != "stopped" or
-                                   not tunnel.port_available(self._forward_scope()["localPort"])):
-                raise DeploymentKitError("Close the exact private Auth forward before this lifecycle operation.")
+            if action == "arm":
+                if (receipt is not None and receipt["state"] != "stopped"
+                        and (receipt["state"] != "ready"
+                             or not tunnel.control(directory, receipt, "check"))):
+                    raise DeploymentKitError(
+                        "Exact private Auth forward is uncertain; inspect it before arming."
+                    )
+            elif receipt is not None and receipt["state"] != "stopped":
+                raise DeploymentKitError(
+                    "Close the exact private Auth forward before this lifecycle operation."
+                )
             return self._run(action, evidence=evidence, operation_id=operation_id,
                              **({"authorization": authorization} if self.production else {}))
+
+    def rollout_prepare(self, preparation: RemoteAuthPreparation, publication: dict[str, Any], *,
+                        successor_review: dict[str, Any] | None, backup: bool, backup_window: str | None,
+                        api_token: str = "", preplan_freeze: str = "") -> tuple[dict, dict, dict | None]:
+        from .cloudflare_ingress import (
+            cloudflare_api, cloudflare_ingress_status, protected_provider_intent,
+            protected_provider_freeze_acknowledgement, review_protected_provider_plan,
+        )
+        from .image_transfer import inspect_local_registry_image
+        from .remote_auth_state import rollout_schema_capability
+
+        preparation.validate_candidate(self.candidate)
+        if (publication.get("projectRepository") != self.candidate.owner_repo
+                or publication.get("appSlug") != self.candidate.app_slug
+                or publication.get("publisherRecord") != "matched"):
+            raise DeploymentKitError("Publication does not match the protected Project and app.")
+        image, image_id = publication["registryImage"], publication["recordedLocalImageId"]
+        inspected = inspect_local_registry_image(image)
+        capability = rollout_schema_capability(inspected, image, image_id.removeprefix("sha256:"))
+        inputs = {"preparation": preparation.as_payload(), "successor": {
+            "imageReference": image, "imageConfigIdSha256": image_id.removeprefix("sha256:"),
+            "productionRecoveryReview": successor_review, "schemaCapability": capability,
+            "migrationMountsSupported": not (set(inspected["Config"].get("Volumes") or {}) - {"/data"}),
+        }, "backup": backup, "backupWindow": backup_window}
+        reviewed = None
+        current = self.inspect()
+        route = preparation.public_ingress
+        public = current.get("publicIngress")
+        if isinstance(public, dict) and public["exposure"] == "open":
+            if route is None or public["plan"] != route.as_payload() or not api_token:
+                raise DeploymentKitError("Exact existing public route and provider access are required.")
+            host = cloudflare_ingress_status(self.target_name, route.scope)
+            provider = public["binding"]
+            if any(host.get(key) != provider[key] for key in ("accountId", "zoneId", "tunnelId")):
+                raise DeploymentKitError("Public provider differs from committed rollout custody.")
+            config = cloudflare_api.get_tunnel_configuration(api_token, provider["accountId"], provider["tunnelId"])
+            dns = cloudflare_api.list_dns_records(api_token, provider["zoneId"], name=route.authority)
+            reviewed = review_protected_provider_plan(route, host, "public-reactivate", provider,
+                                                     config, dns, preplan_freeze=preplan_freeze)
+            inputs.update(publicIntent=protected_provider_intent(
+                reviewed, route, host, "public-reactivate", provider, config, dns,
+                freeze_ack=protected_provider_freeze_acknowledgement(reviewed)), provider=reviewed["provider"])
+        host_plan = self._run("rollout-prepare", evidence=inputs)
+        if host_plan.get("rolloutIntent", {}).get("sequence") != current["sequence"]:
+            raise DeploymentKitError("Protected owner changed while preparing the rollout.")
+        return host_plan, inputs, reviewed
+
+    def rollout_apply(self, preparation: RemoteAuthPreparation, host_plan: dict[str, Any],
+                      inputs: dict[str, Any], reviewed_public: dict[str, Any] | None, *,
+                      write_authorization: str, authorization: str, route_authorization: str = "",
+                      api_token: str = "", on_commit: Callable[[dict[str, str]], None] | None = None) -> dict[str, Any]:
+        from .cloudflare_ingress import protected_provider_freeze_acknowledgement
+        from .image_transfer import transfer_image
+
+        self._require_app_authority(authorization)
+        restore_public = host_plan["rolloutIntent"]["restorePublic"]
+        if (write_authorization != ("[PRODUCTION WRITE]" if self.production else "[APP DEPLOY WRITE]")
+                or route_authorization != ("[PUBLIC INGRESS ROUTE WRITE]" if restore_public else "")
+                or restore_public != (reviewed_public is not None)):
+            raise DeploymentKitError("The exact reviewed rollout and route authorities are required.")
+        successor = inputs["successor"]
+        intent = host_plan["rolloutIntent"]
+        expected_id = "sha256:" + successor["imageConfigIdSha256"]
+        successor_candidate = RemoteAuthCandidate.from_payload({**self.candidate.as_payload(), **intent["successor"]})
+        driver = RemoteAuthHostDriver(self.target_name, successor_candidate, non_production=self.non_production,
+            production=self.production, production_recovery_review=successor["productionRecoveryReview"])
+        args = {**inputs, "expectedState": host_plan["expectedState"], "writeAuthorization": write_authorization}
+        if restore_public and not self.production:
+            args["publicWriteAuthorization"] = route_authorization
+        with tunnel.session_lock(self._forward_scope()) as directory:
+            self._require_forward_closed(directory, "Close the exact private Auth forward before rollout.")
+            reviewed_now = self._run("rollout-prepare", evidence=inputs)
+            if reviewed_now != host_plan:
+                raise DeploymentKitError("The exact reviewed host plan changed before image transfer.")
+            transferred = transfer_image(self.target_name, successor["imageReference"])
+            if (transferred.get("registryDigest") != successor["imageReference"]
+                    or transferred.get("remoteImageId") != expected_id):
+                raise DeploymentKitError("Transferred image differs from the reviewed release.")
+            try:
+                result = self._run("rollout", evidence=args,
+                                   authorization=authorization if self.production else "",
+                                   route_authorization=route_authorization if self.production else "")
+            except DeploymentKitError as error:
+                # An SSH acknowledgement can disappear after the atomic release commit.
+                # The successor has to prove this exact transition, not just that it is serving.
+                try:
+                    result = driver.inspect()
+                except DeploymentKitError:
+                    try:
+                        last = self.inspect().get("lastResult") or {}
+                    except DeploymentKitError:
+                        raise error from None
+                    if last.get("rolloutRolledBack") is True and last.get("rolloutIntent") == intent:
+                        raise DeploymentKitError(
+                            "Rollout failed before successor admission. The predecessor was restored with "
+                            "public traffic closed; correct the successor and prepare a new rollout.") from None
+                    raise error from None
+            last = result.get("lastResult") or {}
+            if (result.get("phase") != "serving" or last.get("action") != "rollout" or "rolloutRolledBack" in last
+                    or last.get("rolloutIntent") != intent or last.get("sequence") != intent["sequence"] + 1):
+                raise DeploymentKitError("The host did not return the exact committed rollout.")
+            if on_commit is not None:
+                try:
+                    on_commit(intent["successor"])
+                except (DeploymentKitError, OSError, ValueError) as error:
+                    raise DeploymentKitError(
+                        f"Exact successor committed on the host; operator plan update failed for "
+                        f"rollout {last['operationId']}. Public reactivation was not attempted. Set the plan's "
+                        f"preparation.imageReference to {successor['imageReference']} and its candidate release "
+                        f"to {json.dumps(intent['successor'], sort_keys=True)}.") from error
+        response = {"phase": "serving", "release": intent["successor"],
+                    "operationId": last["operationId"],
+                    "publicExposure": (result.get("publicIngress") or {}).get("exposure", "not-configured")}
+        if reviewed_public is not None:
+            successor_spec = RemoteAuthPreparation.from_payload({
+                **preparation.as_payload(), "imageReference": successor["imageReference"]})
+            try:
+                route_result = driver.public_transition(successor_spec, reviewed_public, api_token=api_token,
+                    authorization=authorization if self.production else route_authorization,
+                    route_authorization=route_authorization if self.production else "",
+                    freeze_ack=protected_provider_freeze_acknowledgement(reviewed_public),
+                    rollout_operation_id=response["operationId"])
+            except DeploymentKitError as error:
+                raise DeploymentKitError(
+                    "The successor committed privately but public reactivation failed. Inspect it, then use "
+                    "remote-auth public-reconcile or a newly reviewed public-reactivate: " + str(error)) from error
+            if (route_result.get("publicIngress") or {}).get("exposure") != "open":
+                raise DeploymentKitError("The successor committed privately but public reactivation was not verified.")
+            response["publicExposure"] = "open"
+        return response
 
 
     def isolated_recovery_plan(self, preparation, selection):
         preparation.validate_candidate(self.candidate)
         with tunnel.session_lock(self._forward_scope()) as directory:
-            receipt=self._read_forward(directory)
-            if (receipt is not None and receipt["state"]!="stopped") or not tunnel.port_available(self._forward_scope()["localPort"]):
-                raise DeploymentKitError("Close exact source private forward before isolated recovery review.")
+            self._require_forward_closed(directory, "Close exact source private forward before isolated recovery review.")
             return self._run("recovery-plan",evidence={"preparation":preparation.as_payload(),
                                                       "recoverySelection":selection})
 
@@ -4014,9 +4871,7 @@ class RemoteAuthHostDriver:
         if self.production or restore_authorization!=isolated_recovery_authorization(reviewed):
             raise DeploymentKitError("Exact private non-Production isolated recovery authorization required.")
         with tunnel.session_lock(self._forward_scope()) as directory:
-            receipt=self._read_forward(directory)
-            if (receipt is not None and receipt["state"]!="stopped") or not tunnel.port_available(self._forward_scope()["localPort"]):
-                raise DeploymentKitError("Close exact source private forward before isolated recovery.")
+            self._require_forward_closed(directory, "Close exact source private forward before isolated recovery.")
             return self._run("recovery-prepare",evidence={"preparation":preparation.as_payload(),
                 "recoveryIntent":reviewed,"restoreAuthorization":restore_authorization})
 
@@ -4027,9 +4882,7 @@ class RemoteAuthHostDriver:
         if self.production or restore_authorization!=isolated_completion_authorization(operation_id,reviewed,completion_sha256):
             raise DeploymentKitError("Exact reviewed completion authorization required.")
         with tunnel.session_lock(self._forward_scope()) as directory:
-            receipt=self._read_forward(directory)
-            if (receipt is not None and receipt["state"]!="stopped") or not tunnel.port_available(self._forward_scope()["localPort"]):
-                raise DeploymentKitError("Close exact source private forward before isolated recovery completion.")
+            self._require_forward_closed(directory, "Close exact source private forward before isolated recovery completion.")
             return self._run("recovery-complete",operation_id=operation_id,evidence={
                 "preparation":preparation.as_payload(),"recoveryIntent":reviewed,
                 "completionSha256":completion_sha256,"restoreAuthorization":restore_authorization})
@@ -4046,9 +4899,7 @@ class RemoteAuthHostDriver:
                   "restoreAuthorization":restore_authorization}
         if action=="recovery-start": evidence["syntheticProvider"]=synthetic_provider
         with tunnel.session_lock(self._forward_scope()) as directory:
-            receipt=self._read_forward(directory)
-            if (receipt is not None and receipt["state"]!="stopped") or not tunnel.port_available(self._forward_scope()["localPort"]):
-                raise DeploymentKitError("Close exact source private forward before isolated runtime operation.")
+            self._require_forward_closed(directory, "Close exact source private forward before isolated runtime operation.")
             return self._run(action,operation_id=operation_id,evidence=evidence)
 
     def isolated_recovery_observe(self, preparation, *, operation_id):
@@ -4099,10 +4950,7 @@ class RemoteAuthHostDriver:
             raise DeploymentKitError("Exact scope freeze required before connector planning.")
         provider, provider_sha = self._connector_provider_snapshot(preparation, api_token)
         with tunnel.session_lock(self._forward_scope()) as directory:
-            receipt = self._read_forward(directory)
-            if ((receipt is not None and receipt["state"] != "stopped") or
-                    not tunnel.port_available(self._forward_scope()["localPort"])):
-                raise DeploymentKitError("Close the exact private Auth forward before connector maintenance.")
+            self._require_forward_closed(directory, "Close the exact private Auth forward before connector maintenance.")
             facts = self._run("connector-maintenance-plan", evidence={"preparation": preparation.as_payload(),
                 "provider": provider, "providerStateSha256": provider_sha})
         if self._connector_provider_snapshot(preparation, api_token) != (provider, provider_sha):
@@ -4184,10 +5032,9 @@ class RemoteAuthHostDriver:
         if not self.production or preparation.public_ingress is None or host_authorization != "[HOST PUBLIC INGRESS WRITE]":
             raise DeploymentKitError("Exact Production and host ingress stop-only authority required.")
         with tunnel.session_lock(self._forward_scope()) as directory:
-            receipt = self._read_forward(directory)
-            if ((receipt is not None and receipt["state"] != "stopped") or
-                    not tunnel.port_available(self._forward_scope()["localPort"])):
-                raise DeploymentKitError("Close the exact private Auth forward before connector stop-only recovery.")
+            self._require_forward_closed(
+                directory, "Close the exact private Auth forward before connector stop-only recovery."
+            )
             return self._run("connector-recover-stop", operation_id=operation_id,
                 evidence={"preparation": preparation.as_payload(), "hostAuthorization": host_authorization},
                 authorization=authorization)
@@ -4297,7 +5144,7 @@ class RemoteAuthHostDriver:
 
     def public_transition(self, preparation: RemoteAuthPreparation, reviewed: dict[str, Any],
                           *, api_token: str, authorization: str, freeze_ack: str,
-                          route_authorization: str = "") -> dict[str, Any]:
+                          route_authorization: str = "", rollout_operation_id: str | None = None) -> dict[str, Any]:
         """Internal typed protected operation; no provider token crosses SSH."""
         from .cloudflare_ingress import (
             cloudflare_ingress_status, protected_provider_intent, execute_protected_provider_steps,
@@ -4324,9 +5171,15 @@ class RemoteAuthHostDriver:
         dns = reviewed["previousDns"]
         intent = protected_provider_intent(reviewed, route, host, action, reviewed["priorBinding"],
             reviewed["previousConfig"], [] if dns is None else [dns], freeze_ack=freeze_ack)
-        program = render_remote_state_program(action, self.candidate, evidence=self._recovery_evidence(action, {
+        inputs = {
             "preparation": preparation.as_payload(), "publicIntent": intent,
-            "provider": reviewed["provider"]}), non_production=self.non_production,
+            "provider": reviewed["provider"]}
+        if rollout_operation_id is not None:
+            if action != "public-reactivate":
+                raise DeploymentKitError("Only reactivation can continue a committed rollout.")
+            inputs["rolloutOperationId"] = rollout_operation_id
+        program = render_remote_state_program(action, self.candidate, evidence=self._recovery_evidence(action, inputs),
+            non_production=self.non_production,
             **self._production_render_args(authorization, route_authorization))
         def execute(client):
             binding = execute_protected_provider_steps(
@@ -4468,10 +5321,7 @@ class RemoteAuthHostDriver:
         command = tunnel_ssh_args(profile, peer,
             command="sudo -n python3 -c " + shlex.quote(public_session.BOOTSTRAP))
         with tunnel.session_lock(self._forward_scope()) as directory:
-            receipt = self._read_forward(directory)
-            if ((receipt is not None and receipt["state"] != "stopped") or
-                    not tunnel.port_available(self._forward_scope()["localPort"])):
-                raise DeploymentKitError("Close the exact private Auth forward before public transition.")
+            self._require_forward_closed(directory, "Close the exact private Auth forward before public transition.")
             with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                   stderr=subprocess.DEVNULL) as child:
                 def verify_transport():
@@ -4528,6 +5378,11 @@ class RemoteAuthHostDriver:
         return tunnel.read_receipt(directory, self._forward_scope(),
                                    binding_validator=self._validate_forward_binding)
 
+    def _require_forward_closed(self, directory: Path, message: str) -> None:
+        receipt = self._read_forward(directory)
+        if receipt is not None and receipt["state"] != "stopped":
+            raise DeploymentKitError(message)
+
     def _forward_health(self, port: int, ca: bytes) -> str:
         origin = urlsplit(self.candidate.public_origin)
         context = ssl.create_default_context(cadata=ca.decode("ascii"))
@@ -4555,7 +5410,7 @@ class RemoteAuthHostDriver:
             return "transport-error"
 
     def open_forward(self, preparation: RemoteAuthPreparation, ca_file: Path, *,
-                     authorization: str = "") -> dict[str, Any]:
+                     authorization: str = "", local_port: int | None = None) -> dict[str, Any]:
         if self.production:
             validate_production_authority("forward-open", authorization)
         elif authorization:
@@ -4571,11 +5426,15 @@ class RemoteAuthHostDriver:
         if not 0 < len(ca) <= 1048576 or hashlib.sha256(ca).hexdigest() != preparation.runtime.ca_sha256:
             raise DeploymentKitError("Local TLS CA differs from the exact private runtime plan.")
         scope = self._forward_scope()
+        bind_port = scope["localPort"] if local_port is None else tunnel.scope_for(
+            self.target_name, self.candidate.owner_repo, self.candidate.app_slug,
+            self.candidate.environment, local_port
+        )["localPort"]
         with tunnel.session_lock(scope) as directory:
             existing = self._read_forward(directory)
             if existing is not None and existing["state"] != "stopped":
                 raise DeploymentKitError("Existing or uncertain private Auth forward; close it first.")
-            if not tunnel.port_available(scope["localPort"]):
+            if not tunnel.port_available(bind_port):
                 raise DeploymentKitError("Exact local HTTPS port is occupied or unavailable.")
             transport = self._verified_transport()
             profile, fingerprint, peer = transport
@@ -4587,7 +5446,7 @@ class RemoteAuthHostDriver:
             self._validate_forward_binding(binding)
             if binding["specSha256"] != self.candidate.spec_sha256 or binding["remotePort"] != preparation.runtime.loopback_port:
                 raise DeploymentKitError("Observed private proxy differs from the approved plan.")
-            receipt = {"schema": 1, "scope": scope, "token": secrets.token_hex(6),
+            receipt = {"schema": 1, "scope": scope, "bindPort": bind_port, "token": secrets.token_hex(6),
                        "state": "starting", "observation": {
                            "peer": peer, "user": profile["user"], "sshPort": profile["port"],
                            "trust": fingerprint, "binding": binding}}
@@ -4602,7 +5461,7 @@ class RemoteAuthHostDriver:
                     "-M", "-S", str(sock), "-o", "ControlPersist=no", "-o", "GatewayPorts=no",
                     "-o", "ExitOnForwardFailure=yes", "-o", "StreamLocalBindUnlink=no",
                     "-N", "-T", "-f",
-                    "-L", f'127.0.0.1:{scope["localPort"]}:127.0.0.1:{binding["remotePort"]}', args[-2],
+                    "-L", f'127.0.0.1:{bind_port}:127.0.0.1:{binding["remotePort"]}', args[-2],
                 ]
                 if bounded(args).returncode:
                     if not sock.exists() and not sock.is_symlink() and not any(
@@ -4614,7 +5473,7 @@ class RemoteAuthHostDriver:
                 observed_health = "master-not-ready"
                 while True:
                     if tunnel.control(directory, receipt, "check"):
-                        observed_health = self._forward_health(scope["localPort"], ca)
+                        observed_health = self._forward_health(bind_port, ca)
                         if observed_health == "healthy":
                             break
                         if observed_health.startswith("certificate-verification-"):
@@ -4634,7 +5493,7 @@ class RemoteAuthHostDriver:
                 tunnel.save_receipt(directory, receipt)
                 ready = True
             finally:
-                if not ready and not tunnel.close_owned(directory, receipt):
+                if not ready and not tunnel.close_owned(directory, receipt, verify_local_port=False):
                     raise DeploymentKitError("Private forward closure unverified; preserve receipt and inspect.")
             return {"state": "ready-at-observation", "url": self.candidate.public_origin}
 
@@ -4642,10 +5501,8 @@ class RemoteAuthHostDriver:
         scope = self._forward_scope()
         with tunnel.session_lock(scope) as directory:
             receipt = self._read_forward(directory)
-            if receipt is not None and not tunnel.close_owned(directory, receipt):
+            if receipt is not None and not tunnel.close_owned(directory, receipt, verify_local_port=False):
                 raise DeploymentKitError("Private forward closure unverified; preserve receipt and inspect.")
-            if not tunnel.port_available(scope["localPort"]):
-                raise DeploymentKitError("Exact local HTTPS listener has not closed.")
             return {"state": "stopped"}
 
     def _verified_transport(self) -> tuple[dict, str, str]:
@@ -4671,6 +5528,7 @@ class RemoteAuthHostDriver:
         evidence: dict[str, Any] | None = None,
         transport: tuple[dict, str, str] | None = None,
         authorization: str = "",
+        route_authorization: str = "",
     ) -> dict[str, Any]:
         # Validate and render all typed inputs before contacting a target.
         if operation in PUBLIC_ACTIONS or operation in ("public-reconcile", "public-rollback", "connector-maintenance", *CONNECTOR_RECOVERY_ACTIONS, *LINK_ACTIONS):
@@ -4682,7 +5540,7 @@ class RemoteAuthHostDriver:
         program = render_remote_state_program(operation, self.candidate,
                                               operation_id=operation_id, evidence=self._recovery_evidence(operation, evidence),
                                               non_production=self.non_production,
-                                              **self._production_render_args(authorization))
+                                              **self._production_render_args(authorization, route_authorization))
         if transport is None:
             profile, fingerprint, peer = self._verified_transport()
         else:
@@ -4699,7 +5557,7 @@ class RemoteAuthHostDriver:
                 input=program.encode("utf-8"),
                 capture_output=True,
                 check=False,
-                timeout=120,
+                timeout=300 if operation == "rollout" else 120,
             )
         except subprocess.TimeoutExpired as exc:
             raise DeploymentKitError(
@@ -4713,7 +5571,7 @@ class RemoteAuthHostDriver:
         if completed.returncode != 0:
             # Do not emit remote tracebacks from operations carrying private input.
             detail = (f"SSH exit {completed.returncode}; inspect protected journal"
-                      if operation in {"prepare", "enroll", "arm", "select", *ISOLATED_RECOVERY_ACTIONS}
+                      if operation in {"prepare", "enroll", "arm", "select", "rollout", *ISOLATED_RECOVERY_ACTIONS}
                       else stderr.strip() or f"SSH exit {completed.returncode}")
             raise DeploymentKitError(f"Remote Auth {operation} failed: {detail}")
         try:
@@ -4751,7 +5609,127 @@ def _write_private_provider_plan(path: Path, value: dict[str, Any]) -> None:
         raise DeploymentKitError("Cannot create exact new private provider plan; choose an unused path.") from error
 
 
+def _advance_rollout_operator_plan(path: Path, previous: bytes, updated: dict[str, Any]) -> None:
+    path = path.absolute()
+    info = path.lstat()
+    parent = path.parent.stat()
+    if (path.resolve() != path or parent.st_uid != os.getuid() or parent.st_mode & 0o022
+            or _read_reviewed_input(path, private=True, limit=16384) != previous):
+        raise DeploymentKitError("The host committed; the private operator plan changed and was not overwritten.")
+    temporary = path.with_name(".remote-rollout-" + secrets.token_hex(16))
+    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            os.fchmod(stream.fileno(), stat.S_IMODE(info.st_mode))
+            stream.write((json.dumps(updated, sort_keys=True, indent=2) + "\n").encode("ascii"))
+            stream.flush()
+            os.fsync(stream.fileno())
+        if _read_reviewed_input(path, private=True, limit=16384) != previous:
+            raise DeploymentKitError("The host committed; the private operator plan changed before replacement.")
+        os.replace(temporary, path)
+        directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+        if _read_private_json(path) != updated:
+            raise DeploymentKitError("The host committed; private successor plan readback did not verify.")
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def _rollout_main(argv: list[str]) -> int:
+    from .application_publication_status import publication_status
+    from .cloudflare_ingress import CLOUDFLARE_API_TOKEN_ENV
+    from .remote_auth_public import digest
+
+    parser = argparse.ArgumentParser(prog="project-forge-deploy remote-auth")
+    parser.add_argument("action", choices=("rollout-status", "rollout-prepare", "rollout"))
+    parser.add_argument("--plan", type=Path, required=True)
+    parser.add_argument("--owner-repo", required=True)
+    parser.add_argument("--environment", required=True)
+    parser.add_argument("--production", action="store_true")
+    parser.add_argument("--publication-run-id", type=int)
+    parser.add_argument("--source-commit")
+    parser.add_argument("--successor-review", type=Path)
+    window = parser.add_mutually_exclusive_group()
+    window.add_argument("--backup-window")
+    window.add_argument("--no-backup-window", action="store_true")
+    parser.add_argument("--without-backup", action="store_true")
+    parser.add_argument("--freeze", default="")
+    parser.add_argument("--expected-state")
+    parser.add_argument("--write-authorize", default="")
+    parser.add_argument("--authorize", default="")
+    parser.add_argument("--route-authorize", default="")
+    args = parser.parse_args(argv)
+    try:
+        original = _read_reviewed_input(args.plan, private=True, limit=16384)
+        plan = json.loads(original, object_pairs_hook=tunnel._unique)
+        if not isinstance(plan, dict) or set(plan) != {"target", "candidate", "preparation"}:
+            raise DeploymentKitError("Exact target/candidate/preparation plan required.")
+        candidate = RemoteAuthCandidate.from_payload(plan["candidate"])
+        if (candidate.owner_repo != args.owner_repo or candidate.environment != args.environment
+                or not isinstance(plan["target"], str)):
+            raise DeploymentKitError("Remote rollout plan belongs to another Project or environment.")
+        spec = RemoteAuthPreparation.from_payload(plan["preparation"])
+        spec.validate_candidate(candidate)
+        driver = RemoteAuthHostDriver(plan["target"], candidate,
+                                      production=args.production, non_production=not args.production)
+        applying = args.action == "rollout"
+        if applying != bool(args.expected_state) or (not applying and any(
+                (args.write_authorize, args.authorize, args.route_authorize))):
+            raise DeploymentKitError("Only apply accepts exact reviewed state and mutation authority.")
+        if args.action == "rollout-status":
+            if any((args.publication_run_id, args.source_commit, args.successor_review,
+                    args.backup_window, args.no_backup_window, args.without_backup, args.freeze)):
+                raise DeploymentKitError("Status does not accept successor or rollout settings.")
+            status = driver.inspect()
+            result = {"phase": status["phase"], "holdReasons": status["holdReasons"],
+                      "release": {key: status[key] for key in ("imageConfigIdSha256", "specSha256")},
+                      "publicExposure": (status.get("publicIngress") or {}).get("exposure", "not-configured")}
+        else:
+            if (not isinstance(args.publication_run_id, int) or args.publication_run_id <= 0
+                    or not isinstance(args.source_commit, str) or not re.fullmatch(r"[0-9a-f]{40}", args.source_commit)
+                    or args.production != (args.successor_review is not None)
+                    or bool(args.backup_window) == args.no_backup_window):
+                raise DeploymentKitError("Exact publication run, source commit and Production-only successor review required.")
+            receipt = publication_status(args.owner_repo, args.publication_run_id)
+            if receipt["sourceCommit"] != args.source_commit:
+                raise DeploymentKitError("Publication receipt does not identify the exact checked-out Project commit.")
+            token = os.environ.get(CLOUDFLARE_API_TOKEN_ENV, "")
+            host_plan, inputs, reviewed = driver.rollout_prepare(
+                spec, receipt, successor_review=_read_private_json(args.successor_review) if args.successor_review else None,
+                backup=not args.without_backup, backup_window=args.backup_window, api_token=token,
+                preplan_freeze=args.freeze)
+            expected = digest({"hostPlan": host_plan, "publication": receipt})
+            if applying:
+                if args.expected_state != expected:
+                    raise DeploymentKitError("Publication or exact remote rollout plan changed since confirmation.")
+                if _read_reviewed_input(args.plan, private=True, limit=16384) != original:
+                    raise DeploymentKitError("The private operator plan changed since preparation.")
+                def advance_plan(release: dict[str, str]) -> None:
+                    _advance_rollout_operator_plan(args.plan, original, {
+                        **plan, "candidate": {**plan["candidate"], **release},
+                        "preparation": {**plan["preparation"], "imageReference": receipt["registryImage"]},
+                    })
+
+                result = driver.rollout_apply(spec, host_plan, inputs, reviewed, write_authorization=args.write_authorize,
+                                             authorization=args.authorize, route_authorization=args.route_authorize,
+                                             api_token=token, on_commit=advance_plan)
+            else:
+                result = {**host_plan, "expectedState": expected, "publicationRunId": args.publication_run_id,
+                          "sourceCommit": args.source_commit, "production": args.production}
+        print(json.dumps(result, sort_keys=True))
+        return 0
+    except (DeploymentKitError, OSError, ValueError) as error:
+        print(f"Protected remote rollout refused: {error}", file=sys.stderr)
+        return 2
+
+
 def main(argv: list[str] | None = None) -> int:
+    argv = sys.argv[1:] if argv is None else argv
+    if argv and argv[0] in ("rollout-status", "rollout-prepare", "rollout"):
+        return _rollout_main(argv)
     parser = argparse.ArgumentParser(prog="project-forge-deploy remote-auth",
         description="Protected remote Auth lifecycle with explicit Production classification and authority.")
     parser.add_argument("action", choices=("reserve", "prepare", "inspect", "observe", "capture-start",
@@ -4782,6 +5760,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--selection-file", type=Path, help="Private explicitly selected capture JSON for enrollment")
     parser.add_argument("--operation-id", help="Exact observed pending operation ID for stop-only recovery")
     parser.add_argument("--ca-file", type=Path, help="Reviewed public TLS CA for preparation or forwarding")
+    parser.add_argument("--local-port", type=int, help="Optional workstation loopback port for forward-open")
     parser.add_argument("--certificate-file", type=Path)
     parser.add_argument("--key-file", type=Path)
     parser.add_argument("--client-secret-file", type=Path)
@@ -4852,6 +5831,7 @@ def main(argv: list[str] | None = None) -> int:
                 "recovery-stop-only", *LINK_ACTIONS, *CONNECTOR_RECOVERY_ACTIONS))
                 or (args.selection_file is not None) != (args.action == "enroll")
                 or (args.ca_file is not None) != (args.action == "forward-open" or preparing_runtime)
+                or (args.local_port is not None and args.action != "forward-open")
                 or (not all(private_files) if preparing_runtime else any(private_files))):
             raise DeploymentKitError("Supply only the exact files required for the selected remote Auth action.")
         if recovery_action:
@@ -4954,6 +5934,7 @@ def main(argv: list[str] | None = None) -> int:
             result = driver.observe(spec)
         elif args.action == "forward-open":
             result = driver.open_forward(spec, args.ca_file,
+                                         local_port=args.local_port,
                                          **({"authorization": args.authorize} if args.production else {}))
         elif args.action == "forward-close":
             result = driver.close_forward()

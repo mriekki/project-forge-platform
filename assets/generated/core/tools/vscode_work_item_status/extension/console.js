@@ -2005,6 +2005,78 @@ function activateConsole(context, vscode, deps) {
       .map(row=>row.name+'='+row.status).join(', ');
     return 'Global subagent routing (Luna / Terra): '+report.state+(detail?' · '+detail:'');
   }
+  async function initializeBacklog(folder) {
+    const root=folder.uri.fsPath;
+    const manifestFile=safeFile(root,'PROJECT_BOOTSTRAP.json');
+    if(isSource(root)||!manifestFile) return;
+    const actionNeeded=message=>{
+      channel.appendLine('Initial GitHub backlog: '+message);
+      channel.show(true);
+    };
+    let manifest;
+    try {manifest=JSON.parse(fs.readFileSync(manifestFile,'utf8'));}
+    catch {actionNeeded('generated manifest unavailable; inspect /setup status.');return;}
+    if(manifest?.schemaVersion!==2||manifest.state!=='generated'||
+        manifest.generation?.workItemSource!=='github-issues') return;
+    ensureSelected(folder);
+    const source=await workspaceSource(root);
+    if(source.error||source.source!=='github-issues') {
+      actionNeeded('tracker authority is unavailable or differs from the generated manifest; reconcile before initialization.');
+      return;
+    }
+    const relative='tools/project-forge-core/forge_cli.py';
+    const previewArgs=['sync-issues','--initialize','--dry-run','--json'];
+    const result=await python(root,relative,previewArgs,180000);
+    ensureSelected(folder);
+    let preview;
+    try {if(result.ok) preview=JSON.parse(result.value);} catch {}
+    const expectedRepo=manifest.project?.repository;
+    const validId=id=>typeof id==='string'&&/^(FB|EN)-[A-Z0-9]+(?:-[A-Z0-9]+)*$/.test(id);
+    if(preview?.status!=='DRY_RUN'||preview.remoteObserved!==true||preview.writes!==false||
+        typeof expectedRepo!=='string'||typeof preview.repo!=='string'||
+        preview.repo.toLowerCase()!==expectedRepo.toLowerCase()||
+        !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(preview.repo)||
+        !/^[a-f0-9]{64}$/.test(preview.planSha256)||typeof preview.createLabel!=='boolean'||
+        !Array.isArray(preview.items)||!preview.items.every(row=>row&&validId(row.id)&&['create','preserved'].includes(row.action))||
+        new Set(preview.items.map(row=>row.id)).size!==preview.items.length) {
+      actionNeeded('preview unavailable or invalid; run sync-issues --initialize --dry-run --json in the selected Project, or update the installed package.');
+      return;
+    }
+    const missing=preview.items.filter(row=>row.action==='create').map(row=>row.id);
+    if(preview.counts?.create!==missing.length||preview.counts?.preserved!==preview.items.length-missing.length) {
+      actionNeeded('preview counts are invalid; inspect the create-only preview.');return;
+    }
+    if(!missing.length) {
+      actionNeeded('all approved initial Issues already exist (open or closed).');
+      await vscode.commands.executeCommand('projectForge.refreshWorkItemStatus');
+      return;
+    }
+    const answer=await vscode.window.showWarningMessage(
+      'Initialize '+missing.length+' missing initial GitHub Issue(s) in '+preview.repo+'? '+
+      missing.join(', ')+(preview.createLabel?' (also create missing v1 label)':'')+
+      '. Existing open and closed Issues will not be edited.',
+      {modal:true},'Initialize Issues');
+    if(answer!=='Initialize Issues') {
+      actionNeeded('not initialized; rerun Setup when ready. No Issues were created.');return;
+    }
+    ensureSelected(folder);
+    const applied=await python(root,relative,
+      ['sync-issues','--initialize','--apply','--expected-plan',preview.planSha256,'--json'],600000);
+    ensureSelected(folder);
+    let report;
+    try {if(applied.ok) report=JSON.parse(applied.value);} catch {}
+    if(report?.status!=='APPLIED'||report.planSha256!==preview.planSha256||
+        report.repo!==preview.repo||!Array.isArray(report.items)||
+        report.items.length!==preview.items.length||
+        !report.items.every(row=>row&&row.action==='preserved'&&validId(row.id)&&Number.isInteger(row.issueNumber)&&row.issueNumber>0)||
+        new Set(report.items.map(row=>row.id)).size!==preview.items.length||
+        !preview.items.every(row=>report.items.some(verified=>verified.id===row.id))) {
+      actionNeeded('not verified; remote writes may have succeeded. Rerun Setup to preview before retrying.');
+      return;
+    }
+    actionNeeded('verified '+report.items.length+' approved initial Issues.');
+    await vscode.commands.executeCommand('projectForge.refreshWorkItemStatus');
+  }
   async function configureGlobalRouting(folder) {
     const report=await globalRouting(folder);
     channel.appendLine(routingLine(report));
@@ -2412,6 +2484,7 @@ function activateConsole(context, vscode, deps) {
           await notify(task.name+' completed');
           if(action==='setup') {
             await localReadiness(folder,true);
+            await initializeBacklog(folder);
             await configureGlobalRouting(folder);
           }
         }

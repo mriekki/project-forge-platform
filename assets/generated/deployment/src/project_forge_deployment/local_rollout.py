@@ -281,6 +281,7 @@ def _prepare_under_lock(identity: dict[str, Any], image: str, commit: str) -> di
     cid, inventory, window = before
     effects = []
     if not (running and state["appImage"] == image and operation == "preserve-schema"):
+        effects.append("retain-enrolled-predecessor")
         if running:
             effects.append("stop-enrolled-app")
         if operation == "migrate-schema":
@@ -288,7 +289,7 @@ def _prepare_under_lock(identity: dict[str, Any], image: str, commit: str) -> di
         if state["appImage"] != image:
             effects.extend(["remove-exact-stopped-container", "create-exact-successor"])
         effects.append("start-enrolled-app")
-    effects.append("verify-exact-https-health")
+    effects.extend(["verify-exact-https-health", "retain-healthy-enrolled-image"])
     plan = {
         "identity": identity, "publicOrigin": auth.LOCAL_HTTPS_AUTH_ORIGIN,
         "sourceCommit": commit, "lifecycle": state["lifecycle"],
@@ -437,8 +438,22 @@ def apply(identity: dict[str, Any], image: str, commit: str, expected_state: str
             step = "verify_health"
             if running and state["appImage"] == image and not plan["backupRequired"]:
                 auth._verify_rollout_health(docker, spec, state, image)
-                return {"state": "ready", "mutated": False, "completedSteps": [*completed, step], "failedStep": None}
+                step = "retain_image"
+                before = auth._retained_enrolled_image(docker, spec)
+                pin = auth._pin_enrolled_image(docker, spec, image, prior=_retention_predecessor(state))
+                return {"state": "ready", "mutated": before != image,
+                        "activeImageTag": pin, "completedSteps": [*completed, "verify_health", step],
+                        "failedStep": None}
 
+            step = "retain_predecessor"
+            predecessor = _retention_predecessor(state)
+            pin = auth._retained_enrolled_image(docker, spec)
+            if predecessor is not None and pin == predecessor:
+                if state["appImage"] != image:
+                    raise DeploymentKitError("Finish verifying the current rollout before replacing its image again.")
+            else:
+                predecessor = state["appImage"]
+                auth._pin_enrolled_image(docker, spec, predecessor)
             step = "stop_custody"
             migrated = _migrated_stopped_record(state)
             stopped_backup = migrated["backup"] if migrated is not None else None
@@ -520,7 +535,21 @@ def apply(identity: dict[str, Any], image: str, commit: str, expected_state: str
             completed.append(step)
             step = "verify_health"
             auth._verify_rollout_health(docker, runtime, state, image, wait_seconds=30)
+            completed.append(step)
+            step = "retain_image"
+            pin = auth._pin_enrolled_image(docker, spec, image, prior=predecessor)
             return {**result, "state": "ready", "healthStatus": 200,
-                    "completedSteps": [*completed, step], "failedStep": None}
+                    "activeImageTag": pin, "completedSteps": [*completed, step], "failedStep": None}
     except DeploymentKitError as error:
         return {"state": "blocked", "completedSteps": completed, "failedStep": step, "error": str(error)}
+
+
+def _retention_predecessor(state: dict[str, Any]) -> str | None:
+    for key, field in (("imageReplacement", "priorImage"), ("schemaMigration", "oldImage")):
+        record = state.get(key)
+        if (isinstance(record, dict) and record.get("successorImage") == state["appImage"]
+                and record.get("successorContainerId") == state["resourceIds"].get("appContainer")):
+            prior = record.get(field)
+            if isinstance(prior, str) and _IMAGE.fullmatch(prior) and prior != state["appImage"]:
+                return prior
+    return None

@@ -13,7 +13,7 @@ from .errors import DeploymentKitError
 from .keys import key_fingerprint, public_key_info, required_tool as required_ssh_tool
 from .portable_profile import _machine_paths
 from .profiles import load_profile, save_profile, target_profile_path, validate_profile, validate_target_name
-from .security import check_identity_security, prepare_ssh_directory, validate_target_trust_file
+from .security import check_identity_security, known_hosts_token, prepare_ssh_directory, validate_target_trust_file
 from .ssh import probe_authentication_methods, resolve_addresses, verify_access
 
 
@@ -190,7 +190,7 @@ def _password_bootstrap_args(profile: dict[str, Any], *, first_use: bool, comman
         "-o",
         f"UserKnownHostsFile={profile['knownHostsFile']}",
         "-o",
-        f"HostKeyAlias={profile['sshAlias']}",
+        f"HostKeyAlias={known_hosts_token(profile)}",
         "-o",
         "PubkeyAuthentication=no",
         "-o",
