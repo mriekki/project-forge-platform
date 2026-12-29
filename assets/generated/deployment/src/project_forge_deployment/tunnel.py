@@ -27,7 +27,7 @@ from .errors import DeploymentKitError
 from .keys import agent_status
 from .profiles import config_root, load_profile, validate_target_name
 from .project_topology import TOPOLOGY_FILE, _environment, _read_topology
-from .security import check_ssh_material_security, known_hosts_token, validate_target_trust_file
+from .security import check_ssh_material_security, validate_target_trust_file
 from .ssh import required_tool, resolve_addresses, ssh_args
 
 WARNING = (
@@ -162,11 +162,7 @@ def checked_binding(binding: dict) -> dict:
 
 
 def tunnel_ssh_args(profile: dict, peer: str, *, command: str = "true", forwarding: bool = False) -> list[str]:
-    # OpenSSH uses HostKeyAlias literally, including on non-default ports.
-    # Match the existing validated trust-file token without changing other
-    # Deployment Kit SSH operations or the configured profile.
-    return ssh_args(dict(profile, sshAlias=known_hosts_token(profile)), peer,
-                    command=command, forwarding=forwarding)
+    return ssh_args(profile, peer, command=command, forwarding=forwarding)
 
 
 def observe(scope: dict, *, expected_peer: str | None = None) -> tuple[dict, dict]:
@@ -260,6 +256,10 @@ def socket_path(directory: Path, receipt: dict) -> Path:
     return directory / ("s" + token)
 
 
+def receipt_local_port(receipt: dict) -> int:
+    return _runtime_port(receipt.get("bindPort", receipt["scope"]["localPort"]))
+
+
 def read_receipt(directory: Path, scope: dict, *, binding_validator=checked_binding) -> dict | None:
     path = directory / "receipt.json"
     if not path.exists() and not path.is_symlink():
@@ -271,10 +271,16 @@ def read_receipt(directory: Path, scope: dict, *, binding_validator=checked_bind
         fail("Invalid tunnel receipt.")
     try:
         value = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_unique)
-        if (not isinstance(value, dict) or set(value) != {"schema", "scope", "token", "state", "observation"}
+        required = {"schema", "scope", "token", "state", "observation"}
+        if (not isinstance(value, dict) or not required.issubset(value)
+                or set(value) - required - {"bindPort"}
                 or value["schema"] != 1 or value["scope"] != scope
                 or value["state"] not in ("starting", "ready", "stopped")):
             raise ValueError
+        if "bindPort" in value:
+            if scope.get("kind") != "remote-auth":
+                raise ValueError
+            _runtime_port(value["bindPort"])
         sock = socket_path(directory, value)
         obs = value["observation"]
         if (set(obs) != {"peer", "user", "sshPort", "trust", "binding"}
@@ -328,7 +334,7 @@ def master_args(profile: dict, receipt: dict, sock: Path) -> list[str]:
     obs, scope = receipt["observation"], receipt["scope"]
     binding = checked_binding(obs["binding"])
     address = str(ipaddress.IPv4Interface(binding["address"]).ip)
-    port = _runtime_port(scope["localPort"])
+    port = receipt_local_port(receipt)
     args = tunnel_ssh_args(profile, obs["peer"], forwarding=True)
     # Use the strict argv except its normal remote command; no caller-supplied
     # OpenSSH flags, config, arbitrary forwarding or host port publication.
@@ -357,7 +363,7 @@ def control(directory: Path, receipt: dict, operation: str) -> bool:
 
 
 def http_healthy(receipt: dict) -> bool:
-    connection = http.client.HTTPConnection("127.0.0.1", receipt["scope"]["localPort"], timeout=5)
+    connection = http.client.HTTPConnection("127.0.0.1", receipt_local_port(receipt), timeout=5)
     try:
         connection.request("GET", receipt["observation"]["binding"]["health"],
                            headers={"Connection": "close"})
@@ -380,14 +386,15 @@ def port_available(port: int) -> bool:
             return False
 
 
-def close_owned(directory: Path, receipt: dict) -> bool:
+def close_owned(directory: Path, receipt: dict, *, verify_local_port: bool = True) -> bool:
     sock = socket_path(directory, receipt)
     if receipt["state"] == "stopped":
         return not sock.exists() and not sock.is_symlink()
     if not control(directory, receipt, "check") or not control(directory, receipt, "exit"):
         return False
     deadline = time.monotonic() + 5
-    while sock.exists() or sock.is_symlink() or not port_available(receipt["scope"]["localPort"]):
+    while (sock.exists() or sock.is_symlink()
+           or verify_local_port and not port_available(receipt_local_port(receipt))):
         if time.monotonic() >= deadline:
             return False
         time.sleep(0.05)

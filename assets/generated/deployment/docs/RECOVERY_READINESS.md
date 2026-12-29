@@ -238,6 +238,13 @@ Production serving; an observation without the matching review does not report
 serving admission. Closed setup/capture and exact stop/forward-close/removal
 remain separate; they neither need nor accept serving authority merely to close.
 All existing Production and public-route authorization phrases still apply.
+`forward-open --local-port <port>` may bind an alternate workstation loopback
+port without changing the reviewed HTTPS origin or its certificate pin. The
+receipt keeps that actual port under the same Auth-session lock; browser
+mapping must route the reviewed `hostname:port` to `127.0.0.1:<local-port>`
+without rewriting the URL, Host or SNI. Use a port-aware local browser proxy;
+hosts-file and hostname-only resolver rules do not remap ports. Keep browser
+certificate verification enabled and apply the reviewed SPKI pin.
 This does not authorize a live restore/failover, Production deployment, passkey
 activation, or valuable-data acceptance. The complete application backup set,
 compatible rollback and operational backup readiness remain separate obligations.

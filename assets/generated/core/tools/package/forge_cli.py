@@ -8711,15 +8711,15 @@ WORKFLOW_V2 = """# Project Instructions
 <!-- project-forge:workflow-rules:start -->
 Constitution #1/#2/#6: one-owner home default; smallest conventional solution; no OS/process/lock ceremony for disposable/localhost DX without concrete risk.
 
-Use configured work-item authority and repository-owned commands. Run `forge_cli.py preflight [<ID>]` and `branch <ID>` before bounded work.
-Ordinary features do not read `docs/project-forge/*.md`. Tests use isolated data; preserve `CORE_BASELINE.json` and `PROJECT_FORGE_BASELINE.json`.
-Use `/design` or `$design`, `/plan-work-item` or `$plan-work-item`, `/implement-work-item` or `$implement-work-item`, `/unblock` or `$unblock`, `/review-work-item` or `$review-work-item`, and `/learn` or `$learn`.
-Plans use `.project-forge/spec-<slug>.md` (60 lines max), `## Ticket Coverage` and `Permanent Docs Impact:`. Cover the full ticket or obtain explicit partial-slice consent. Stop for **Approve Spec**; implementation requires genuine approval. Do not automatically create a background chat.
-**LIGHT / STANDARD:** focused or structured self-review; scoped preparation and green CI. **ELEVATED:** explicit plan approval, a fresh-context `/review-work-item`, and meaningful pre-PR acceptance.
-Use `forge_cli.py ship` for scoped local validation and commit, then `deliver --status` and one explicitly approved transition at a time.
+Read full authoritative Issue/brief and necessary callers/contracts/tests; implementation/review: read matching approved spec. Repository commands: `forge_cli.py preflight [<ID>]`; `branch <ID>` after approval.
+Ordinary features skip `docs/project-forge/*.md`; isolate test data; preserve `CORE_BASELINE.json` and `PROJECT_FORGE_BASELINE.json`.
+Use `/design` or `$design`, `/plan-work-item` or `$plan-work-item`, `/implement-work-item` or `$implement-work-item`, `/unblock` or `$unblock`, `/review-work-item` or `$review-work-item`, `/learn` or `$learn`.
+New consumer specs: 60 lines max; Source: 120 lines; existing approved consumer specs retain the 120-line CLI compatibility guard. Preserve Issue-resident authority; local-docs uses `.project-forge/spec-<slug>.md`. Include `## Ticket Coverage`, `Permanent Docs Impact:`; full ticket unless explicit partial-slice consent. Stop for **Approve Spec**; genuine approval required; stay within scope. No automatic background chat.
+**LIGHT / STANDARD:** focused or structured self-review, scoped preparation, green CI. **ELEVATED:** explicit plan approval, fresh-context `/review-work-item`, meaningful pre-PR acceptance.
+`forge_cli.py ship` validates/commits locally; `deliver --status`, then one explicitly approved transition at a time.
 Every merge requires explicit approval of the exact PR head and current base. Merge never authorizes release, publication, Production deployment, or destructive work.
-`/retro` is optional and Default Off. Suggest only after explicit Developer opt-in; before analysis offer **Run retro / Defer until delivery completes / Skip**. Consent to analyze is not approval to write.
-Keep context narrow; use RTK if present and recover raw evidence when needed. For `src/`, `web/`, or `tests/`, follow applicable existing `.github/instructions/{backend,frontend,tests}.instructions.md`.
+`/retro`: optional, Default Off; after explicit Developer opt-in, before analysis offer **Run retro / Defer until delivery completes / Skip**. Consent to analyze is not approval to write.
+Narrow context; RTK if present; recover raw evidence. For `src/`, `web/`, `tests/`, follow applicable `.github/instructions/{backend,frontend,tests}.instructions.md`.
 <!-- project-forge:workflow-rules:end -->
 
 ## Project stack and commands
@@ -8729,9 +8729,10 @@ COPILOT_INSTRUCTIONS_V2 = """# Copilot Instructions
 
 Follow `AGENTS.md` and `WORKFLOW.md`.
 
-- Load only the active GitHub Issue, `brief.md`, or enabler `README.md` and named code; skip `docs/project-forge/*.md` during ordinary feature work.
-- Run `python3 tools/project-forge-core/forge_cli.py preflight [<ID>]` and `branch <ID>` before bounded work.
-- Use Workflow v2 skills (`/design`, `/plan-work-item`, `/implement-work-item`, `/unblock`, `/review-work-item`, `/learn`) with `.project-forge/spec-<slug>.md` (max 60 lines; the compatibility guard remains 120 lines).
+- Read the full authoritative Issue/brief and necessary callers/contracts/tests; before implementation or review read the matching approved spec. Skip `docs/project-forge/*.md` during ordinary feature work.
+- Run `python3 tools/project-forge-core/forge_cli.py preflight [<ID>]`; `branch <ID>` after approval.
+- Use Workflow v2 skills (`/design`, `/plan-work-item`, `/implement-work-item`, `/unblock`, `/review-work-item`, `/learn`).
+- New consumer specs: 60 lines max; Source: 120 lines; existing approved consumer specs retain the 120-line CLI compatibility guard. Preserve Issue-resident authority; local-docs uses `.project-forge/spec-<slug>.md`. Include `## Ticket Coverage` and `Permanent Docs Impact:`; full ticket unless explicit partial-slice consent. Require genuine approval and stay within scope.
 - Use `forge_cli.py ship` for scoped local commits and `forge_cli.py deliver` for separate PR and merge gates; use scoped `.github/instructions/*` files rather than global prose.
 - Never silently slice scope, switch models mid-session, merge, deploy, or run destructive Git actions without the human gate.
 """
@@ -9227,10 +9228,10 @@ def _load_manifest_json(root: Path, relative: str) -> dict | None:
     return data
 
 
-def collect_manifest_work_items(root: Path) -> list[dict]:
+def collect_manifest_work_items(root: Path, *, initial_only: bool = False) -> list[dict]:
     root = root.resolve()
     bootstrap = _load_manifest_json(root, "PROJECT_BOOTSTRAP.json")
-    requirements = _load_manifest_json(root, "PROJECT_REQUIREMENTS.json")
+    requirements = None if initial_only else _load_manifest_json(root, "PROJECT_REQUIREMENTS.json")
     if bootstrap is None and requirements is None:
         fail("Neither PROJECT_REQUIREMENTS.json nor PROJECT_BOOTSTRAP.json was found")
 
@@ -9350,7 +9351,7 @@ def collect_manifest_work_items(root: Path) -> list[dict]:
         if not isinstance(generation, dict):
             fail("PROJECT_BOOTSTRAP.json generation field must be an object")
         initial_entries = generation.get("initialWorkItems") or []
-        roadmap_entries = generation.get("roadmapWorkItems") or []
+        roadmap_entries = [] if initial_only else generation.get("roadmapWorkItems") or []
         for group_name, group_entries in (
             ("initialWorkItems", initial_entries),
             ("roadmapWorkItems", roadmap_entries),
@@ -9875,6 +9876,168 @@ def _list_all_repo_issues(root: Path, repo: str) -> list[dict]:
             or any(not isinstance(row, dict) for row in payload)):
         fail("GitHub Issue listing is incomplete or invalid")
     return payload
+
+
+def _initial_issue_plan(root: Path) -> tuple[dict, list[dict]]:
+    """Read-only, fail-closed snapshot of the generated V1 backlog and its tracker."""
+    if Path(git(root, "rev-parse", "--show-toplevel")).resolve() != root:
+        fail("Select the exact repository root")
+    refuse_symlink_components(root, root / ".github/project-forge-workspace.json")
+    if workspace_source(root) != "github-issues":
+        fail("Initialization requires GitHub Issues workspace authority")
+    manifest = _load_manifest_json(root, "PROJECT_BOOTSTRAP.json")
+    if not manifest or manifest.get("schemaVersion") != 2 or manifest.get("state") != "generated":
+        fail("Initialization requires a generated schema-v2 PROJECT_BOOTSTRAP.json")
+    generation = manifest.get("generation")
+    project = manifest.get("project")
+    if not isinstance(generation, dict) or generation.get("workItemSource") != "github-issues":
+        fail("Initialization requires the generated GitHub Issues tracker selection")
+    repo = github_repository(root)
+    if (not isinstance(project, dict) or not isinstance(project.get("repository"), str)
+            or project["repository"].casefold() != repo.casefold()):
+        fail("Generated Project repository does not match the canonical GitHub origin")
+    initial = generation.get("initialWorkItems")
+    if not isinstance(initial, list) or not initial:
+        fail("Generated initialWorkItems must be a non-empty array")
+    ids = set()
+    for entry in initial:
+        item_id = entry.get("id") if isinstance(entry, dict) else None
+        if not isinstance(item_id, str) or not WORK_ITEM_RE.fullmatch(item_id):
+            fail("Generated initial work item has an invalid ID")
+        if item_id.upper() in ids:
+            fail(f"Duplicate generated initial work item {item_id}")
+        ids.add(item_id.upper())
+        if (entry.get("target", "V1") != "V1"
+                or entry.get("targetDisposition", "committed") != "committed"):
+            fail(f"Initial work item {item_id} is not committed V1")
+    items = collect_manifest_work_items(root, initial_only=True)
+    if {item["id"] for item in items} != ids or any(item["label"] != "v1" for item in items):
+        fail("Generated initial work items are not all committed V1")
+    if shutil.which("gh") is None:
+        fail("GitHub CLI is unavailable")
+    identity = run(["gh", "api", "--hostname", "github.com", f"repos/{repo}"], root, check=False)
+    if identity.returncode:
+        fail("GitHub repository identity or permissions unavailable")
+    remote = json.loads(identity.stdout)
+    if (not isinstance(remote, dict) or not isinstance(remote.get("full_name"), str)
+            or remote["full_name"].casefold() != repo.casefold()
+            or type(remote.get("id")) is not int or remote["id"] < 1
+            or remote.get("private") is not True or remote.get("has_issues") is not True
+            or not isinstance(remote.get("permissions"), dict)
+            or remote["permissions"].get("push") is not True):
+        fail("Initialization requires the verified private Issues-enabled repository and write access")
+    matches = {item_id: [] for item_id in ids}
+    numbers = set()
+    for issue in _list_all_repo_issues(root, f"github.com/{repo}"):
+        number = issue.get("number")
+        labels = issue.get("labels")
+        if (type(number) is not int or number < 1 or number in numbers
+                or issue.get("state") not in {"OPEN", "CLOSED"}
+                or not isinstance(issue.get("title"), str)
+                or not isinstance(issue.get("body"), str)
+                or not isinstance(labels, list)
+                or any(not isinstance(label, dict) or not isinstance(label.get("name"), str)
+                       for label in labels)):
+            fail("GitHub Issue listing contains invalid identity or content evidence")
+        numbers.add(number)
+        claims = _issue_work_item_claims(issue, repo, root, ids)
+        if len(claims) > 1:
+            fail(f"GitHub Issue #{number} has conflicting work-item claims; resolve ambiguity first")
+        for claim in claims & ids:
+            matches[claim].append(issue)
+    planned = []
+    for item in items:
+        item_id = item["id"]
+        if len(matches[item_id]) > 1:
+            fail(f"Multiple open or closed GitHub Issues match {item_id}; resolve ambiguity first")
+        existing = next(iter(matches[item_id]), None)
+        title, body = render_synced_issue(item)
+        if existing and existing["state"] == "OPEN" and not _is_self_contained_issue_body(existing["body"], item):
+            fail(f"Existing open Issue #{existing['number']} for {item_id} needs manual reconciliation; initialization will not edit it")
+        planned.append({"id": item_id, "title": title, "body": body, "existing": existing})
+    missing = [entry for entry in planned if entry["existing"] is None]
+    create_label = False
+    if missing:
+        result = run(["gh", "label", "list", "--repo", f"github.com/{repo}", "--json", "name",
+                      "--limit", "1000"], root, timeout=45, check=False)
+        if result.returncode:
+            fail("GitHub label listing failed")
+        labels = json.loads(result.stdout)
+        if (not isinstance(labels, list) or len(labels) >= 1000
+                or any(not isinstance(label, dict) or not isinstance(label.get("name"), str)
+                       for label in labels)):
+            fail("GitHub label listing is incomplete or invalid")
+        create_label = not any(label["name"].casefold() == "v1" for label in labels)
+    fingerprint = sha256(json.dumps(
+        {"repository": repo, "repositoryId": remote["id"], "items": planned, "createLabel": create_label},
+        sort_keys=True, ensure_ascii=False, separators=(",", ":"),
+    ).encode("utf-8"))
+    preview = {
+        "status": "DRY_RUN", "repo": repo, "remoteObserved": True, "writes": False,
+        "planSha256": fingerprint, "createLabel": create_label,
+        "counts": {"create": len(missing), "preserved": len(planned) - len(missing)},
+        "items": [
+            {"id": entry["id"], "action": "create" if entry["existing"] is None else "preserved",
+             "issueNumber": entry["existing"]["number"] if entry["existing"] else None,
+             "state": entry["existing"]["state"] if entry["existing"] else None}
+            for entry in planned
+        ],
+    }
+    return preview, planned
+
+
+def initialize_issues(root: Path, *, apply: bool = False, expected_plan: str | None = None) -> dict:
+    """Create missing initial Issues only, after confirmation of a fresh preview."""
+    root = root.resolve()
+    if apply and (not expected_plan or not SHA256_RE.fullmatch(expected_plan)):
+        fail("Initialization apply requires --expected-plan from the approved preview")
+    if not apply and expected_plan is not None:
+        fail("--expected-plan requires initialization apply")
+    preview, planned = _initial_issue_plan(root)
+    if not apply:
+        return preview
+    if preview["planSha256"] != expected_plan:
+        fail("Initialization preview changed; preview again and confirm the new plan")
+    repo = preview["repo"]
+    created_numbers = {}
+    try:
+        if preview["createLabel"]:
+            color, description = MILESTONE_LABELS["v1"]
+            result = run(["gh", "label", "create", "v1", "--repo", f"github.com/{repo}",
+                          "--color", color, "--description", description], root, check=False)
+            if result.returncode:
+                fail("Unable to create missing V1 label")
+        for entry in planned:
+            if entry["existing"] is not None:
+                continue
+            result = run(["gh", "issue", "create", "--repo", f"github.com/{repo}",
+                          "--title", entry["title"], "--body", entry["body"], "--label", "v1"],
+                         root, timeout=45, check=False)
+            if result.returncode:
+                fail(f"Unable to create initial Issue {entry['id']}")
+            match = re.fullmatch(rf"https://github\.com/{re.escape(repo)}/issues/([1-9][0-9]*)",
+                                 result.stdout.strip(), re.I)
+            if not match:
+                fail(f"Creation receipt unavailable for {entry['id']}")
+            created_numbers[entry["id"]] = int(match.group(1))
+        verified, observed = _initial_issue_plan(root)
+        if verified["counts"]["create"]:
+            fail("Some initial Issues are still missing")
+        by_id = {entry["id"]: entry["existing"] for entry in observed}
+        for entry in planned:
+            actual = by_id[entry["id"]]
+            if entry["existing"] is not None:
+                if actual != entry["existing"]:
+                    fail(f"Existing Issue evidence changed for {entry['id']}")
+            elif (actual["number"] != created_numbers[entry["id"]]
+                  or actual["state"] != "OPEN" or actual["title"] != entry["title"]
+                  or actual["body"].rstrip("\r\n") != entry["body"].rstrip("\r\n")
+                  or "v1" not in {label["name"].casefold() for label in actual["labels"]}):
+                fail(f"Created Issue verification failed for {entry['id']}")
+    except (ValueError, OSError, TypeError, KeyError) as exc:
+        raise ValueError(f"Initialization incomplete; remote writes may have succeeded. Preview again before retrying. {exc}") from exc
+    return {**preview, "status": "APPLIED", "writes": bool(created_numbers or preview["createLabel"]),
+            "items": verified["items"], "created": created_numbers}
 
 
 def _norm_work_item_text(value: str) -> str:
@@ -11308,6 +11471,14 @@ def build_parser() -> argparse.ArgumentParser:
     deploy_parser.add_argument("--no-build", action="store_true")
     deploy_parser.add_argument("--image")
     deploy_parser.add_argument("--expected-state")
+    deploy_parser.add_argument("--remote-plan", type=Path)
+    deploy_parser.add_argument("--publication-run-id", type=int)
+    deploy_parser.add_argument("--successor-review", type=Path)
+    window = deploy_parser.add_mutually_exclusive_group()
+    window.add_argument("--backup-window")
+    window.add_argument("--no-backup-window", action="store_true")
+    deploy_parser.add_argument("--without-backup", action="store_true")
+    deploy_parser.add_argument("--public-freeze", default="")
     deploy_parser.add_argument("--json", action="store_true")
 
     setup_parser = commands.add_parser("setup")
@@ -11428,6 +11599,8 @@ def build_parser() -> argparse.ArgumentParser:
     sync_issues_mode.add_argument("--dry-run", action="store_true")
     sync_issues_mode.add_argument("--apply", action="store_true")
     sync_issues_parser.add_argument("--overwrite", action="store_true")
+    sync_issues_parser.add_argument("--initialize", action="store_true", help="Create only missing generated initial Issues")
+    sync_issues_parser.add_argument("--expected-plan", help="SHA-256 of explicitly approved initialization preview")
     sync_issues_parser.add_argument("--json", action="store_true")
     sync_issues_parser.add_argument("--root", type=Path, default=Path.cwd())
     return parser
@@ -11448,7 +11621,12 @@ def local_rollout_declaration(root: Path) -> dict:
     return value
 
 
-def build_local_rollout_image(root: Path, commit: str, build: dict) -> str:
+def _local_rollout_staging_prefix(root: Path, app_slug: str, environment: str) -> str:
+    scope = hashlib.sha256(f"{root}\0{app_slug}\0{environment}".encode()).hexdigest()
+    return f"pf-rollout/{scope}:"
+
+
+def build_local_rollout_image(root: Path, commit: str, build: dict, *, staging_tag: str) -> str:
     import tarfile
 
     with external_temp_dir(root) as directory:
@@ -11474,14 +11652,14 @@ def build_local_rollout_image(root: Path, commit: str, build: dict) -> str:
         if any(os.environ.get(key) for key in ("DOCKER_HOST", "DOCKER_CONTEXT", "BUILDX_BUILDER")):
             fail("The dedicated rollout build requires the default local Docker engine.")
         iid = temp / "image-id"
-        run(["docker", "--context", "default", "build", "--iidfile", str(iid),
+        run(["docker", "--context", "default", "build", "--iidfile", str(iid), "--tag", staging_tag,
              "-f", str(dockerfile), str(context)], snapshot, timeout=1200)
         if not iid.is_file() or iid.is_symlink():
             fail("The declared build did not return an immutable image ID.")
         image = iid.read_text(encoding="ascii").strip()
         if not re.fullmatch(r"sha256:[0-9a-f]{64}", image):
             fail("The declared build returned a malformed image ID.")
-        if run(["docker", "--context", "default", "image", "inspect", "--format", "{{.Id}}", image],
+        if run(["docker", "--context", "default", "image", "inspect", "--format", "{{.Id}}", staging_tag],
                snapshot).stdout.strip() != image:
             fail("The exact built image is not available on the default local Docker engine.")
         return image
@@ -11559,7 +11737,8 @@ def deploy_local(root: Path, args: argparse.Namespace) -> int:
                 fail("The rollout declaration changed; retry from a clean commit.")
             print("Preparing one declared local build and temporary read-only jobs; no runtime or data changes.",
                   file=sys.stderr, flush=True)
-            image = build_local_rollout_image(root, commit, declaration["build"])
+            staging_tag = _local_rollout_staging_prefix(root, app_slug, environment) + uuid.uuid4().hex
+            image = build_local_rollout_image(root, commit, declaration["build"], staging_tag=staging_tag)
         extra = ["--image", image, "--source-commit", commit]
     expected = args.expected_state
     if args.prepare or expected is None:
@@ -11578,8 +11757,105 @@ def deploy_local(root: Path, args: argparse.Namespace) -> int:
     if not args.stop and (git(root, "rev-parse", "HEAD") != extra[-1] or git(root, "status", "--porcelain")):
         fail("The Project source changed before apply; prepare and confirm again.")
     result, code = invoke(prefix + "-apply", *extra, "--expected-state", expected)
+    if (not args.stop and code == 0 and result.get("activeImageTag") == f"pf-enrolled/{app_slug}:{environment}"
+            and not any(os.environ.get(key) for key in ("DOCKER_HOST", "DOCKER_CONTEXT"))):
+        docker = ["docker", "--context", "default", "image"]
+        inspect = ["inspect", "--format", "{{.Id}}"]
+        staged = json.loads(run([*docker, "inspect", "--format", "{{json .RepoTags}}", image], root).stdout)
+        if not isinstance(staged, list) or any(not isinstance(tag, str) for tag in staged):
+            fail("Docker did not return exact image tag evidence; staging references were preserved.")
+        match = re.compile(re.escape(_local_rollout_staging_prefix(root, app_slug, environment)) + r"[0-9a-f]{32}")
+        for tag in staged:
+            if match.fullmatch(tag):
+                if (run([*docker, *inspect, result["activeImageTag"]], root).stdout.strip() != image
+                        or run([*docker, *inspect, tag], root).stdout.strip() != image):
+                    fail("Rollout image references changed; refusing to remove staging tags.")
+                run([*docker, "rm", tag], root)
     emit(result)
     return code
+
+
+def deploy_remote(root: Path, args: argparse.Namespace) -> int:
+    if args.environment == "local" or args.stop or args.no_build or args.image or args.app_slug or args.local_environment:
+        fail("Protected remote deployment does not accept local build or stop options.")
+    if git(root, "rev-parse", "--show-toplevel") != str(root):
+        fail("Run deployment from the exact Project root.")
+    helper = root / "tools/project-forge-deployment/project-forge-deploy.py"
+    if not helper.is_file() or helper.resolve() != helper:
+        fail("The installed Deployment Kit is unavailable; update the Project before retrying.")
+    repository = github_repository(root)
+    production = args.environment == "production"
+    if args.environment != "production" and re.search(r"(?:^|-)(?:prod|production)(?:-|$)", args.environment):
+        fail("Production remote deployment requires the exact production environment.")
+    base = [sys.executable, "-B", str(helper), "remote-auth"]
+    flags = ["--plan", str(args.remote_plan.expanduser().absolute()), "--owner-repo", repository,
+             "--environment", args.environment]
+    if production:
+        flags.append("--production")
+
+    def invoke(action: str, extra: list[str]) -> dict:
+        result = run([*base, action, *flags, *extra], root, timeout=900, check=False)
+        if result.returncode:
+            fail(result.stderr.strip()[-1000:] or "The installed Deployment Kit refused the remote rollout.")
+        try:
+            response = json.loads(result.stdout)
+        except ValueError:
+            fail("The installed Deployment Kit did not return protected remote rollout evidence.")
+        if not isinstance(response, dict):
+            fail("The installed Deployment Kit returned malformed remote rollout evidence.")
+        return response
+
+    def emit(response: dict) -> int:
+        print(json.dumps(response, sort_keys=True, indent=None if args.json else 2))
+        return 0
+
+    if args.status:
+        if any((args.publication_run_id, args.successor_review, args.expected_state, args.backup_window,
+                args.no_backup_window, args.without_backup, args.public_freeze)):
+            fail("Remote deployment status does not accept successor or rollout settings.")
+        return emit(invoke("rollout-status", []))
+    if (not isinstance(args.publication_run_id, int) or args.publication_run_id <= 0
+            or production != (args.successor_review is not None)):
+        fail("Specify an exact publication run and, for Production, its accepted successor recovery review.")
+    if bool(args.backup_window) == args.no_backup_window:
+        fail("Select --backup-window or explicitly declare --no-backup-window.")
+    if args.prepare and args.expected_state:
+        fail("Only apply accepts --expected-state.")
+    if git(root, "status", "--porcelain"):
+        fail("Remote deploy requires a clean Project checkout to identify the exact source commit.")
+    commit = git(root, "rev-parse", "HEAD")
+    extra = ["--publication-run-id", str(args.publication_run_id), "--source-commit", commit]
+    if args.successor_review:
+        extra.extend(("--successor-review", str(args.successor_review.expanduser().absolute())))
+    extra.extend(("--backup-window", args.backup_window) if args.backup_window else ("--no-backup-window",))
+    if args.without_backup:
+        extra.append("--without-backup")
+    if args.public_freeze:
+        extra.extend(("--freeze", args.public_freeze))
+    plan = invoke("rollout-prepare", extra)
+    expected = plan.get("expectedState")
+    intent = plan.get("rolloutIntent")
+    if (not isinstance(expected, str) or not re.fullmatch(r"[0-9a-f]{64}", expected)
+            or not isinstance(intent, dict) or type(intent.get("restorePublic")) is not bool
+            or plan.get("production") is not production or plan.get("sourceCommit") != commit):
+        fail("The installed Deployment Kit did not return the exact remote rollout review subject.")
+    if args.prepare:
+        return emit(plan)
+    if args.expected_state is not None and args.expected_state != expected:
+        fail("Remote rollout subject changed; prepare and review the new plan.")
+    if not sys.stdin.isatty():
+        fail("Remote rollout apply requires one interactive confirmation of the exact reviewed plan.")
+    write = "[PRODUCTION WRITE]" if production else "[APP DEPLOY WRITE]"
+    app = "[PRODUCTION APP DEPLOY]" if production else "[APP DEPLOY WRITE]"
+    route = "[PUBLIC INGRESS ROUTE WRITE]" if intent["restorePublic"] else ""
+    phrase = " ".join(dict.fromkeys(token for token in (write, app, route) if token))
+    print(json.dumps(plan, sort_keys=True, indent=2), file=sys.stderr)
+    if input(f"Type {phrase} to confirm this exact remote rollout: ").strip() != phrase:
+        fail("Remote rollout was not authorized.")
+    if git(root, "rev-parse", "HEAD") != commit or git(root, "status", "--porcelain"):
+        fail("The reviewed Project checkout changed before remote rollout apply.")
+    return emit(invoke("rollout", [*extra, "--expected-state", expected, "--write-authorize", write,
+                                   "--authorize", app, "--route-authorize", route]))
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -11599,6 +11875,11 @@ def main(argv: list[str] | None = None) -> int:
                 print(format_backlog_report(result))
             return 0
         if args.command == "deploy":
+            if args.remote_plan is not None:
+                return deploy_remote(root, args)
+            if any((args.publication_run_id, args.successor_review, args.backup_window, args.no_backup_window,
+                    args.without_backup, args.public_freeze)):
+                fail("Protected remote deploy options require --remote-plan.")
             return deploy_local(root, args)
         if args.command == "setup":
             result = setup(root, apply=args.apply)
@@ -11747,7 +12028,14 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "sync-issues":
             if args.overwrite and not args.apply:
                 fail("--overwrite requires --apply")
-            result = sync_issues(root, apply=args.apply, overwrite=args.overwrite)
+            if args.initialize:
+                if args.overwrite:
+                    fail("--initialize never overwrites existing Issues")
+                result = initialize_issues(root, apply=args.apply, expected_plan=args.expected_plan)
+            else:
+                if args.expected_plan is not None:
+                    fail("--expected-plan requires --initialize")
+                result = sync_issues(root, apply=args.apply, overwrite=args.overwrite)
             print(json.dumps(result, indent=2 if args.json else None, sort_keys=True))
             return 0
         result = migrate_consumer(

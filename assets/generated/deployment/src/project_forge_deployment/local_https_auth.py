@@ -51,6 +51,8 @@ LOCAL_HTTPS_AUTH_TRUST_REMOVE_PHRASE = "[LOCAL HTTPS AUTH TRUST REMOVE]"
 LOCAL_HTTPS_AUTH_TRUST_RECONCILE_PHRASE = "[LOCAL HTTPS AUTH TRUST RECONCILE]"
 LOCAL_HTTPS_AUTH_TRUST_UNCERTAIN_REMOVE_PHRASE = "[LOCAL HTTPS AUTH UNCERTAIN TRUST REMOVE]"
 LOCAL_HTTPS_AUTH_REMOVE_PHRASE = "[LOCAL HTTPS AUTH REMOVE]"
+LOCAL_HTTPS_AUTH_RESET_PHRASE = "[LOCAL HTTPS AUTH RESET]"
+LOCAL_HTTPS_AUTH_RESET_DATA_PHRASE = "[DELETE LOCAL ENROLLMENT DATA]"
 LOCAL_HTTPS_AUTH_RECOVER_PHRASE = "[LOCAL HTTPS AUTH RECOVER]"
 LOCAL_HTTPS_AUTH_INITIALIZE_WRITE_PHRASE = "[LOCAL HTTPS AUTH INITIALIZE]"
 LOCAL_HTTPS_AUTH_PORT = 443
@@ -238,8 +240,13 @@ def _caddyfile(spec: dict[str, Any]) -> Path:
     return _state_root(spec) / "Caddyfile"
 
 
-def _open_state_root(spec: dict[str, Any], *, create: bool) -> int | None:
-    path = Path(os.path.abspath(_state_root(spec)))
+def _retired_reset_root(spec: dict[str, Any]) -> Path:
+    root = _state_root(spec)
+    return root.with_name(f"{root.name}.reset-retired")
+
+
+def _open_state_root(spec: dict[str, Any], *, create: bool, retired: bool = False) -> int | None:
+    path = Path(os.path.abspath(_retired_reset_root(spec) if retired else _state_root(spec)))
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
     descriptor = os.open(path.anchor, flags)
     try:
@@ -366,18 +373,20 @@ def _lifecycle_lock(spec: dict[str, Any], timeout_seconds: float = 10.0):
 
 
 @contextmanager
-def _lifecycle_observation_lock(spec: dict[str, Any], *, existing_only: bool = False):
+def _lifecycle_observation_lock(
+    spec: dict[str, Any], *, existing_only: bool = False, allow_retired_reset: bool = False,
+):
     root = _open_state_root(spec, create=False)
-    if root is None:
+    if root is None and not allow_retired_reset:
         yield False
         return
     descriptors: list[int] = []
     try:
         try:
-            for path, directory in (
-                ("/run/lock/project-forge-local-https-auth.lock", None),
-                ("lifecycle.lock", root),
-            ):
+            locks = [("/run/lock/project-forge-local-https-auth.lock", None)]
+            if root is not None:
+                locks.append(("lifecycle.lock", root))
+            for path, directory in locks:
                 access = os.O_RDONLY if existing_only else os.O_RDWR | os.O_CREAT
                 descriptor = os.open(path, access | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600, dir_fd=directory)
                 descriptors.append(descriptor)
@@ -393,7 +402,8 @@ def _lifecycle_observation_lock(spec: dict[str, Any], *, existing_only: bool = F
     finally:
         for descriptor in reversed(descriptors):
             os.close(descriptor)
-        os.close(root)
+        if root is not None:
+            os.close(root)
 
 
 def _owner_labels(spec: dict[str, Any], component: str) -> dict[str, str]:
@@ -1585,9 +1595,13 @@ def _assert_enrollment_attachments(
     volumes: dict[str, dict[str, str]],
     allowed: dict[str, dict[str, bool]],
     caddy_volumes: dict[str, tuple[str, str]] | None = None,
+    *,
+    retiring_networks: dict[str, set[str]] | None = None,
 ) -> None:
     """Verify protected mount targets across the whole local engine."""
-    if set(volumes) not in ({"/data", "/auth-control"}, {"/data", "/auth-control", "/auth-backup"}):
+    if not (retiring_networks is not None and volumes.keys() <= {"/data", "/auth-control"}) and set(volumes) not in (
+        {"/data", "/auth-control"}, {"/data", "/auth-control", "/auth-backup"},
+    ):
         raise DeploymentKitError("Exact enrollment data and control volumes are required.")
 
     def canonical(value: object) -> bool:
@@ -1646,6 +1660,13 @@ def _assert_enrollment_attachments(
         mounts = info.get("Mounts") if info is not None else None
         if not isinstance(mounts, list) or info.get("Id") != cid:
             raise DeploymentKitError("Enrollment attachment inspection is incomplete or changed.")
+        if retiring_networks is not None:
+            networks = (info.get("NetworkSettings") or {}).get("Networks")
+            if (not isinstance(networks, dict)
+                    or any(cid not in retiring_networks[name] for name in networks.keys() & retiring_networks.keys())
+                    or (any(cid in members for members in retiring_networks.values())
+                        and not networks.keys() <= retiring_networks.keys())):
+                raise DeploymentKitError("Foreign container or network attachments prevent enrollment reset.")
         observed = {}
         expected = allowed.get(cid, {})
         for mount in mounts:
@@ -2272,6 +2293,8 @@ def apply_local_https_auth_initialization(plan: dict[str, Any]) -> dict[str, Any
             )
         if _snapshot_hash(current_snapshot) != plan["inventorySnapshot"]:
             raise DeploymentKitError("Local HTTPS Auth initialization inventory changed after planning; create a fresh plan.")
+        if spec.get("enrollmentProfile") and _retained_enrolled_image(docker, spec) not in {None, spec["image"]}:
+            raise DeploymentKitError("The enrolled image retention tag points to an unexpected image.")
         names = _resource_names(spec)
         existing = _inspect(docker, "volume", names["appDataVolume"], maintenance=True)
         existing_control = (
@@ -2358,6 +2381,7 @@ def apply_local_https_auth_initialization(plan: dict[str, Any]) -> dict[str, Any
                 _safe_state_write(spec, state)
                 _run_enrollment_job(docker, spec, state, "prepare")
                 _run_enrollment_job(docker, spec, state, "firstInstallArgs")
+                _pin_enrolled_image(docker, spec, spec["image"])
                 state["persistence"]["lifecycle"] = "capture-prepared"
                 _journal(state, "capture-prepared")
                 _safe_state_write(spec, state)
@@ -3864,6 +3888,55 @@ def _verify_rollout_health(
         raise DeploymentKitError("Enrolled custody changed during the HTTPS health probe.")
 
 
+def _enrolled_image_tag(spec: dict[str, Any]) -> str:
+    slug, environment = spec["appSlug"], spec["environment"]
+    if not re.fullmatch(r"[a-z0-9][a-z0-9-]*", slug) or not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,127}", environment):
+        raise DeploymentKitError("Enrollment identity is not valid for a local image retention tag.")
+    return f"pf-enrolled/{slug}:{environment}"
+
+
+def _retained_enrolled_image(docker: str, spec: dict[str, Any]) -> str | None:
+    observed = _maintenance_inspect(docker, "image", _enrolled_image_tag(spec))
+    if observed is None:
+        return None
+    image = observed.get("Id")
+    if not isinstance(image, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", image):
+        raise DeploymentKitError("The enrolled image retention tag has no immutable image ID.")
+    return image
+
+
+def _assert_retention_tag_scope(docker: str, spec: dict[str, Any]) -> None:
+    names = _resource_names(spec)
+    expected = {names["appContainer"], names["caddyContainer"]}
+    listing = _maintenance_run(docker, [
+        "ps", "--all", "--format", "{{.Names}}",
+        "--filter", f"label={_AUTH_LABEL_PREFIX}.app-slug={spec['appSlug']}",
+        "--filter", f"label={_AUTH_LABEL_PREFIX}.environment={spec['environment']}",
+        "--filter", f"label={_AUTH_LABEL_PREFIX}.placement=workstation",
+    ])
+    if any(re.fullmatch(r"pf-local-auth-[0-9a-f]{12}-(?:app|caddy)", name)
+           and name not in expected for name in listing.stdout.splitlines()):
+        raise DeploymentKitError("The enrolled image tag scope overlaps another workstation enrollment.")
+
+
+def _pin_enrolled_image(
+    docker: str, spec: dict[str, Any], image: str, *, prior: str | None = None,
+) -> str:
+    tag = _enrolled_image_tag(spec)
+    if not re.fullmatch(r"sha256:[0-9a-f]{64}", image):
+        raise DeploymentKitError("Local image retention requires an immutable image ID.")
+    existing = _retained_enrolled_image(docker, spec)
+    if existing == image:
+        return tag
+    if existing is not None and existing != prior:
+        raise DeploymentKitError("The enrolled image retention tag points to an unexpected image.")
+    _assert_retention_tag_scope(docker, spec)
+    _maintenance_run(docker, ["image", "tag", image, tag])
+    if _retained_enrolled_image(docker, spec) != image:
+        raise DeploymentKitError("The exact enrolled image retention tag could not be verified.")
+    return tag
+
+
 def _verify_rollout_caddy_config(docker: str, state: dict) -> None:
     caddy = state["resourceIds"]["caddyContainer"]
     adapted = _maintenance_run(docker, [
@@ -4848,6 +4921,8 @@ def _run_windows_trust_import(
 ) -> str:
     expected_sha256 = state["caSha256"]
     expected_profile = observation["profile"].replace("'", "''")
+    attempt = uuid.uuid4().hex
+    receipt_path = _windows_path(_state_root(spec)) + f"\\trust-import-{attempt}.receipt"
     script = (
         "$ErrorActionPreference = 'Stop'; $ProgressPreference = 'SilentlyContinue'; "
         "try { "
@@ -4882,22 +4957,33 @@ def _run_windows_trust_import(
         "$stagedSha = [BitConverter]::ToString([System.Security.Cryptography.SHA256]::Create()."
         "ComputeHash($file)).Replace('-', '').ToLowerInvariant(); "
         f"if ($stagedSha -ne '{expected_sha256}') {{ throw 'Staged certificate identity changed' }}; "
+        f"if (Test-Path -LiteralPath 'Cert:\\CurrentUser\\Root\\{expected}') "
+        "{ throw 'Exact root is already present before import' }; "
         "$imported = Import-Certificate -FilePath $temp "
         "-CertStoreLocation 'Cert:\\CurrentUser\\Root' -ErrorAction Stop "
         "} finally { $file.Dispose() } "
         "} finally { Remove-Item -LiteralPath $temp -ErrorAction Stop }; "
-        "if ($null -eq $imported) { throw 'Windows import returned no certificate' }; "
+        f"if ($null -eq $imported -or $imported.Thumbprint -ne '{expected}') "
+        "{ throw 'Windows import returned an unexpected certificate' }; "
+        f"$receipt = '{attempt}:' + $p.Id + ':' + $creation + ':' + $boot "
+        f"+ ':{expected}:{expected_sha256}:' + $i.User.Value + ':{observation['profileSha256']}'; "
+        f"$file = [IO.File]::Open('{receipt_path}', [IO.FileMode]::CreateNew, "
+        "[IO.FileAccess]::Write, [IO.FileShare]::None); "
+        "try { $data = [Text.Encoding]::ASCII.GetBytes($receipt); "
+        "$file.Write($data, 0, $data.Length); $file.Flush($true) } finally { $file.Dispose() }; "
         "[Console]::Out.WriteLine('PF_IMPORTED:' + $imported.Thumbprint); "
         "[Console]::Out.Flush() "
         "} catch { [Console]::Error.WriteLine($_.Exception.Message); "
         "[Console]::Out.WriteLine('PF_FAILED'); [Console]::Out.Flush(); exit 1 }"
     )
-    return _run_windows_trust_process(spec, state, observation, script, "PF_IMPORTED:", "import")
+    return _run_windows_trust_process(
+        spec, state, observation, script, "PF_IMPORTED:", "import", attempt=attempt,
+    )
 
 
 def _run_windows_trust_process(
     spec: dict[str, Any], state: dict[str, Any], observation: dict[str, Any],
-    script: str, success_prefix: str, operation: str,
+    script: str, success_prefix: str, operation: str, *, attempt: str | None = None,
 ) -> str:
     executable = shutil.which("powershell.exe")
     if not executable:
@@ -4933,6 +5019,8 @@ def _run_windows_trust_process(
         state["trustOperation"] = {
             "phase": "started", "boot": observation["boot"], "pid": pid, "start": start,
         }
+        if attempt is not None:
+            state["trustOperation"]["importAttempt"] = attempt
         _safe_state_write(spec, state)
         process.stdin.write("START\n")
         process.stdin.flush()
@@ -5122,6 +5210,47 @@ def _windows_process_is_running(pid: int, start: int) -> bool:
     return int(output) == start
 
 
+def _verify_completed_trust_import(
+    spec: dict[str, Any], state: dict[str, Any], observation: dict[str, Any],
+) -> None:
+    operation = state.get("trustOperation")
+    attempt = operation.get("importAttempt") if isinstance(operation, dict) else None
+    if (
+        state.get("trustOwnership") != "installing"
+        or not isinstance(operation, dict) or operation.get("phase") not in {"started", "finished"}
+        or not isinstance(attempt, str) or not re.fullmatch(r"[0-9a-f]{32}", attempt)
+        or operation.get("boot") != observation["boot"]
+        or state.get("trustUserSid") != observation["sid"]
+        or state.get("trustProfileSha256") != observation["profileSha256"]
+        or observation["thumbprint"] != state["caThumbprint"]
+        or observation["sha256"] != state["caSha256"]
+    ):
+        raise DeploymentKitError("No exact completed Windows CA import is eligible for binding.")
+    if _windows_process_is_running(operation.get("pid"), operation.get("start")):
+        raise DeploymentKitError("The recorded Windows CA import is still running.")
+    expected = ":".join(map(str, (
+        attempt, operation["pid"], operation["start"], operation["boot"],
+        state["caThumbprint"], state["caSha256"], observation["sid"], observation["profileSha256"],
+    ))).encode("ascii")
+    root = _open_state_root(spec, create=False)
+    if root is None:
+        raise DeploymentKitError("The Windows CA import receipt directory is missing.")
+    try:
+        try:
+            fd = os.open(f"trust-import-{attempt}.receipt",
+                         os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=root)
+            with os.fdopen(fd, "rb") as handle:
+                info = os.fstat(handle.fileno())
+                if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1:
+                    raise DeploymentKitError("The Windows CA import receipt is not an owned regular file.")
+                if handle.read(len(expected) + 1) != expected:
+                    raise DeploymentKitError("The Windows CA import receipt does not match the recorded operation.")
+        except OSError as error:
+            raise DeploymentKitError("The exact Windows CA import receipt could not be read.") from error
+    finally:
+        os.close(root)
+
+
 def reconcile_local_https_auth_trust(
     spec: dict[str, Any], *, action: str, thumbprint: str, windows_sid: str,
 ) -> dict[str, Any]:
@@ -5180,12 +5309,14 @@ def reconcile_local_https_auth_trust(
         boot = operation.get("boot") if isinstance(operation, dict) else None
         pid = operation.get("pid") if isinstance(operation, dict) else None
         start = operation.get("start") if isinstance(operation, dict) else None
-        completed = (
+        if action == "bind-completed":
+            _verify_completed_trust_import(spec, state, observation)
+        completed = action == "bind-completed" or (
             isinstance(boot, int) and not isinstance(boot, bool)
             and boot > 0 and observation["boot"] > boot
         )
         if (
-            isinstance(operation, dict) and operation.get("phase") == "finished"
+            not completed and isinstance(operation, dict) and operation.get("phase") == "finished"
             and boot == observation["boot"] and pid is not None and start is not None
         ):
             completed = not _windows_process_is_running(pid, start)
@@ -5204,7 +5335,10 @@ def reconcile_local_https_auth_trust(
             raise DeploymentKitError(
                 "The prior Windows import may still be running; checkpoint reconciliation and restart Windows before retry."
             )
-        if action == "absent":
+        if action == "bind-completed":
+            new_ownership = "project"
+            mutated_store = False
+        elif action == "absent":
             if observation["thumbprint"] is not None:
                 raise DeploymentKitError("The exact root is present with uncertain ownership; do not retry installation.")
             new_ownership = "uninstalled"
@@ -5605,6 +5739,175 @@ def _remove_exact_container(docker: str, spec: dict[str, Any], state: dict[str, 
     ):
         raise DeploymentKitError(f"Refusing to remove unverified local HTTPS Auth container {state[name_key]}.")
     _run(docker, ["rm", "-f", state[name_key]])
+
+
+def _reset_resources(
+    docker: str, spec: dict[str, Any], state: dict[str, Any],
+) -> list[tuple[str, str, dict[str, Any]]]:
+    definitions = (
+        ("container", "appContainer", "auth-app"), ("container", "caddyContainer", "caddy"),
+        ("network", "egressNetwork", "network-egress"), ("network", "appNetwork", "network-app"),
+        ("network", "ingressNetwork", "network-ingress"),
+        ("volume", "caddyDataVolume", "caddy-data"), ("volume", "caddyConfigVolume", "caddy-config"),
+        ("volume", "appDataVolume", "app-data"), ("volume", "controlVolume", "auth-control"),
+    )
+    names = _resource_names(spec)
+    resources = []
+    journal = state["resourceIds"]
+    persistence = state["persistence"]
+    volume_targets = {"appDataVolume": "/data", "controlVolume": "/auth-control"}
+    volume_identities = persistence["volumes"]
+    for kind, key, component in definitions:
+        name = names[key]
+        observed = _maintenance_inspect(docker, kind, name)
+        recorded = journal.get(key)
+        recorded_volume = volume_identities.get(volume_targets.get(key))
+        if observed is None:
+            if (recorded is not None or recorded_volume is not None) and state["lifecycle"] != "reset-intent":
+                raise DeploymentKitError(f"Recorded reset resource is missing: {key}.")
+            continue
+        labels = (observed.get("Config") or {}).get("Labels") if kind == "container" else observed.get("Labels")
+        identifier = _volume_id(observed) if kind == "volume" else observed.get("Id")
+        if ((recorded is None and recorded_volume is None) or (recorded is not None and identifier != recorded)
+                or not _labels_match(labels, _owner_labels(spec, component))):
+            raise DeploymentKitError(f"Refusing to reset an unverified enrollment resource: {key}.")
+        resources.append((kind, key, observed))
+
+    members = {
+        key: {journal[k] for k in keys if k in journal}
+        for key, keys in (
+            ("egressNetwork", ("appContainer",)),
+            ("appNetwork", ("appContainer", "caddyContainer")),
+            ("ingressNetwork", ("caddyContainer",)),
+        )
+    }
+    protected = {}
+    caddy_volumes = {}
+    allowed = {}
+    present = {key: item for _, key, item in resources}
+    if "appContainer" in present:
+        allowed[present["appContainer"]["Id"]] = _enrollment_access(state["enrollmentPhase"])
+    for kind, key, item in resources:
+        if kind == "network":
+            attached = item.get("Containers")
+            if attached is not None and (not isinstance(attached, dict) or not attached.keys() <= members[key]):
+                raise DeploymentKitError(f"Foreign attachments prevent resetting {key}.")
+        if key in {"appDataVolume", "controlVolume"}:
+            control = key == "controlVolume"
+            target = "/auth-control" if control else "/data"
+            identity = _persistence_volume_identity(spec, item, persistence["volumeGeneration"], control=control)
+            if identity != volume_identities.get(target):
+                raise DeploymentKitError("The recorded enrollment volume identity changed.")
+            protected[target] = identity
+        elif kind == "volume":
+            if (item.get("Driver") != "local" or item.get("Scope") != "local"
+                    or item.get("Options") not in (None, {}) or item.get("Name") != names[key]):
+                raise DeploymentKitError("The recorded Caddy volume identity changed.")
+            caddy = present.get("caddyContainer", {})
+            caddy_volumes[names[key]] = (caddy.get("Id", ""), item.get("Mountpoint"))
+    _assert_enrollment_attachments(
+        docker, protected, allowed, caddy_volumes,
+        retiring_networks={names[key]: value for key, value in members.items()},
+    )
+    return resources
+
+
+def _reset_state_files(root: int) -> list[str]:
+    known = {"deployment.json", "lifecycle.lock", "caddy-root.crt", "Caddyfile"}
+    names = os.listdir(root)
+    for name in names:
+        info = os.stat(name, dir_fd=root, follow_symlinks=False)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1
+                or (name not in known and not re.fullmatch(
+                    r"(?:deployment\.json\.[0-9a-f]{32}\.tmp|trust-import-[0-9a-f]{32}\.receipt)", name))):
+            raise DeploymentKitError("Unexpected file in enrollment state directory; reset is blocked.")
+    return names
+
+
+def _finish_retired_reset(spec: dict[str, Any], root: int) -> None:
+    try:
+        if os.fstat(root).st_uid != os.getuid():
+            raise DeploymentKitError("The retired enrollment state directory is not owned by this user.")
+        for name in _reset_state_files(root):
+            os.unlink(name, dir_fd=root)
+        _retired_reset_root(spec).rmdir()
+    except OSError as error:
+        raise DeploymentKitError("Could not finish retiring the verified enrollment state directory.") from error
+    finally:
+        os.close(root)
+
+
+def reset_local_https_auth(identity: dict[str, Any]) -> dict[str, Any]:
+    if identity["environment"].casefold() in {"prod", "production"}:
+        raise DeploymentKitError("Enrollment reset is for non-Production workstation scopes only.")
+    spec = {**identity, "enrollmentProfile": True, "workspaceIdentity": _workspace_identity()}
+    result = {"state": "not-configured", "mutated": True, "dataPreserved": False, "caTrustChanged": False}
+    with _lifecycle_observation_lock(spec, existing_only=True, allow_retired_reset=True) as acquired:
+        if not acquired:
+            raise DeploymentKitError("Exact workstation enrollment locks are unavailable.")
+        state = _load_state(spec)
+        retired = _open_state_root(spec, create=False, retired=True)
+        if retired is not None:
+            if state is not None:
+                os.close(retired)
+                raise DeploymentKitError("Both active and retired enrollment state exist; refusing reset.")
+            _finish_retired_reset(spec, retired)
+            return result
+        if not state or state.get("schemaVersion") != _ENROLLMENT_STATE_VERSION:
+            raise DeploymentKitError("An exact schema-v3 workstation enrollment is required for reset.")
+        docker = _docker(maintenance=True)
+        if (state.get("workspaceIdentity") != spec["workspaceIdentity"] or state.get("dockerContext") != "default"
+                or state.get("dockerEngineId") != _docker_engine_identity(docker, maintenance=True)):
+            raise DeploymentKitError("The enrolled workstation or Docker engine changed.")
+        if _local_https_auth_trust_status_unlocked(spec)["state"] != "not-installed":
+            raise DeploymentKitError("Remove exact Windows CA trust before resetting the enrollment.")
+        resources = _reset_resources(docker, spec, state)
+        tag = _enrolled_image_tag(spec)
+        pinned = _maintenance_inspect(docker, "image", tag)
+        allowed_images = {state.get("appImage")}
+        for record, field in (("imageReplacement", "priorImage"), ("schemaMigration", "oldImage")):
+            transition = state.get(record)
+            if isinstance(transition, dict) and transition.get("successorImage") == state.get("appImage"):
+                allowed_images.add(transition.get(field))
+        if pinned is not None and (not pinned.get("Id") or pinned["Id"] not in allowed_images):
+            raise DeploymentKitError("The enrolled image tag points to an unverified image.")
+        if pinned is not None:
+            _assert_retention_tag_scope(docker, spec)
+        root = _open_state_root(spec, create=False)
+        if root is None:
+            raise DeploymentKitError("Enrollment state directory disappeared before reset.")
+        try:
+            _reset_state_files(root)
+            state["lifecycle"] = "reset-intent"
+            _safe_state_write(spec, state)
+            names = _resource_names(spec)
+            for kind, key, observed in resources:
+                if kind == "container":
+                    _maintenance_run(docker, ["rm", "-f", observed["Id"]])
+                elif kind == "network":
+                    _maintenance_run(docker, ["network", "rm", observed["Id"]])
+                else:
+                    current = _maintenance_inspect(docker, kind, names[key])
+                    if current is None or _volume_id(current) != _volume_id(observed):
+                        raise DeploymentKitError(f"Reset resource changed before removal: {key}.")
+                    _maintenance_run(docker, ["volume", "rm", names[key]])
+            if pinned is not None:
+                if _maintenance_inspect(docker, "image", tag) != pinned:
+                    raise DeploymentKitError("The enrolled image tag changed during reset.")
+                _maintenance_run(docker, ["image", "rm", tag])
+            # Publish a cleanup-only directory before unlinking the journal. A retry
+            # from that directory must not repeat any Docker or Windows operation.
+            _reset_state_files(root)
+            _state_root(spec).rename(_retired_reset_root(spec))
+        except OSError as error:
+            raise DeploymentKitError("Could not retire the verified enrollment state directory.") from error
+        finally:
+            os.close(root)
+        retired = _open_state_root(spec, create=False, retired=True)
+        if retired is None:
+            raise DeploymentKitError("The retired enrollment state directory could not be verified.")
+        _finish_retired_reset(spec, retired)
+        return result
 
 
 def _remove_local_https_auth_unlocked(spec: dict[str, Any]) -> dict[str, Any]:

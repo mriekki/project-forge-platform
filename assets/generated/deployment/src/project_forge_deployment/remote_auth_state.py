@@ -24,6 +24,10 @@ RESERVATION_ROOT = REMOTE_AUTH_ROOT / "reservations"
 SLUG_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
 REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+ROLLOUT_IMAGE_RE = re.compile(
+    r"ghcr\.io/[a-z0-9][a-z0-9._-]*/(?:[a-z0-9][a-z0-9._-]*/)*[a-z0-9][a-z0-9._-]*"
+    r"@sha256:[0-9a-f]{64}"
+)
 PHASE_TRANSITIONS = {
     ("reserved", "prepare"): "prepared",
     ("prepared", "capture-start"): "capturing",
@@ -35,6 +39,8 @@ PHASE_TRANSITIONS = {
     ("serving", "reconcile-stop"): "stopped",
     ("stopped", "resume"): "serving",
     ("stopped", "rotate"): "stopped",
+    ("serving", "rollout"): "serving",
+    ("stopped", "rollout"): "serving",
     ("stopped", "backup"): "stopped",
     ("enrolled-stopped", "backup"): "enrolled-stopped",
     ("stopped", "recovery-source-review"): "stopped",
@@ -100,6 +106,86 @@ def _safe_sha(value: object, field: str) -> str:
     return value
 
 
+def _rollout_steps(intent: dict) -> tuple[str, ...]:
+    return (
+        "closed",
+        *(("backup-verified",) if intent["backupRequired"] else ()),
+        *(("migration-intent",) if intent["sourceSchemaSha256"] != intent["targetSchemaSha256"] else ()),
+        "schema-verified", "private-health",
+        *(("window-verified",) if intent["windowSha256"] is not None else ()),
+    )
+
+
+def validate_rollout_schema(capability: object) -> None:
+    _require(isinstance(capability, dict) and set(capability) == {"version", "target", "migration"}
+             and type(capability["version"]) is int and capability["version"] == 1,
+             "Unsupported protected schema capability.")
+
+    def valid_schema(schema):
+        return (isinstance(schema, dict) and set(schema) == {"version", "sha256"}
+                and type(schema["version"]) is int and 0 <= schema["version"] <= 2147483647
+                and isinstance(schema["sha256"], str) and HEX_RE.fullmatch(schema["sha256"]) is not None)
+
+    target, migration = capability["target"], capability["migration"]
+    _require(valid_schema(target), "Invalid successor schema fingerprint.")
+    # The Auth runtime pins user_version, so app schema changes may move only the fingerprint.
+    _require(migration is None or (
+        isinstance(migration, dict) and set(migration) == {"source", "entrypoint"}
+        and migration["entrypoint"] == "/project-forge/offline-migrate-v1"
+        and valid_schema(migration["source"]) and migration["source"]["version"] <= target["version"]
+        and migration["source"]["sha256"] != target["sha256"]),
+        "Invalid offline migration capability; only an exact non-downgrade transition is admitted.")
+
+
+def rollout_schema_capability(image: dict, reference: str, config_id: str) -> dict:
+    _require(ROLLOUT_IMAGE_RE.fullmatch(reference) and image.get("Id") == "sha256:" + config_id
+             and reference in (image.get("RepoDigests") or []),
+             "Rollout requires the exact successor GHCR digest and image config.")
+    labels = image.get("Config", {}).get("Labels") or {}
+    raw = labels.get("org.project-forge.remote-auth.schema")
+    _require(isinstance(raw, str) and 0 < len(raw) <= 4096,
+             "Successor image has no supported protected schema capability.")
+    try:
+        capability = json.loads(raw, object_pairs_hook=_unique_pairs)
+    except ValueError as error:
+        raise RemoteAuthStateRefusal("Malformed protected schema capability.") from error
+    validate_rollout_schema(capability)
+    return capability
+
+
+def _validate_rollout_intent(intent: object, *, production: bool) -> None:
+    _require(isinstance(intent, dict) and set(intent) == {
+        "version", "sequence", "predecessor", "successor", "imageReference", "capabilitySha256",
+        "sourceSchemaSha256", "targetSchemaSha256", "backupRequired", "publicRecordSha256",
+        "restorePublic", "publicReactivationSha256", "recoveryReviewSha256", "windowSha256",
+        "successorWindowSha256", "windowPathSha256",
+    } and type(intent["version"]) is int and intent["version"] == 1
+        and type(intent["sequence"]) is int and intent["sequence"] > 0
+        and type(intent["backupRequired"]) is bool and type(intent["restorePublic"]) is bool,
+        "Exact v1 remote Auth rollout intent required.")
+    for release in (intent["predecessor"], intent["successor"]):
+        _require(isinstance(release, dict) and set(release) == {"specSha256", "imageConfigIdSha256"},
+                 "Exact remote Auth rollout release identity required.")
+        for field, sha in release.items():
+            _safe_sha(sha, field)
+    _require(all(intent["predecessor"][key] != intent["successor"][key] for key in intent["predecessor"])
+             and isinstance(intent["imageReference"], str) and ROLLOUT_IMAGE_RE.fullmatch(intent["imageReference"]),
+             "Remote Auth rollout requires a distinct immutable GHCR successor.")
+    for key in ("capabilitySha256", "sourceSchemaSha256", "targetSchemaSha256"):
+        _safe_sha(intent[key], key)
+    for key in ("publicRecordSha256", "publicReactivationSha256", "recoveryReviewSha256",
+                "windowSha256", "successorWindowSha256", "windowPathSha256"):
+        if intent[key] is not None:
+            _safe_sha(intent[key], key)
+    _require((intent["backupRequired"] or intent["sourceSchemaSha256"] == intent["targetSchemaSha256"])
+             and (not intent["restorePublic"] or intent["publicRecordSha256"] is not None)
+             and intent["restorePublic"] == (intent["publicReactivationSha256"] is not None)
+             and production == (intent["recoveryReviewSha256"] is not None)
+             and (intent["windowSha256"] is None) == (intent["successorWindowSha256"] is None)
+             == (intent["windowPathSha256"] is None),
+             "Remote Auth rollout intent lacks required backup, route, review, or window evidence.")
+
+
 def _production_target(value: object) -> str:
     _require(isinstance(value, str) and re.fullmatch(r"[a-z0-9][a-z0-9-]{0,63}", value),
              "Invalid Production target profile.")
@@ -117,7 +203,7 @@ def validate_production_binding(binding: object) -> dict[str, str]:
 PRODUCTION_AUTHORIZATION = "[PRODUCTION APP DEPLOY]"
 PRODUCTION_READ_ACTIONS = frozenset(("inspect", "observe", "public-plan",
                                     "public-reconcile", "public-reconcile-link", "forward-close",
-                                    "connector-maintenance-plan", "connector-reconcile-plan"))
+                                    "connector-maintenance-plan", "connector-reconcile-plan", "rollout-prepare"))
 PRODUCTION_ROUTE_ACTIONS = frozenset(("public-activate", "public-reactivate", "public-remove"))
 
 
@@ -125,9 +211,11 @@ def validate_production_authority(action: str, authorization: str, route_authori
                                   original_action: str | None = None) -> None:
     _require(authorization == ("" if action in PRODUCTION_READ_ACTIONS else PRODUCTION_AUTHORIZATION),
              "Exact reviewed Production application authorization required.")
-    route_action = original_action if action == "public-rollback" else action
+    route_action = original_action if action in ("public-rollback", "rollout") else action
     if action == "public-rollback":
         _require(route_action in PRODUCTION_ROUTE_ACTIONS, "Exact original route action required.")
+    if action == "rollout":
+        _require(route_action in (None, "public-reactivate"), "Rollout may only reactivate an existing public binding.")
     expected = ("[PUBLIC INGRESS ROUTE REMOVE]" if route_action == "public-remove"
                 else "[PUBLIC INGRESS ROUTE WRITE]" if route_action in PRODUCTION_ROUTE_ACTIONS else "")
     _require(route_authorization == expected, "Exact additional Production route authorization required.")
@@ -991,7 +1079,8 @@ class RemoteAuthOwnerState:
     def begin(self, action: str, *, public_plan: dict | None = None,
               public_intent: dict | None = None,
               connector_intent: dict | None = None,
-              recovery_intent: dict | None = None) -> dict[str, object]:
+              recovery_intent: dict | None = None,
+              rollout_intent: dict | None = None) -> dict[str, object]:
         self._assert_current()
         _require(not self._shared, "Remote Auth transition requires exclusive custody.")
         observed = self.inspect()
@@ -1006,6 +1095,19 @@ class RemoteAuthOwnerState:
             "fromPhase": state["phase"],
             "toPhase": next_phase,
         }
+        if action == "rollout":
+            from .remote_auth_public import digest
+            _validate_rollout_intent(rollout_intent, production=self.production)
+            public = state.get("publicIngress")
+            _require(rollout_intent["predecessor"] == {
+                         key: state["release"][key] for key in ("specSha256", "imageConfigIdSha256")}
+                     and rollout_intent["sequence"] == state["sequence"]
+                     and rollout_intent["publicRecordSha256"] == (digest(public) if public is not None else None)
+                     and rollout_intent["restorePublic"] is (public is not None and public["exposure"] == "open"),
+                     "Remote Auth rollout intent no longer matches committed custody.")
+            pending.update(rolloutIntent=rollout_intent, rolloutSteps=[])
+        else:
+            _require(rollout_intent is None, "Unexpected remote Auth rollout intent.")
         # The intent and current committed state share one atomic durable record.
         # No host effect may start until this write and its parent fsync return.
         if public_plan is not None:
@@ -1068,6 +1170,83 @@ class RemoteAuthOwnerState:
         if action == "recovery-source-review":
             self._source_review_operation = pending["operationId"]
         return pending
+
+    def record_rollout_step(self, operation_id: str, name: str, sha256: str) -> None:
+        self._assert_current()
+        _require(not self._shared, "Remote Auth rollout requires exclusive custody.")
+        observed = self.inspect()
+        pending = observed["pending"]
+        _require(observed["holdReasons"] == ["pending-operation"] and
+                 pending["operationId"] == operation_id and pending["action"] == "rollout",
+                 "Rollout observation does not match the outstanding intent.")
+        intent, steps = pending["rolloutIntent"], pending["rolloutSteps"]
+        order = _rollout_steps(intent)
+        _require(len(steps) < len(order) and order[len(steps)] == name, "Rollout step is not next.")
+        self._validate_rollout_observation(intent, name, sha256)
+        state = self._read_state()
+        state["pending"]["rolloutSteps"].append({"name": name, "sha256": sha256})
+        self._write_state(state)
+
+    @staticmethod
+    def _validate_rollout_observation(intent: dict, name: str, sha256: str) -> None:
+        _safe_sha(sha256, "rollout observation")
+        bound = {"migration-intent": "capabilitySha256", "schema-verified": "targetSchemaSha256",
+                 "window-verified": "successorWindowSha256"}
+        _require(name not in bound or sha256 == intent[bound[name]],
+                 "Rollout observation differs from the reviewed intent.")
+
+    def commit_rollout(self, operation_id: str, *, evidence: dict[str, str],
+                       public_update: dict | None = None, rolled_back: bool = False) -> dict[str, object]:
+        from .remote_auth_public import validate_public_record
+
+        self._assert_current()
+        _require(not self._shared, "Remote Auth rollout requires exclusive custody.")
+        observed = self.inspect()
+        pending = observed["pending"]
+        _require(observed["holdReasons"] == ["pending-operation"] and
+                 pending["operationId"] == operation_id and pending["action"] == "rollout",
+                 "Rollout commit does not match the outstanding intent.")
+        intent = pending["rolloutIntent"]
+        names = [step["name"] for step in pending["rolloutSteps"]]
+        if rolled_back:
+            _require("closed" in names and "private-health" not in names,
+                     "Predecessor restore is only admitted after proven closure and before successor admission.")
+        else:
+            _require(len(names) == len(_rollout_steps(intent)), "Required rollout observations are incomplete.")
+        state = self._read_state()
+        review = (state["lastResult"]["evidence"].get("productionRecoveryReviewSha256") if rolled_back
+                  else intent["recoveryReviewSha256"])
+        _require(self._validate_evidence(evidence) == state["resourceIdentity"]
+                 and evidence.get("productionRecoveryReviewSha256") == review,
+                 "Rollout evidence changed protected roots or recovery review.")
+        previous = state.get("publicIngress")
+        expected = previous
+        if previous is not None and previous["exposure"] == "open":
+            expected = {**previous, "exposure": "configured-closed",
+                        "openConfigSha256": None, "socketIdentity": None}
+        _require(public_update == expected, "Rollout must preserve the exact public binding with traffic closed.")
+        if expected is not None:
+            validate_public_record(expected, self.scope)
+            state["publicIngress"] = expected
+        effects = pending.get("effects", {})
+        if not rolled_back:
+            if intent["sourceSchemaSha256"] != intent["targetSchemaSha256"]:
+                _require({"jobMigrateContainerId", "jobMigrateConfigSha256", "jobMigrateClosed"} <= set(effects),
+                         "Rollout has no exact retained migration job.")
+            for effect in effects:
+                if effect.startswith("job") and effect.endswith("ContainerId"):
+                    _require(effects.get(effect.removesuffix("ContainerId") + "Closed") == "yes",
+                             "Rollout job closure has not been verified.")
+        release = intent["predecessor" if rolled_back else "successor"]
+        result = {**pending, "evidence": evidence, **({"rolloutRolledBack": True} if rolled_back else {})}
+        state.update(release={**state["release"], **release},
+                     phase=pending["fromPhase" if rolled_back else "toPhase"],
+                     sequence=pending["sequence"], lastResult=result, pending=None)
+        self._write_state(state)
+        self.spec_sha256 = release["specSha256"]
+        self.image_config_id_sha256 = release["imageConfigIdSha256"]
+        self.release = state["release"]
+        return state
 
     def record_isolated_recovery_runtime(self, operation_id: str, runtime: dict) -> None:
         self._assert_current()
@@ -1271,11 +1450,12 @@ class RemoteAuthOwnerState:
                  "Remote Auth effect identity record is malformed.")
         for key, value in effects.items():
             _require(isinstance(key, str) and isinstance(value, str) and (
-                (re.fullmatch(r"(?:app|caddy|job(?:Chown|Init|Arm|Enroll|Rotate|Backup|SourceReview))(?:ContainerId|ConfigSha256)", key)
+                (re.fullmatch(r"(?:app|rollbackApp|caddy|job(?:Chown|Init|Arm|Enroll|Rotate|Backup|SourceReview|Migrate))(?:ContainerId|ConfigSha256)", key)
                  is not None and HEX_RE.fullmatch(value) is not None)
                 or (key in ("networkId", "proxyConfigSha256", "publicScopeRootSha256",
-                               "publicSocketRootSha256") and HEX_RE.fullmatch(value) is not None)
-                or (re.fullmatch(r"job(?:Chown|Init|Arm|Enroll|Rotate|Backup|SourceReview)Closed", key) is not None
+                               "publicSocketRootSha256", "rolloutBackupInventorySha256") and HEX_RE.fullmatch(value) is not None)
+                or (key == "rolloutBackupId" and re.fullmatch(r"[0-9a-f]{32}", value) is not None)
+                or (re.fullmatch(r"job(?:Chown|Init|Arm|Enroll|Rotate|Backup|SourceReview|Migrate)Closed", key) is not None
                     and value == "yes")),
                 "Remote Auth effect identity record is malformed.")
 
@@ -1290,18 +1470,26 @@ class RemoteAuthOwnerState:
         pending = state["pending"]
         _require(pending["action"] not in ("connector-maintenance", "isolated-recovery-proof"),
                  "Special custody transition requires its exact typed record.")
+        self._validate_effects(effects)
+        _require(pending["action"] == "rollout" or not any(key.startswith(("rolloutBackup", "rollbackApp"))
+                                                           for key in effects),
+                 "Backup or restore attribution requires an exact rollout intent.")
+        _require(not any(key.startswith("jobMigrate") for key in effects) or (
+            pending["action"] == "rollout" and any(
+                step["name"] == "migration-intent" for step in pending["rolloutSteps"])),
+            "Rollout migration effects require the durable migration intent.")
         prior = pending.get("effects", {})
         if pending["action"] == "recovery-source-review":
             _require(self._source_review_operation == operation_id,
                      "Source review attribution requires the original lock holder.")
         _require(all(key.startswith("jobSourceReview") == (pending["action"] == "recovery-source-review")
                      for key in effects), "Source-review effects require exact review intent.")
-        self._validate_effects(effects)
         _require(not set(prior).intersection(effects),
                  "Remote Auth effect identity cannot be overwritten.")
         merged = {**prior, **effects}
         self._validate_effects(merged)
-        for prefix in ("app", "caddy", "jobChown", "jobInit", "jobArm", "jobEnroll", "jobRotate", "jobBackup", "jobSourceReview"):
+        for prefix in ("app", "rollbackApp", "caddy", "jobChown", "jobInit", "jobArm", "jobEnroll", "jobRotate",
+                       "jobBackup", "jobSourceReview", "jobMigrate"):
             _require((prefix + "ContainerId" in merged) == (prefix + "ConfigSha256" in merged)
                      and (prefix + "Closed" not in merged or prefix + "ContainerId" in merged),
                      "Remote Auth effect identity or closure is incomplete.")
@@ -1415,7 +1603,7 @@ class RemoteAuthOwnerState:
         state = self._read_state()
         pending = state["pending"]
         _require("publicRollback" not in pending, "Rollback retains HOLD; original operation cannot complete.")
-        _require(pending["action"] not in ("connector-maintenance", "isolated-recovery-proof", "recovery-source-review"),
+        _require(pending["action"] not in ("connector-maintenance", "isolated-recovery-proof", "recovery-source-review", "rollout"),
                  "Special custody transition requires its exact atomic commit.")
         effects = pending.get("effects", {})
         for prefix in ("jobChown", "jobInit", "jobArm", "jobEnroll", "jobRotate", "jobBackup", "jobSourceReview"):
@@ -1452,7 +1640,8 @@ class RemoteAuthOwnerState:
         _require(isinstance(record, dict), "Remote Auth transition is missing.")
         _require(
             set(record) - {"effects", "evidence", "publicIntent", "publicSteps", "publicBinding", "publicRollback",
-                           "connectorIntent", "connectorResult", "recoveryIntent", "recoverySteps", "recoveryJobs", "recoveryRuntime"} ==
+                           "connectorIntent", "connectorResult", "recoveryIntent", "recoverySteps", "recoveryJobs",
+                           "recoveryRuntime", "rolloutIntent", "rolloutSteps", "rolloutRolledBack"} ==
                 {"operationId", "sequence", "action", "fromPhase", "toPhase"}
             and isinstance(record.get("operationId"), str)
             and re.fullmatch(r"[0-9a-f]{32}", record["operationId"]) is not None
@@ -1465,6 +1654,30 @@ class RemoteAuthOwnerState:
             self._validate_effects(record["effects"])
             _require(all(key.startswith("jobSourceReview") == (record["action"] == "recovery-source-review")
                          for key in record["effects"]), "Unexpected source-review effects.")
+            _require(record["action"] == "rollout" or not any(
+                key.startswith(("jobMigrate", "rolloutBackup", "rollbackApp")) for key in record["effects"]),
+                "Unexpected rollout effects.")
+        if record["action"] == "rollout":
+            intent, steps = record.get("rolloutIntent"), record.get("rolloutSteps")
+            _validate_rollout_intent(intent, production=self.production)
+            order = _rollout_steps(intent)
+            rolled_back = "rolloutRolledBack" in record
+            _require(intent["sequence"] + 1 == sequence and isinstance(steps, list) and
+                     len(steps) <= len(order) and
+                     ("evidence" not in record or rolled_back or len(steps) == len(order)),
+                     "Rollout journal step count or sequence is invalid.")
+            for name, observation in zip(order, steps):
+                _require(isinstance(observation, dict) and set(observation) == {"name", "sha256"}
+                         and observation["name"] == name, "Rollout journal ordering changed.")
+                self._validate_rollout_observation(intent, name, observation["sha256"])
+            if rolled_back:
+                names = [observation["name"] for observation in steps]
+                _require(record["rolloutRolledBack"] is True and "evidence" in record
+                         and "closed" in names and "private-health" not in names,
+                         "Invalid committed predecessor restore.")
+        else:
+            _require(not any(key in record for key in ("rolloutIntent", "rolloutSteps", "rolloutRolledBack")),
+                     "Unexpected rollout journal fields.")
         if record["action"] == "recovery-source-review":
             _require(not self.production and "evidence" not in record,
                      "Source review is only an outstanding private observation.")
@@ -1554,9 +1767,14 @@ class RemoteAuthOwnerState:
                      "Unprepared Remote Auth state is inconsistent.")
         else:
             self._validate_transition(last, sequence=sequence)
-            _require("evidence" in last and last["toPhase"] == state["phase"]
+            restored = "rolloutRolledBack" in last
+            _require("evidence" in last and last["fromPhase" if restored else "toPhase"] == state["phase"]
                      and self._validate_evidence(last["evidence"]) == state["resourceIdentity"],
                      "Remote Auth committed result is inconsistent.")
+            if last["action"] == "rollout":
+                _require(all(state["release"][key] == value for key, value in
+                             last["rolloutIntent"]["predecessor" if restored else "successor"].items()),
+                         "Committed rollout release changed.")
         pending = state["pending"]
         if pending is not None:
             self._validate_transition(pending, sequence=sequence + 1)
@@ -1569,6 +1787,16 @@ class RemoteAuthOwnerState:
                          prior.get("backupInventorySha256") == intent["backupInventorySha256"] and
                          prior.get("scopeIdentitySha256") == intent["sourceScopeSha256"],
                          "Outstanding recovery proof differs from committed source backup.")
+            if pending["action"] == "rollout":
+                from .remote_auth_public import digest
+                intent = pending["rolloutIntent"]
+                public_record = state.get("publicIngress")
+                _require(all(state["release"][key] == value for key, value in intent["predecessor"].items())
+                         and intent["publicRecordSha256"] ==
+                             (digest(public_record) if public_record is not None else None)
+                         and intent["restorePublic"] is (
+                             public_record is not None and public_record.get("exposure") == "open"),
+                         "Outstanding rollout differs from committed release or public custody.")
             hold_reasons.insert(0, "pending-operation")
         public = {}
         if state.get("publicIngress") is not None:

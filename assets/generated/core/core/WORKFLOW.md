@@ -1,6 +1,6 @@
 # Project Forge Workflow
 
-Personal/home development for one owner is the default. Apply Constitution principles #1, #2 and #6: choose the smallest conventional solution, and add no OS, process or lock ceremony for disposable or localhost DX without a concrete risk.
+One-owner home default: Constitution #1/#2/#6 — smallest conventional solution, no OS/process/lock ceremony for disposable/localhost DX without concrete risk.
 
 ```mermaid
 flowchart LR
@@ -18,11 +18,13 @@ flowchart LR
 | Skill | Purpose |
 |---|---|
 | `/design` | Resolve material product and architecture choices |
-| `/plan-work-item <ID>` | Write `.project-forge/spec-<slug>.md`; stop for approval |
+| [`/plan-work-item <ID>`](skills/plan-work-item/SKILL.md) | Check relevance; record agreed refinements before planning the full ticket; stop for spec approval |
 | `/implement-work-item [<ID>]` | Implement only the approved ticket spec |
 | `/unblock [<ID>]` | Resolve Luna's recorded blocker in a fresh Sol chat |
 | `/review-work-item [<ID>]` | Review exact diff (`ELEVATED` or requested) |
 | `/learn` | Explain or practice on request |
+
+Read the full authoritative Issue/brief and necessary callers/contracts/tests; before implementation or review read the matching approved spec. New consumer specs: 60 lines max; Source: 120 lines; existing approved consumer specs retain the 120-line CLI compatibility guard. Include `## Ticket Coverage` and `Permanent Docs Impact:`; full ticket unless explicit partial-slice consent.
 
 ## Deterministic CLI
 
@@ -43,10 +45,8 @@ Run the project's `forge_cli.py`.
 
 ## Golden rules
 
-Luna executes; Terra reviews in a fresh context; Sol handles architecture. Keep prompts and always-loaded context bounded. Aim for **97% cache reuse**; start a fresh session for a different role and **never switch models mid-session**. Spec approval bounds execution; it does not authorize scope expansion or delivery.
+Luna executes; Terra reviews fresh; Sol handles architecture. Keep context bounded; aim for **97% cache reuse**; use a fresh session for role changes; **never switch models mid-session**. Spec approval bounds execution, not expanded scope or delivery.
 
-**F5 (`dev-loopback`)** is the fast local development path. **`:18443`** is the shared HTTPS gateway for real OAuth checks; the paths are not interchangeable. Tests use isolated data.
+Use **F5 (`dev-loopback`)** for declared local Preview/Debug; **`:18443`** is shared HTTPS for real OAuth, not interchangeable. Isolate test data. Where dedicated enrolled local HTTPS is configured, Console Deploy Local/Stop Local use deterministic [`deploy`](skills/deploy/SKILL.md) commands with one confirmation. Shared gateway and remote deployment retain separate prerequisites and authority.
 
-Ordinary feature work must not load deployment/recovery manuals. See [`docs/project-forge/`](docs/project-forge/) for specific deployment or recovery enablement, and [`learning/`](learning/) for optional learning material.
-
-Use Preview / Debug (F5) for the declared dev-loopback workflow. Where the dedicated enrolled local HTTPS profile is configured, Console Deploy Local and Stop Local use the deterministic [`deploy`](skills/deploy/SKILL.md) commands with one confirmation. Shared gateway and remote deployment retain separate prerequisites and authority.
+Ordinary feature work skips deployment/recovery manuals. See [`docs/project-forge/`](docs/project-forge/) for those enablers; [`learning/`](learning/) for optional learning.

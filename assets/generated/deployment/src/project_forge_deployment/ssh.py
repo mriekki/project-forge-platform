@@ -11,7 +11,7 @@ from typing import Any
 
 from .errors import DeploymentKitError
 from .keys import agent_status, key_fingerprint
-from .security import check_ssh_material_security, validate_target_trust_file
+from .security import check_ssh_material_security, known_hosts_token, validate_target_trust_file
 
 
 _AUTH_METHODS_RE = re.compile(r"Authentications that can continue:\s*(?P<methods>[^\r\n]+)")
@@ -68,7 +68,8 @@ def _strict_transport_args(profile: dict[str, Any], address: str, *, forwarding:
         "-o",
         f"UserKnownHostsFile={profile['knownHostsFile']}",
         "-o",
-        f"HostKeyAlias={profile['sshAlias']}",
+        # OpenSSH takes HostKeyAlias literally, so it must equal the trust-file token on any port.
+        f"HostKeyAlias={known_hosts_token(profile)}",
         "-o",
         "ForwardAgent=no",
         "-o",
