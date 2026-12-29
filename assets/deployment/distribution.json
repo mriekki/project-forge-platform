@@ -352,6 +352,10 @@
       "destination": "tools/project-forge-deployment/project_forge_deployment/sqlite_import_recovery.py"
     },
     {
+      "source": "src/project_forge_deployment/sqlite_schema.py",
+      "destination": "tools/project-forge-deployment/project_forge_deployment/sqlite_schema.py"
+    },
+    {
       "source": "src/project_forge_deployment/ssh.py",
       "destination": "tools/project-forge-deployment/project_forge_deployment/ssh.py"
     },

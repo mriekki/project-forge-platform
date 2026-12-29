@@ -10,6 +10,12 @@ from .sqlite_import_recovery import (
     authorization_phrase as recovery_authorization_phrase,
     plan_sqlite_import_recovery,
 )
+from .sqlite_schema import fingerprint_backup_copy
+
+
+class _PrivateArgumentParser(argparse.ArgumentParser):
+    def error(self, message: str) -> None:
+        self.exit(2, "ERROR: Invalid sqlite schema-fingerprint arguments.\n")
 
 
 def _print(value: Any, *, as_json: bool) -> None:
@@ -73,10 +79,14 @@ def _import_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument('--source-database', required=True)
 
 
-def build_parser() -> argparse.ArgumentParser:
-    parser=argparse.ArgumentParser(prog='project-forge-deploy sqlite')
+def build_parser(*, private_errors: bool = False) -> argparse.ArgumentParser:
+    parser_class = _PrivateArgumentParser if private_errors else argparse.ArgumentParser
+    parser=parser_class(prog='project-forge-deploy sqlite')
     sub=parser.add_subparsers(dest='command',required=True)
     inv=sub.add_parser('inventory',help='Read SQLite persistence reservations without writes'); inv.add_argument('name'); inv.add_argument('--json',action='store_true')
+    fingerprint = sub.add_parser('schema-fingerprint', allow_abbrev=False,
+                                 help='Read the canonical schema fingerprint of a verified private SQLite backup copy')
+    fingerprint.add_argument('--backup-copy', required=True, metavar='PATH')
     imp=sub.add_parser('import',help='Import an existing SQLite DB via the exact image online-backup contract'); _common(imp); _import_args(imp)
     recover=sub.add_parser('recover-import',help='Recover a verified failed import without overwriting or recopying the database'); _common(recover); _import_args(recover)
     backup=sub.add_parser('backup',help='Create a verified SQLite database backup with the exact image'); _common(backup); _recovery_manifest_arg(backup)
@@ -91,8 +101,12 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str]|None=None) -> int:
-    args=build_parser().parse_args(argv)
+    argv = sys.argv[1:] if argv is None else argv
+    args=build_parser(private_errors=argv[:1] == ['schema-fingerprint']).parse_args(argv)
     try:
+        if args.command == 'schema-fingerprint':
+            print(json.dumps(fingerprint_backup_copy(args.backup_copy), sort_keys=True))
+            return 0
         if args.command=='inventory': _print(sqlite_inventory(args.name),as_json=args.json); return 0
         if args.command=='migrate' and getattr(args,'first_install',False) and getattr(args,'recovery_manifest',None):
             raise DeploymentKitError("--recovery-manifest is supported only for existing-database SQLite migration, not --first-install.")

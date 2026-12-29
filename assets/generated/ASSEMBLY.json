@@ -1,7 +1,7 @@
 {
   "schemaVersion": 2,
   "package": "@mriekki/project-forge",
-  "version": "4.51.0",
+  "version": "4.52.0",
   "components": {
     "core": {
       "revision": "2b8849b65e0d16df298e3556e15f8794a593bba1",
@@ -588,7 +588,7 @@
       }
     },
     "deployment": {
-      "revision": "cdbc3c5d24644ec067dadde0c903ab402e59c368",
+      "revision": "777b55010a761bf8428ecba2b1ac8981afcda1cd",
       "distribution": "greenfield-project",
       "files": [
         {
@@ -949,12 +949,12 @@
         {
           "source": "src/project_forge_deployment/remote_auth_driver.py",
           "destination": "tools/project-forge-deployment/project_forge_deployment/remote_auth_driver.py",
-          "sha256": "11a56b6329fe9e7adc1a52d60e798140649390e7ac1cae71b537c949a1b76096"
+          "sha256": "62c9049c2528b3c72d9e208d354ef2bf55f8e5358318b8a5a240aa5f9048dbeb"
         },
         {
           "source": "src/project_forge_deployment/remote_auth_state.py",
           "destination": "tools/project-forge-deployment/project_forge_deployment/remote_auth_state.py",
-          "sha256": "fc56a3925a4c0445c4cd96fb6f8bf3c4a63bedddf4c4df9aeb4085dd3103723c"
+          "sha256": "ef0a44666574588463f67108abb4c690d29392ae9088f35500446fafc85269e9"
         },
         {
           "source": "src/project_forge_deployment/remote_auth_public.py",
@@ -1019,12 +1019,17 @@
         {
           "source": "src/project_forge_deployment/sqlite_cli.py",
           "destination": "tools/project-forge-deployment/project_forge_deployment/sqlite_cli.py",
-          "sha256": "90432ae80919c0bc257fcb37eb8afb0913350259c73f926de13bb1124767c7c2"
+          "sha256": "1d751f31beaac7426116cc00496fd8f388f5346cd700b964b9b9deea231df614"
         },
         {
           "source": "src/project_forge_deployment/sqlite_import_recovery.py",
           "destination": "tools/project-forge-deployment/project_forge_deployment/sqlite_import_recovery.py",
           "sha256": "df01de85d05952f7b37b9d09ba43bfcb981675ee914f87709cf27ccbc868131a"
+        },
+        {
+          "source": "src/project_forge_deployment/sqlite_schema.py",
+          "destination": "tools/project-forge-deployment/project_forge_deployment/sqlite_schema.py",
+          "sha256": "a7b135dca844523ee48529ee114cf89ddc8388e5bf3dbac6dbc552e139d3ff63"
         },
         {
           "source": "src/project_forge_deployment/ssh.py",
@@ -1094,7 +1099,7 @@
         {
           "source": "docs/SQLITE_ADAPTER.md",
           "destination": "docs/project-forge/SQLITE_ADAPTER.md",
-          "sha256": "562a1dbfc7e3c4524fcda885988dd42fa4fc2d454fc22eaf547b202347694908"
+          "sha256": "7b3bcca57aac14a4b52d243d507ab9fa4288715ff9504a806cdca18dfb9e3fda"
         },
         {
           "source": "docs/LOCAL_APPLICATION_DEPLOYMENT.md",
