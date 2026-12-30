@@ -1,36 +1,36 @@
 {
   "schemaVersion": 1,
   "channel": "stable",
-  "contractVersion": 21,
-  "snapshotPath": "chatgpt/contracts/v21",
+  "contractVersion": 22,
+  "snapshotPath": "chatgpt/contracts/v22",
   "documents": [
     {
-      "path": "chatgpt/contracts/v21/ADMIN.md",
+      "path": "chatgpt/contracts/v22/ADMIN.md",
       "sha256": "199f92e2b001911d605f72d06ef921d2bf6c445854b25602d75e2a819a8e8e14"
     },
     {
-      "path": "chatgpt/contracts/v21/EXISTING_PROJECT.md",
+      "path": "chatgpt/contracts/v22/EXISTING_PROJECT.md",
       "sha256": "b4b7edbee9352dd924212322d8298cc62709bb164758b99f31eedc01863ef03f"
     },
     {
-      "path": "chatgpt/contracts/v21/NEW_PROJECT.md",
+      "path": "chatgpt/contracts/v22/NEW_PROJECT.md",
       "sha256": "812bdd1e18d81c09a99e3f33ac826bb5dce147d68945c677353e0343a4783082"
     },
     {
-      "path": "chatgpt/contracts/v21/ONBOARDING.md",
+      "path": "chatgpt/contracts/v22/ONBOARDING.md",
       "sha256": "647a1abd74722b5a884261b38de96991fe4c4989aaabec497d6853879622cb00"
     },
     {
-      "path": "chatgpt/contracts/v21/PROJECT_INSTRUCTIONS.md",
+      "path": "chatgpt/contracts/v22/PROJECT_INSTRUCTIONS.md",
       "sha256": "97ac0dee452fd8efd15eaf6319c77c35525dba5b620f5ec90bf5a4035dd7eed9"
     },
     {
-      "path": "chatgpt/contracts/v21/PROJECT_RULES.md",
-      "sha256": "49d6428d243ac0c8ee7b0c3a08fbb0da4ccb89fae749260df36ceeb6dba77462"
+      "path": "chatgpt/contracts/v22/PROJECT_RULES.md",
+      "sha256": "0b838fefd5d1c4271fc3de3cc40bc454e303ad7cf8789c9632eb65b39afd46d0"
     },
     {
-      "path": "chatgpt/contracts/v21/USER_PROFILE.schema.json",
-      "sha256": "be449990d84b49c23b336538f9a8995deea063c3bb1c2dcab70e8952456b8538"
+      "path": "chatgpt/contracts/v22/USER_PROFILE.schema.json",
+      "sha256": "c56529ff48cb4cd5318fbf31aef99d969a3cef2278c476618b80c53b3a9ef062"
     }
   ],
   "controlPlane": {
