@@ -220,8 +220,8 @@ async function sleep(ms, signal) {
   });
 }
 
-// No caller-supplied URL or credential. One total deadline includes all body
-// reads; a bounded stream avoids allocating an unbounded response.
+// Fixed URLs and no redirects. One total deadline includes all body reads;
+// a bounded stream avoids allocating an unbounded response.
 async function fetchJsonOnce(url, fetchImpl, signal, stage, acceptHeader) {
   try {
     const response = await fetchImpl(url, {
@@ -311,11 +311,19 @@ async function resolveMain(fetchImpl, signal, stage, retryOpts) {
 export async function verifyLiveOptionalPolicy(descriptor, {
   previousDescriptor,
   fetchImpl = fetch,
+  githubApiToken,
   timeoutMs = 20000,
   maxRetries = fetchImpl === fetch ? 3 : 0,
   retryDelayMs = 1000,
   fallbackToApiContents = fetchImpl === fetch,
 } = {}) {
+  const request = (url, options) => {
+    const isControlPlaneApi = url === REF_URL ||
+      url.startsWith(CONTENTS_ROOT + POLICY_REL_PATH + '?ref=');
+    return fetchImpl(url, githubApiToken && isControlPlaneApi
+      ? { ...options, headers: { ...options.headers, authorization: `Bearer ${githubApiToken}` } }
+      : options);
+  };
   const controller = new AbortController();
   let timer;
   const deadline = new Promise((_, reject) => {
@@ -329,11 +337,11 @@ export async function verifyLiveOptionalPolicy(descriptor, {
     return await Promise.race([deadline, (async () => {
       // Validate the descriptor before making any request.
       advertisement(descriptor);
-      const commit = await resolveMain(fetchImpl, controller.signal, 'initial main ref', retryOpts);
-      const policy = await fetchImmutablePolicy(commit, fetchImpl, controller.signal,
+      const commit = await resolveMain(request, controller.signal, 'initial main ref', retryOpts);
+      const policy = await fetchImmutablePolicy(commit, request, controller.signal,
         { maxRetries, retryDelayMs, fallbackToApiContents });
       const selected = validateOptionalPolicy(descriptor, policy, previousDescriptor);
-      need(await resolveMain(fetchImpl, controller.signal, 'main ref recheck', retryOpts) === commit,
+      need(await resolveMain(request, controller.signal, 'main ref recheck', retryOpts) === commit,
         'Control Plane main moved during verification');
       return { controlPlaneCommit: commit, ...selected };
     })()]);
@@ -344,7 +352,7 @@ export async function verifyLiveOptionalPolicy(descriptor, {
 }
 
 export async function checkOptionalPolicy(repositoryRoot = ROOT, previousPath, {
-  ciBase, fetchImpl = fetch,
+  ciBase, fetchImpl = fetch, githubApiToken,
 } = {}) {
   const read = async file => parseStrictJson(await readFile(file, 'utf8'), { integerOnly: true });
   const descriptor = await read(path.join(repositoryRoot, 'chatgpt/current.json'));
@@ -353,7 +361,7 @@ export async function checkOptionalPolicy(repositoryRoot = ROOT, previousPath, {
       (previousDescriptor === undefined || JSON.stringify(previousDescriptor) === JSON.stringify(descriptor))) {
     return { skipped: true, ...advertisement(descriptor) };
   }
-  return verifyLiveOptionalPolicy(descriptor, { previousDescriptor, fetchImpl });
+  return verifyLiveOptionalPolicy(descriptor, { previousDescriptor, fetchImpl, githubApiToken });
 }
 
 export function optionalPolicyHoldMessage(error) {
