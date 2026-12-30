@@ -2,7 +2,7 @@ import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { loadReleaseReceipt } from './release-receipt.mjs';
-import { checkOptionalPolicy } from './check-optional-generation-policy.mjs';
+import { checkOptionalPolicy, optionalPolicyHoldMessage } from './check-optional-generation-policy.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const SHA40 = /^[0-9a-f]{40}$/;
@@ -111,11 +111,13 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const result = await checkRepository();
   if (result.aligned) {
     try {
-      const qualification = await checkOptionalPolicy(root);
+      const qualification = await checkOptionalPolicy(root, undefined, {
+        githubApiToken: process.env.FORGE_OPTIONAL_POLICY_GITHUB_TOKEN,
+      });
       console.log(result.message + '; exact advertised optional tuples verified at Control Plane main ' +
         qualification.controlPlaneCommit);
-    } catch {
-      console.error('HOLD: stable contract optional generation qualification unavailable, invalid, changed, or unmatched.');
+    } catch (error) {
+      console.error(optionalPolicyHoldMessage(error));
       process.exitCode = 1;
     }
   } else {

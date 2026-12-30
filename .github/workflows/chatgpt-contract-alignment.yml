@@ -26,4 +26,6 @@ jobs:
         with:
           node-version: '24'
       - name: Check published package and public ChatGPT contract alignment
+        env:
+          FORGE_OPTIONAL_POLICY_GITHUB_TOKEN: ${{ github.token }}
         run: node scripts/check-chatgpt-contract-alignment.mjs
