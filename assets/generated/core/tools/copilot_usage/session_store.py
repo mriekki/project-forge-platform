@@ -571,6 +571,175 @@ def analyze_session_store(
     }
 
 
+
+# Lightweight status-bar projection. Provider data remains in the native store.
+# The one-cent/Credit and nano-AIU scale were checked on 381 comparable native
+# Source records on 2026-12-29; this is a dollar-equivalent, not an invoice.
+MAX_SUMMARY_ROWS = 10_000
+MAX_SUMMARY_MODELS = 6
+SUMMARY_FIELDS = ("input", "output", "cache_read", "cache_write", "nano_aiu")
+
+
+def _summary_model(value: Any) -> str:
+    # Only public model identifier shapes, not arbitrary store text or role names.
+    import re
+    if isinstance(value, str) and len(value) <= 48:
+        label = value.lower()
+        if re.fullmatch(
+            r"(?:gpt-[0-9]+(?:\.[0-9]+)?-(?:sol|luna|terra|astra|nano|codex)|"
+            r"claude-(?:sonnet|opus|haiku|fable)-[0-9]+(?:\.[0-9]+)?|"
+            r"gemini-[0-9]+(?:\.[0-9]+)?-(?:carbon|pro|flash))", label,
+        ):
+            return label
+    return "unknown"
+
+
+def _summary_count(value: Any) -> int | None:
+    # SQLite may contain invalid affinities; never coerce strings/floats to counts.
+    return value if type(value) is int and value >= 0 else None
+
+
+def _summary_bucket() -> dict:
+    return {"calls": 0, **{field: {"sum": 0, "known": 0} for field in SUMMARY_FIELDS}}
+
+
+def _summary_add(bucket: dict, values: tuple) -> None:
+    bucket["calls"] += 1
+    inp, out, read, write, nano = map(_summary_count, values)
+    # Cache counters are subsets of input, not extra tokens. Refuse inconsistent
+    # counters rather than presenting a made-up hit ratio.
+    if inp is None or read is not None and read > inp:
+        read = None
+    if inp is None or write is not None and write > inp:
+        write = None
+    if read is not None and write is not None and read + write > inp:
+        read = write = None
+    for field, value in zip(SUMMARY_FIELDS, (inp, out, read, write, nano)):
+        if value is not None:
+            bucket[field]["sum"] += value
+            bucket[field]["known"] += 1
+
+
+def _summary_merge(left: dict, right: dict) -> None:
+    left["calls"] += right["calls"]
+    for field in SUMMARY_FIELDS:
+        for key in ("sum", "known"):
+            left[field][key] += right[field][key]
+
+
+def _summary_finish(bucket: dict) -> dict:
+    calls = bucket["calls"]
+    fields = {
+        key: {"value": item["sum"] if item["known"] else None,
+              "known": item["known"], "missing": calls - item["known"]}
+        for key, item in bucket.items() if key != "calls"
+    }
+    inp, out, read, nano = (fields[key] for key in ("input", "output", "cache_read", "nano_aiu"))
+    return {
+        "calls": calls, **fields,
+        "tokens": (inp["value"] or 0) + (out["value"] or 0)
+        if inp["known"] or out["known"] else None,
+        "tokensComplete": bool(calls and inp["known"] == out["known"] == calls),
+        "usdEquivalent": round(nano["value"] / 100_000_000_000, 11)
+        if nano["value"] is not None else None,
+        "cacheHitPercent": round(read["value"] * 100 / inp["value"], 2)
+        if calls and read["known"] == inp["known"] == calls and inp["value"] else None,
+    }
+
+
+def _today_interval(now: datetime | None = None) -> tuple[datetime, datetime]:
+    now = now or datetime.now(timezone.utc)
+    if now.tzinfo is None:
+        raise SessionStoreError("Expected an aware observation time")
+    local = now.astimezone()
+    # Interpret midnight in the host's local timezone at midnight, not using
+    # today's current fixed offset (which is wrong on DST transition days).
+    midnight = datetime.combine(local.date(), datetime.min.time()).astimezone()
+    return midnight, local
+
+
+def today_summary(
+    root: str | os.PathLike[str],
+    db_path: str | os.PathLike[str] | None = None,
+    *,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Bounded exact-workspace, metadata-only aggregate for the editor status bar."""
+    start, end = _today_interval(now)
+    cutoff, through = start.astimezone(timezone.utc), end.astimezone(timezone.utc)
+    try:
+        with closing(_connect(db_path)) as connection:
+            records = connection.execute(
+                "SELECT e.id, e.session_id, e.model, e.input_tokens, e.output_tokens, "
+                "e.cache_read_tokens, e.cache_write_tokens, e.total_nano_aiu, e.created_at "
+                "FROM assistant_usage_events e JOIN sessions s ON s.id=e.session_id "
+                "WHERE s.cwd=? AND julianday(e.created_at)>=julianday(?) "
+                "AND julianday(e.created_at)<=julianday(?) LIMIT ?",
+                (str(Path(root).resolve()), cutoff.isoformat(), through.isoformat(), MAX_SUMMARY_ROWS + 1),
+            ).fetchall()
+    except (OSError, sqlite3.Error) as exc:
+        raise SessionStoreError("Session store unavailable or metadata schema unsupported") from exc
+    if len(records) > MAX_SUMMARY_ROWS:
+        raise SessionStoreError("Today summary exceeds its bounded observation limit")
+
+    total = _summary_bucket()
+    models: dict[str, dict] = {}
+    latest_time = None
+    latest_ids: set = set()
+    observed = []
+    seen = set()
+
+    for event_id, session_id, model, inp, out, read, write, nano, created in records:
+        stamp = _timestamp(created)
+        if stamp is None or not cutoff <= stamp < through:
+            continue
+        if type(event_id) is not int or event_id in seen:
+            raise SessionStoreError("Ambiguous usage event identity")
+        seen.add(event_id)
+        values = (inp, out, read, write, nano)
+        _summary_add(total, values)
+        label = _summary_model(model)
+        _summary_add(models.setdefault(label, _summary_bucket()), values)
+        # Session identifiers are transient only, never emitted.
+        identity = session_id if type(session_id) in (str, int) and session_id != "" else None
+        observed.append((identity, values))
+        if latest_time is None or stamp > latest_time:
+            latest_time, latest_ids = stamp, {identity}
+        elif stamp == latest_time:
+            latest_ids.add(identity)
+
+    latest = None
+    if len(latest_ids) == 1 and None not in latest_ids:
+        selected = next(iter(latest_ids))
+        bucket = _summary_bucket()
+        for identity, values in observed:
+            if identity == selected:
+                _summary_add(bucket, values)
+        latest = _summary_finish(bucket)
+
+    ranked = sorted(models.items(), key=lambda pair: (-pair[1]["nano_aiu"]["sum"], pair[0]))
+    model_rows = [{"model": label, **_summary_finish(bucket)}
+                  for label, bucket in ranked[:MAX_SUMMARY_MODELS]]
+    if len(ranked) > MAX_SUMMARY_MODELS:
+        other = _summary_bucket()
+        for _, bucket in ranked[MAX_SUMMARY_MODELS:]:
+            _summary_merge(other, bucket)
+        model_rows.append({"model": "other models", **_summary_finish(other)})
+
+    return {
+        "schemaVersion": 1,
+        "status": "ok" if total["calls"] else "no-observations",
+        "scope": "exact-workspace",
+        "period": "today",
+        "start": start.isoformat(),
+        "through": end.isoformat(),
+        "timezone": end.tzname() or "local",
+        "totals": _summary_finish(total),
+        "models": model_rows,
+        "latestSessionToday": latest,
+    }
+
+
 def _percent(value: Any) -> str:
     return "unknown" if value is None else f"{value:.2f}%"
 

@@ -231,10 +231,10 @@ def validate_rollout_schema(capability: object) -> None:
         validate_rollout_record_policy(migration["recordPolicy"])
 
 
-def rollout_schema_capability(image: dict, reference: str, config_id: str) -> dict:
-    _require(ROLLOUT_IMAGE_RE.fullmatch(reference) and image.get("Id") == "sha256:" + config_id
+def rollout_schema_capability(image: dict, reference: str, image_id: str) -> dict:
+    _require(ROLLOUT_IMAGE_RE.fullmatch(reference) and image.get("Id") == "sha256:" + image_id
              and reference in (image.get("RepoDigests") or []),
-             "Rollout requires the exact successor GHCR digest and image config.")
+             "Rollout requires the exact successor GHCR digest and image ID.")
     labels = image.get("Config", {}).get("Labels") or {}
     raw = labels.get("org.project-forge.remote-auth.schema")
     _require(isinstance(raw, str) and 0 < len(raw) <= 4096,

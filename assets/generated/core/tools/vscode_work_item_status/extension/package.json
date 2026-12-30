@@ -2,7 +2,7 @@
   "name": "project-forge-work-item-status",
   "displayName": "Project Forge",
   "description": "Native Project Forge Developer Console, work-item status and review-artifact helpers.",
-  "version": "0.9.0",
+  "version": "0.10.0",
   "publisher": "project-forge",
   "license": "UNLICENSED",
   "engines": {
@@ -54,6 +54,7 @@
     "onCommand:projectForge.console.restoreGroups",
     "onCommand:projectForge.console.update",
     "onCommand:projectForge.console.usageFlags",
+    "onCommand:projectForge.console.toggleUsageStatus",
     "onCommand:projectForge.console.testAll",
     "onCommand:projectForge.console.testUnit",
     "onCommand:projectForge.console.testIntegration",
@@ -215,6 +216,11 @@
         "icon": "$(warning)"
       },
       {
+        "command": "projectForge.console.toggleUsageStatus",
+        "title": "Project Forge: Toggle Copilot Usage Status Bar",
+        "icon": "$(graph)"
+      },
+      {
         "command": "projectForge.console.testAll",
         "title": "Project Forge: Run All Tests",
         "icon": "$(checklist)"
@@ -276,7 +282,7 @@
       },
       {
         "command": "projectForge.console.runImplement",
-        "title": "Project Forge: Run Implementation (Luna)",
+        "title": "Project Forge: Run Implementation…",
         "icon": "$(play)"
       },
       {
@@ -286,7 +292,7 @@
       },
       {
         "command": "projectForge.console.runUnblock",
-        "title": "Project Forge: Run Unblock (Sol)",
+        "title": "Project Forge: Run Unblock…",
         "icon": "$(terminal)"
       },
       {

@@ -30,13 +30,14 @@ const ACTIONS = [
   ['deliver', 'Deliver', 'git-pull-request'],
   ['platformRelease', 'Platform Release', 'package'],
   ['copyReview', 'Copy Review Command', 'clippy'],
-  ['runImplement', 'Run Implementation (Luna)', 'play'],
+  ['runImplement', 'Run Implementation…', 'play'],
   ['runReview', 'Run Independent Review (Terra)', 'eye'],
-  ['runUnblock', 'Run Unblock (Sol)', 'terminal'],
+  ['runUnblock', 'Run Unblock…', 'terminal'],
   ['doctor','Environment Check','check-circle'], ['docs','Open Documentation','book-open'],
   ['learning','Learning & Coaching','mortar-board'],
   ['update','Update Project Forge','cloud-download'],
   ['usageFlags','Usage & Cost Flags','warning'],
+  ['toggleUsageStatus','Toggle Copilot Usage Status Bar','graph'],
 ];
 const prefix = 'projectForge.console.';
 const taskActions = new Set(['build', 'run', 'stop', 'restart', 'test', 'status', 'setup', 'debug preparation', ...TEST_ACTIONS.keys()]);
@@ -46,7 +47,7 @@ const GROUPS = [
   {name:'Testing', actions:[...TEST_ACTIONS.keys()]},
   {name:'Workspace', actions:['status','gitStatus','pullLatest','ciStatus','backlog','deliver']},
   {name:'Project Forge', actions:['doctor','setup','update','platformRelease','docs']},
-  {name:'Usage', actions:['usageFlags']},
+  {name:'Usage', actions:['usageFlags','toggleUsageStatus']},
   {name:'Learning & Coaching', actions:['learning']},
 ];
 const GROUP_STATE = 'projectForge.console.hiddenGroups';
@@ -1035,31 +1036,35 @@ async function openDeliveryCockpit({
     }
 
     if(actionId === 'copilot-fix-ci' && slug) {
-      pendingCiFix = {workItem:slug, priorHead:report.deliverySubject?.head || ''};
-      await launchCopilotTerminal('fix-ci', slug, report.failureDigest?.path);
+      const priorHead = report.deliverySubject?.head || '';
+      const model = await launchCopilotTerminal('fix-ci', slug, report.failureDigest?.path);
+      if(!model) return;
+      pendingCiFix = {workItem:slug, priorHead};
       post({
         type:'activity',
-        message:`Launched Copilot CLI (Luna) for ${workItemLabel(slug)} — Cockpit will auto-detect the new ship receipt.`,
+        message:`Launched Copilot CLI (${model}) for ${workItemLabel(slug)} — Cockpit will auto-detect the new ship receipt.`,
         kind:'info',
       });
       return;
     }
 
     if(actionId === 'copilot-fix-review' && slug) {
-      await launchCopilotTerminal('fix-review', slug);
+      const model = await launchCopilotTerminal('fix-review', slug);
+      if(!model) return;
       post({
         type:'activity',
-        message:`Launched Copilot CLI (Luna) to address review findings for ${workItemLabel(slug)}.`,
+        message:`Launched Copilot CLI (${model}) to address review findings for ${workItemLabel(slug)}.`,
         kind:'info',
       });
       return;
     }
 
     if(actionId === 'copilot-fix-rebase' && slug) {
-      await launchCopilotTerminal('fix-rebase', slug, report.failureDigest?.path);
+      const model = await launchCopilotTerminal('fix-rebase', slug, report.failureDigest?.path);
+      if(!model) return;
       post({
         type:'activity',
-        message:`Launched Copilot CLI (Luna) to sync & re-validate ${workItemLabel(slug)}.`,
+        message:`Launched Copilot CLI (${model}) to sync & re-validate ${workItemLabel(slug)}.`,
         kind:'info',
       });
       return;
@@ -1214,7 +1219,7 @@ async function openDeliveryCockpit({
               if(fresh.deliverySubject?.pr?.number) {
                 args.push('--pr', String(fresh.deliverySubject.pr.number));
               }
-              runStream(args, `Auto-pushing Luna CI fix (${newHead.slice(0, 10)}) to PR & watching CI…`);
+              runStream(args, `Auto-pushing CI fix (${newHead.slice(0, 10)}) to PR & watching CI…`);
             }
           }
         });
@@ -1657,6 +1662,184 @@ async function chooseSpecPath(specs, vscode, requested) {
     choices,{placeHolder:'Select the exact workspace spec'},
   ))?.relative;
 }
+
+const USAGE_REFRESH_MS=60_000;
+const USAGE_STATUS_PREFERENCE='projectForge.console.usageStatusRoot';
+function usageMetric(value) {
+  return value===null||(typeof value==='number'&&Number.isFinite(value)&&value>=0);
+}
+function usageCounts(metric,calls) {
+  return metric&&usageMetric(metric.value)&&Number.isSafeInteger(metric.known)&&
+    Number.isSafeInteger(metric.missing)&&metric.known>=0&&metric.missing>=0&&
+    metric.known+metric.missing===calls&&
+    (metric.known===0)===(metric.value===null);
+}
+function validUsageTotals(value) {
+  if(!value||!Number.isSafeInteger(value.calls)||value.calls<0||value.calls>10_000||
+     !usageMetric(value.tokens)||!usageMetric(value.usdEquivalent)||
+     !usageMetric(value.cacheHitPercent)||(value.cacheHitPercent!==null&&value.cacheHitPercent>100)||
+     typeof value.tokensComplete!=='boolean') return false;
+  return ['input','output','cache_read','cache_write','nano_aiu'].every(k=>usageCounts(value[k],value.calls))&&
+    value.tokensComplete===Boolean(value.calls&&value.input.known===value.calls&&value.output.known===value.calls)&&
+    (value.usdEquivalent===null)===(value.nano_aiu.value===null);
+}
+function parseUsageSummary(raw) {
+  if(typeof raw!=='string'||raw.length>24_000) throw Error('Usage summary unavailable');
+  const value=JSON.parse(raw);
+  const iso=/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,6})?(?:Z|[+-]\d\d:\d\d)$/;
+  if(value?.schemaVersion!==1||value.scope!=='exact-workspace'||value.period!=='today'||
+     !['ok','no-observations'].includes(value.status)||!iso.test(value.start)||!iso.test(value.through)||
+     !Number.isFinite(Date.parse(value.start))||!Number.isFinite(Date.parse(value.through))||
+     Date.parse(value.start)>Date.parse(value.through)||
+     typeof value.timezone!=='string'||!/^[A-Za-z0-9+:_ /-]{1,40}$/.test(value.timezone)||
+     !validUsageTotals(value.totals)||(value.status==='ok')!==Boolean(value.totals.calls)||
+     !Array.isArray(value.models)||value.models.length>7||
+     !value.models.every(m=>validUsageTotals(m)&&typeof m.model==='string'&&/^[a-z0-9.\- ]{1,48}$/.test(m.model))||
+     (value.latestSessionToday!==null&&!validUsageTotals(value.latestSessionToday)))
+    throw Error('Unsupported usage summary');
+  return value;
+}
+function compactTokens(value) {
+  if(value===null) return 'tokens unavailable';
+  if(value>=1e6) return (value/1e6).toFixed(value>=10e6?0:1).replace(/\.0$/,'')+'M tokens';
+  if(value>=1000) return (value/1000).toFixed(value>=10000?0:1).replace(/\.0$/,'')+'k tokens';
+  return String(value)+' tokens';
+}
+function estimatedUsd(value) {
+  return value===null?'cost unavailable':value>0&&value<0.005?'~<$0.01':'~$'+value.toFixed(2);
+}
+function usageStatusPresentation(summary,state,scopeName) {
+  const lines=['Project Forge — Observed Copilot usage',
+    'Workspace: '+scopeName,
+    'Dollar-equivalent usage, not billed charges; excludes unobserved Copilot, ChatGPT and Codex activity.'];
+  if(!summary) {
+    const reason=state==='paused'?'paused':state==='loading'?'loading':'unavailable';
+    return {text:'$(graph) Copilot usage: '+reason,lines:[...lines,'Today: '+reason,'Click to open Usage & Cost Flags.']};
+  }
+  const t=summary.totals;
+  const partial=t.calls>0&&(!t.tokensComplete||t.nano_aiu.missing>0);
+  const subtitle=summary.status==='no-observations'?'no observed usage':compactTokens(t.tokens)+' · '+estimatedUsd(t.usdEquivalent)+(partial?' (partial)':'');
+  const prefix=state==='stale'?'Copilot last observed (stale)':state==='paused'?'Copilot last observed (paused)':'Copilot today (observed)';
+  lines.push('Period: '+summary.start+' → '+summary.through+' ('+summary.timezone+')',
+    'Last successful observation: '+summary.through,
+    (state==='stale'||state==='paused'?'Previous total: ':'Today: ')+subtitle,
+    'Calls observed: '+t.calls+'; input known '+t.input.known+'/'+t.calls+
+      ', output known '+t.output.known+'/'+t.calls+', cost known '+t.nano_aiu.known+'/'+t.calls,
+    'Cache read known '+t.cache_read.known+'/'+t.calls+', cache write known '+t.cache_write.known+'/'+t.calls,
+    'Input: '+compactTokens(t.input.value)+'; output: '+compactTokens(t.output.value),
+    'Cache read: '+compactTokens(t.cache_read.value)+'; write: '+compactTokens(t.cache_write.value)+
+      '; hit rate: '+(t.cacheHitPercent===null?'unavailable':t.cacheHitPercent.toFixed(1)+'%'),
+    'Cache counters are not added to total input/output.');
+  if(state==='stale'||state==='paused') lines.push('Previous observation only; current usage has not been refreshed.');
+  for(const model of summary.models) lines.push(model.model+': '+compactTokens(model.tokens)+' · '+
+    estimatedUsd(model.usdEquivalent)+((!model.tokensComplete||model.nano_aiu.missing)?' (partial)':''));
+  const latest=summary.latestSessionToday;
+  lines.push(latest?'Latest observed workspace session (today portion): '+compactTokens(latest.tokens)+' · '+
+      estimatedUsd(latest.usdEquivalent)+((!latest.tokensComplete||latest.nano_aiu.missing)?' (partial)':''):
+    'Latest observed workspace session: unavailable or ambiguous.',
+    'The latest observed session is not necessarily active.',
+    'Click to open Usage & Cost Flags.');
+  return {text:'$(graph) '+prefix+': '+subtitle,lines};
+}
+function activateUsageStatusBar(context,vscode,{getScope,readSummary,clock=Date.now,schedule=setTimeout,cancel=clearTimeout}) {
+  if(!context.workspaceState||!vscode.window.createStatusBarItem||!vscode.window.onDidChangeWindowState)
+    return null;
+  const item=vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 10);
+  item.name='Project Forge: Copilot Usage';
+  item.command=prefix+'usageFlags';
+  let disposed=false, timer=null, epoch=0, current=null, lastAttempt=-Infinity, inFlight=false, last=null, failed=false;
+  const stopTimer=()=>{if(timer!==null){cancel(timer);timer=null;}};
+  const focus=()=>vscode.window.state?.focused===true;
+  const eligible=()=>{
+    const scope=getScope();
+    return scope&&context.workspaceState.get(USAGE_STATUS_PREFERENCE)===scope.key?scope:null;
+  };
+  function render(scope,state) {
+    if(!scope||disposed){item.hide();return;}
+    if(last) {
+      const now=new Date(clock());
+      const today=[now.getFullYear(),String(now.getMonth()+1).padStart(2,'0'),String(now.getDate()).padStart(2,'0')].join('-');
+      if(last.start.slice(0,10)!==today&&state!=='paused')state='stale';
+    }
+    const detail=usageStatusPresentation(last,state,scope.name);
+    item.text=detail.text;
+    // Plain text fragments in a native tooltip: no trusted commands/HTML or
+    // interpretation of model, workspace or store-derived content.
+    if(vscode.MarkdownString) {
+      const tooltip=new vscode.MarkdownString();
+      tooltip.appendMarkdown('**Project Forge — Observed Copilot usage**\n\n');
+      for(const line of detail.lines.slice(1)) {tooltip.appendText(line);tooltip.appendMarkdown('\n\n');}
+      item.tooltip=tooltip;
+    } else item.tooltip=detail.lines.join('\n');
+    item.show();
+  }
+  function align() {
+    const scope=eligible();
+    const key=scope?.key??null;
+    if(key!==current) {
+      ++epoch;current=key;last=null;failed=false;
+    }
+    return scope;
+  }
+  function queue() {
+    stopTimer();
+    if(disposed||!eligible()||!focus()||inFlight)return;
+    const delay=Math.max(0,USAGE_REFRESH_MS-(clock()-lastAttempt));
+    timer=schedule(()=>{timer=null;void sync();},delay);
+  }
+  async function sync() {
+    stopTimer();
+    const scope=align();
+    if(disposed||!scope){item.hide();return;}
+    if(!focus()){render(scope,'paused');return;}
+    render(scope,failed?'stale':last?'ready':inFlight?'loading':'unavailable');
+    if(inFlight)return;
+    if(clock()-lastAttempt<USAGE_REFRESH_MS){queue();return;}
+    const generation=epoch;
+    const valid=()=>!disposed&&generation===epoch&&eligible()?.key===scope.key&&focus();
+    inFlight=true;lastAttempt=clock();
+    render(scope,last?(failed?'stale':'ready'):'loading');
+    try {
+      const result=await readSummary(scope,valid);
+      if(valid()){
+        if(!result?.ok)throw Error('Usage summary unavailable');
+        last=parseUsageSummary(result.value);failed=false;
+        render(scope,'ready');
+      }
+    } catch {
+      if(valid()){failed=true;render(scope,last?'stale':'unavailable');}
+    } finally {
+      inFlight=false;
+      if(!disposed)queue();
+    }
+  }
+  const changed=()=>{
+    ++epoch;
+    void sync();
+  };
+  const listeners=[vscode.window.onDidChangeWindowState(changed),
+    vscode.workspace.onDidChangeWorkspaceFolders(changed)];
+  if(vscode.workspace.onDidGrantWorkspaceTrust)listeners.push(vscode.workspace.onDidGrantWorkspaceTrust(changed));
+  const controller={
+    async toggle() {
+      const scope=getScope();
+      if(!scope)throw Error('Usage status requires a trusted, single Project Forge workspace');
+      const enabled=context.workspaceState.get(USAGE_STATUS_PREFERENCE)===scope.key;
+      await context.workspaceState.update(USAGE_STATUS_PREFERENCE,enabled?undefined:scope.key);
+      changed();
+      return !enabled;
+    },
+    dispose() {
+      disposed=true;++epoch;stopTimer();
+      for(const listener of listeners)listener.dispose();
+      item.dispose();
+    }
+  };
+  context.subscriptions.push(controller);
+  void sync();
+  return controller;
+}
+
 function activateConsole(context, vscode, deps) {
   const {command, checkoutEvidence, workspaceSource, githubOrigin, deliveryCommand:runDeliveryCommand} = deps;
   const channel = vscode.window.createOutputChannel('Project Forge Developer Console');
@@ -2246,16 +2429,19 @@ function activateConsole(context, vscode, deps) {
     if(sourceRepo&&/^\d+$/.test(slug)) cliArgs.push('--issue',slug);
     else cliArgs.push(slug);
     if(typeof digestPath==='string'&&digestPath) cliArgs.push('--digest-path',digestPath);
-    if(!copyOnly&&copilotBin) cliArgs.push('--record-launch');
     cliArgs.push('--json');
-    const res=await python(root,relative,cliArgs,15000);
-    ensureSelected(folder);
-    if(!res.ok) throw Error('Unable to resolve Copilot CLI arguments');
-    let spec;
-    try {spec=JSON.parse(res.value);} catch {throw Error('Invalid Copilot CLI specification');}
-    if(!spec||!Array.isArray(spec.args)||typeof spec.model!=='string') {
-      throw Error('Incomplete Copilot CLI specification');
-    }
+    const resolveSpec=async extra=>{
+      const res=await python(root,relative,[...cliArgs,...extra],15000);
+      ensureSelected(folder);
+      if(!res.ok) throw Error('Unable to resolve Copilot CLI arguments');
+      let parsed;
+      try {parsed=JSON.parse(res.value);} catch {throw Error('Invalid Copilot CLI specification');}
+      if(!parsed||!Array.isArray(parsed.args)||typeof parsed.model!=='string') {
+        throw Error('Incomplete Copilot CLI specification');
+      }
+      return parsed;
+    };
+    let spec=await resolveSpec([]);
     if(copyOnly||!copilotBin) {
       const text=String(spec.fallbackCommand||spec.prompt||'');
       await vscode.env.clipboard.writeText(text);
@@ -2272,6 +2458,17 @@ function activateConsole(context, vscode, deps) {
       'fix-review':'Review Fix',
       'fix-rebase':'Rebase Sync',
     }[role]||role;
+    let selection=[];
+    if(Array.isArray(spec.choices)&&spec.choices.length>1) {
+      const picked=await vscode.window.showQuickPick(
+        spec.choices.map((model,index)=>({label:model,description:index===0?'default':'',model})),
+        {placeHolder:`Select the model for ${roleTitle} ${workItemLabel(slug)}`},
+      );
+      ensureSelected(folder);
+      if(!picked) return;
+      selection=['--model',picked.model];
+    }
+    spec=await resolveSpec([...selection,'--record-launch']);
     const terminal=vscode.window.createTerminal({
       name:`Forge ${roleTitle} ${workItemLabel(slug)} (${spec.model})`,
       cwd:root,
@@ -2279,6 +2476,7 @@ function activateConsole(context, vscode, deps) {
       shellArgs:spec.args,
     });
     terminal.show(false);
+    return spec.model;
   }
   async function runImplement(rootPath,relative) {
     const folder=await selectedShortcutFolder(rootPath,'openSpec');
@@ -2370,6 +2568,23 @@ function activateConsole(context, vscode, deps) {
   }
   const stableByRoot=new Map();
   const usageHelper=root=>isSource(root)?'tools/dev/forge.py':'tools/project-forge-core/forge_cli.py';
+  const usageStatus=activateUsageStatusBar(context,vscode,{
+    getScope:()=>{
+      const all=vscode.workspace.workspaceFolders||[];
+      if(vscode.workspace.isTrusted!==true||all.length!==1||!allowed(all[0]))return null;
+      try {
+        const folder=all[0], root=fs.realpathSync(folder.uri.fsPath), helper=usageHelper(root);
+        if(!safeFile(root,helper))return null;
+        return {key:createHash('sha256').update(root).digest('hex'),root,helper,name:folder.name};
+      } catch {return null;}
+    },
+    readSummary:async(scope,valid)=>{
+      const top=await command('git',['rev-parse','--show-toplevel'],scope.root,3000);
+      if(!valid()||!top.ok||!contained(scope.root,top.value)||!contained(top.value,scope.root))return {ok:false};
+      if(!valid())return {ok:false};
+      return python(scope.root,scope.helper,['usage','--summary','--json'],5000);
+    }
+  });
   async function usageFlags(folder) {
     ensureSelected(folder);
     const root=folder.uri.fsPath, helper=usageHelper(root);
@@ -2507,6 +2722,10 @@ function activateConsole(context, vscode, deps) {
         await openDocs(folder,action==='learning');
       } else if(action==='usageFlags') {
         await usageFlags(folder);
+      } else if(action==='toggleUsageStatus') {
+        if(!usageStatus)throw Error('Copilot usage status unavailable');
+        const enabled=await usageStatus.toggle();
+        await notify(enabled?'Copilot usage status enabled for this workspace':'Copilot usage status paused');
       } else if(action==='update') {
         await updateForge(folder);
       } else if(action==='doctor') {
@@ -2632,7 +2851,7 @@ function activateConsole(context, vscode, deps) {
             arguments:[{path:path.join(node.blockerRoot,node.blockerPath)}]},
         ];
         if(copilotAvailable) actions.push({
-          action:['runUnblock','Run Unblock (Sol)','terminal'],
+          action:['runUnblock','Run Unblock…','terminal'],
           available:true,arguments:[node.blockerRoot,node.blockerPath],
         });
         actions.push({
@@ -2647,7 +2866,7 @@ function activateConsole(context, vscode, deps) {
           {action:['openSpec','Open Spec','file'],available:true,arguments:[node.specRoot,node.specPath]},
         ];
         if(copilotAvailable&&specWorkItem) actions.push({
-          action:['runImplement','Run Implementation (Luna)','play'],
+          action:['runImplement','Run Implementation…','play'],
           available:true,arguments:[node.specRoot,node.specPath],
         });
         actions.push({
@@ -2668,6 +2887,7 @@ function activateConsole(context, vscode, deps) {
         if(LOCAL_DEPLOY_ACTIONS.has(id)) return roots.some(f=>rolloutAvailable(f.uri.fsPath));
         if(id==='deliver') return roots.some(folder=>Boolean(safeFile(folder.uri.fsPath,
           isSource(folder.uri.fsPath)?'tools/dev/forge.py':'tools/project-forge-core/forge_cli.py')));
+        if(id==='toggleUsageStatus')return Boolean(usageStatus&&single&&(vscode.workspace.workspaceFolders||[]).length===1&&safeFile(single.uri.fsPath,usageHelper(single.uri.fsPath)));
         if(!single) return true;
         const root=single.uri.fsPath;
         if(id==='usageFlags') return Boolean(safeFile(root,usageHelper(root)));
@@ -2763,5 +2983,5 @@ module.exports={
   repositoryFromOrigin,validDeliveryReceipt,localDeliveryReceipt,localReviewState,
   workspaceSpecs,rolloutConfirmation,releaseGateUrl,isSourceOrigin,
   resolveCopilotCommand,createEventParser,computeDeliverySteps,
-  sanitizeDeliveryViewReport,openDeliveryCockpit,
+  sanitizeDeliveryViewReport,openDeliveryCockpit,activateUsageStatusBar,parseUsageSummary,usageStatusPresentation,
 };

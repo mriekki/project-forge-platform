@@ -17,10 +17,11 @@ flowchart LR
 
 | Skill | Purpose |
 |---|---|
-| `/design` | Resolve material product and architecture choices |
+| `/design` | Resolve product/architecture choices |
+| `/analyze-work-item <ID>` | Refine an uncertain ticket |
 | [`/plan-work-item <ID>`](skills/plan-work-item/SKILL.md) | Check relevance; record agreed refinements before planning the full ticket; stop for spec approval |
 | `/implement-work-item [<ID>]` | Implement only the approved ticket spec |
-| `/unblock [<ID>]` | Resolve Luna's recorded blocker in a fresh Sol chat |
+| `/unblock [<ID>]` | Resolve a recorded blocker; finish approved work |
 | `/review-work-item [<ID>]` | Review exact diff (`ELEVATED` or requested) |
 | `/learn` | Explain or practice on request |
 
@@ -45,8 +46,8 @@ Run the project's `forge_cli.py`.
 
 ## Golden rules
 
-Luna executes; Terra reviews fresh; Sol handles architecture. Keep context bounded; aim for **97% cache reuse**; use a fresh session for role changes; **never switch models mid-session**. Spec approval bounds execution, not expanded scope or delivery.
+Luna: mechanical work; Sonnet 5.6 or Sol: nontrivial; Sol plans; Terra reviews fresh. Choose at session start; **never switch models mid-session**. A planner may implement its approved plan. Bound context; aim for **97% cache reuse**. Spec approval bounds execution, not expanded scope or delivery.
 
-Use **F5 (`dev-loopback`)** for declared local Preview/Debug; **`:18443`** is shared HTTPS for real OAuth, not interchangeable. Isolate test data. Where dedicated enrolled local HTTPS is configured, Console Deploy Local/Stop Local use deterministic [`deploy`](skills/deploy/SKILL.md) commands with one confirmation. Shared gateway and remote deployment retain separate prerequisites and authority.
+Use **F5 (`dev-loopback`)** for declared local Preview/Debug; **`:18443`** is shared HTTPS for real OAuth, not interchangeable. Isolate test data. With enrolled local HTTPS, Console Deploy Local/Stop Local use deterministic [`deploy`](skills/deploy/SKILL.md) commands with one confirmation. Gateway and remote deployment need separate authority.
 
-Ordinary feature work skips deployment/recovery manuals. See [`docs/project-forge/`](docs/project-forge/) for those enablers; [`learning/`](learning/) for optional learning.
+Ordinary features skip deployment/recovery manuals in [`docs/project-forge/`](docs/project-forge/). [`learning/`](learning/) is optional.

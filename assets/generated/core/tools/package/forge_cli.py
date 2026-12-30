@@ -152,8 +152,27 @@ def load_registry(root: Path) -> dict:
 
 
 def model_for(registry: dict, tier: str) -> str:
-    value = registry["tiers"][tier]
-    return value["model"] if isinstance(value, dict) else value
+    tiers = registry.get("tiers")
+    value = tiers.get(tier) if isinstance(tiers, dict) else None
+    if isinstance(value, dict):
+        value = value.get("model")
+    if not isinstance(value, str) or not value:
+        fail(f"Model-routing registry has no usable {tier} tier")
+    return value
+
+
+def launch_model_choices(registry: dict, role: str) -> list[str]:
+    """Models the owner may pick for a role, role default first."""
+    if role not in COPILOT_SELECTABLE_ROLES:
+        return []
+    default = model_for(registry, COPILOT_ROLE_TIERS[role][0])
+    model_for(registry, "implement")
+    implement = registry["tiers"]["implement"]
+    candidates = implement.get("candidates") if isinstance(implement, dict) else None
+    if not (isinstance(candidates, list) and candidates
+            and all(isinstance(item, str) and item for item in candidates)):
+        fail("Model-routing registry has no implement tier choices")
+    return [default, *(item for item in candidates if item != default)]
 
 
 def jsonc_tokens(text: str) -> list[dict]:
@@ -2262,14 +2281,15 @@ ALLOWED_DIAGNOSIS_ERROR_CLASSES = frozenset({
     "unclassified_blocker",
 })
 COPILOT_ROLE_TIERS = {
-    "implement": ("fast_exec", "interactive"),
-    "fix-ci": ("fast_exec", "interactive"),
-    "fix-review": ("fast_exec", "interactive"),
-    "fix-rebase": ("fast_exec", "interactive"),
+    "implement": ("implement", "interactive"),
+    "fix-ci": ("implement", "interactive"),
+    "fix-review": ("implement", "interactive"),
+    "fix-rebase": ("implement", "interactive"),
     "review": ("review", "prompt"),
     "unblock": ("architect", "interactive"),
     "diagnose-release": ("review", "prompt"),
 }
+COPILOT_SELECTABLE_ROLES = frozenset({"implement", "fix-ci", "fix-review", "fix-rebase", "unblock"})
 COPILOT_ROLE_PHASES = {
     "implement": "implement",
     "fix-ci": "ci-fix",
@@ -3087,12 +3107,21 @@ def copilot_command_args(
     source: bool = False, digest_path: str | None = None,
     diagnosis_context: dict | None = None,
     record_launch: bool = False, telemetry_dir: Path | None = None,
+    requested_model: str | None = None,
 ) -> dict:
     if role not in COPILOT_ROLE_TIERS:
         fail(f"Unsupported Copilot CLI role: {role}")
     tier, mode = COPILOT_ROLE_TIERS[role]
     registry = load_registry(root)
-    model = model_for(registry, tier)
+    choices = launch_model_choices(registry, role)
+    if requested_model is None:
+        model = model_for(registry, tier)
+    elif requested_model in choices:
+        model = requested_model
+    elif choices:
+        fail(f"Unsupported model for {role}; choose one of: {', '.join(choices)}")
+    else:
+        fail(f"The {role} role does not accept a model selection")
     slug = spec_slug(selector) if selector is not None else None
     if record_launch and role == "fix-ci" and slug and not digest_path and (root / ".git").exists():
         try:
@@ -3115,6 +3144,14 @@ def copilot_command_args(
         if source and slug else
         f"python3 -B tools/project-forge-core/forge_cli.py ship --id {slug} ..."
         if slug else "ship"
+    )
+    stop_rule = (
+        "Stop after 2 failed targeted fixes, or sooner on no new evidence, a missing capability, "
+        "an invalidated plan or a required owner/provider decision. Then write the ignored "
+        f".project-forge/blocker-{slug}.md (at most 30 lines: work item and branch, exact failing "
+        "command, observed error in at most 10 sanitized lines, attempted fixes with outcomes, "
+        "remaining spec work; no secrets or real consumer data), report the next step "
+        f"/unblock {slug} and stop. If that path is not ignored, report that instead of writing."
     )
     if role == "implement":
         if not slug:
@@ -3147,29 +3184,31 @@ def copilot_command_args(
         if not slug:
             fail("fix-ci role requires a work-item selector")
         target_digest = digest_path or str(failures_directory(root) / f"ci-{slug}.md")
-        fallback = f"Read {target_digest} and .project-forge/spec-{slug}.md, fix the failing CI check locally, validate, and run ship."
+        fallback = f"Read {target_digest} and .project-forge/spec-{slug}.md, fix the failing CI check locally, validate, and run ship. {stop_rule}"
         prompt = (
             f"Read the pre-extracted CI failure digest at {target_digest} and .project-forge/spec-{slug}.md "
             "(do not dump full raw Actions logs unless that excerpt is insufficient). "
-            f"Apply the minimal fix on branch work/{slug}, run the failing local test, and run {ship_hint} "
-            f"(stop and write .project-forge/blocker-{slug}.md after 2 failed targeted fixes)."
+            f"Apply the minimal fix on branch work/{slug}, run the failing local test, and run {ship_hint}. "
+            f"{stop_rule}"
         )
     elif role == "fix-review":
         if not slug:
             fail("fix-review role requires a work-item selector")
-        fallback = f"Read .project-forge/review-{slug}.md and .project-forge/spec-{slug}.md, address the blocking findings, validate, and run ship."
+        fallback = f"Read .project-forge/review-{slug}.md and .project-forge/spec-{slug}.md, address the blocking findings, validate, and run ship. {stop_rule}"
         prompt = (
             f"Read .project-forge/review-{slug}.md and .project-forge/spec-{slug}.md, "
-            f"resolve all BLOCKING / EVIDENCE GAP findings on work/{slug}, run focused validation, and run {ship_hint}"
+            f"resolve all BLOCKING / EVIDENCE GAP findings on work/{slug}, run focused validation, and run {ship_hint}. "
+            f"{stop_rule}"
         )
     elif role == "fix-rebase":
         if not slug:
             fail("fix-rebase role requires a work-item selector")
         target_digest = digest_path or str(failures_directory(root) / f"rebase-{slug}.md")
-        fallback = f"Read {target_digest} and sync branch work/{slug} cleanly with origin/main, validate, and run ship."
+        fallback = f"Read {target_digest} and sync branch work/{slug} cleanly with origin/main, validate, and run ship. {stop_rule}"
         prompt = (
             f"Read {target_digest} and .project-forge/spec-{slug}.md, sync branch work/{slug} "
-            f"with origin/main, resolve conflicts or regressions, run focused checks, and run {ship_hint}"
+            f"with origin/main, resolve conflicts or regressions, run focused checks, and run {ship_hint}. "
+            f"{stop_rule}"
         )
     else:
         projected = sanitize_release_diagnosis_context(diagnosis_context)
@@ -3243,6 +3282,7 @@ def copilot_command_args(
         "role": role,
         "tier": tier,
         "model": model,
+        "choices": choices,
         "slug": slug,
         "fallbackCommand": fallback,
         "prompt": prompt,
@@ -7159,11 +7199,13 @@ def build_cockpit_delivery_report(
         reg = load_registry(root)
         models = {
             "fast_exec": model_for(reg, "fast_exec"),
+            "implement": model_for(reg, "implement"),
             "review": model_for(reg, "review"),
             "architect": model_for(reg, "architect"),
         }
     except ValueError:
-        models = {"fast_exec": "gpt-6-luna", "review": "gpt-6.1-terra", "architect": "gpt-6.2-sol"}
+        models = {"fast_exec": "gpt-6-luna", "implement": "claude-sonnet-5.6",
+                  "review": "gpt-6.1-terra", "architect": "gpt-6.2-sol"}
     copilot_info = {"available": copilot_bin is not None, "models": models}
 
     failure_digest = report.get("failureDigest")
@@ -7206,7 +7248,7 @@ def build_cockpit_delivery_report(
             headline = f"Review requested changes for {label}"
             detail = f"Address blocking findings in {review['path']} and re-run ship, or accept residual risk as Owner."
             action = (
-                {"id": "copilot-fix-review", "label": f"⚡ Address Review Findings ({models['fast_exec']})"}
+                {"id": "copilot-fix-review", "label": "⚡ Address Review Findings…"}
                 if copilot_info["available"] else
                 {"id": "copy-fix-review", "label": "Copy Review-Fix Prompt"}
             )
@@ -7233,7 +7275,7 @@ def build_cockpit_delivery_report(
         action = {"id": "rebase", "label": "Sync with origin/main & Re-Validate (0 Tokens)"}
         if failure_digest or copilot_info["available"]:
             secondary_action = (
-                {"id": "copilot-fix-rebase", "label": f"⚡ Rebase & Re-Validate ({models['fast_exec']})"}
+                {"id": "copilot-fix-rebase", "label": "⚡ Rebase & Re-Validate…"}
                 if copilot_info["available"] else
                 {"id": "copy-fix-rebase", "label": "Copy Rebase Prompt"}
             )
@@ -7251,9 +7293,9 @@ def build_cockpit_delivery_report(
         action = {"id": "watch-ci", "label": f"Watch PR #{pr_num} CI Live"}
     elif state == "PR_CHECKS_FAILED":
         headline = f"PR #{pr_num} — Required CI checks failed"
-        detail = "Re-run failed Actions jobs (0 tokens) or launch Luna with the pre-extracted failure digest."
+        detail = "Re-run failed Actions jobs (0 tokens) or launch Copilot CLI with the pre-extracted failure digest."
         action = (
-            {"id": "copilot-fix-ci", "label": f"⚡ Fix Failed CI in Copilot CLI ({models['fast_exec']})"}
+            {"id": "copilot-fix-ci", "label": "⚡ Fix Failed CI in Copilot CLI…"}
             if copilot_info["available"] else
             {"id": "copy-fix-ci", "label": "Copy CI-Fix Prompt"}
         )
@@ -11493,6 +11535,7 @@ def build_parser() -> argparse.ArgumentParser:
     usage_parser.add_argument("--all-workspaces", action="store_true")
     usage_parser.add_argument("--db", type=Path)
     usage_parser.add_argument("--json", action="store_true")
+    usage_parser.add_argument("--summary", action="store_true", help="Bounded exact-workspace today summary (requires --json)")
     usage_parser.add_argument("--root", type=Path, default=Path.cwd())
 
     preflight_parser = commands.add_parser("preflight")
@@ -11523,6 +11566,7 @@ def build_parser() -> argparse.ArgumentParser:
     copilot_parser.add_argument("id", nargs="?")
     copilot_parser.add_argument("--digest-path")
     copilot_parser.add_argument("--diagnosis-json")
+    copilot_parser.add_argument("--model")
     copilot_parser.add_argument("--record-launch", action="store_true")
     copilot_parser.add_argument("--json", action="store_true")
     copilot_parser.add_argument("--root", type=Path, default=Path.cwd())
@@ -11891,6 +11935,11 @@ def main(argv: list[str] | None = None) -> int:
                       + ", ".join(item["name"] + "=" + item["status"] for item in entries))
             return 2 if result["status"] == "FAILED" else 0
         if args.command == "usage":
+            if args.summary:
+                if not args.json or args.all_workspaces or args.days != 30:
+                    fail("Usage summary requires --json and exact workspace scope")
+                print(json.dumps(_session_store_module(root).today_summary(root, db_path=args.db), sort_keys=True))
+                return 0
             report = _session_store_module(root).analyze_session_store(
                 root, load_registry(root), db_path=args.db, days=args.days,
                 all_workspaces=args.all_workspaces,
@@ -11939,6 +11988,7 @@ def main(argv: list[str] | None = None) -> int:
                 root, args.role, args.id, digest_path=args.digest_path,
                 diagnosis_context=diag_ctx,
                 record_launch=args.record_launch,
+                requested_model=args.model,
             )
             print(json.dumps(result, indent=None if args.json else 2, sort_keys=True))
             return 0
