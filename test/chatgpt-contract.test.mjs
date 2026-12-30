@@ -20,6 +20,16 @@ const requiredDocuments = [
   'PROJECT_RULES.md',
   'USER_PROFILE.schema.json',
 ];
+const v21Hashes = {
+  'ADMIN.md': '199f92e2b001911d605f72d06ef921d2bf6c445854b25602d75e2a819a8e8e14',
+  'EXISTING_PROJECT.md': 'b4b7edbee9352dd924212322d8298cc62709bb164758b99f31eedc01863ef03f',
+  'NEW_PROJECT.md': '812bdd1e18d81c09a99e3f33ac826bb5dce147d68945c677353e0343a4783082',
+  'ONBOARDING.md': '647a1abd74722b5a884261b38de96991fe4c4989aaabec497d6853879622cb00',
+  'PROJECT_INSTRUCTIONS.md': '97ac0dee452fd8efd15eaf6319c77c35525dba5b620f5ec90bf5a4035dd7eed9',
+  'PROJECT_RULES.md': '49d6428d243ac0c8ee7b0c3a08fbb0da4ccb89fae749260df36ceeb6dba77462',
+  'USER_PROFILE.schema.json': 'be449990d84b49c23b336538f9a8995deea063c3bb1c2dcab70e8952456b8538',
+};
+const learningSection = /(?<=^## Learning\n\n)[\s\S]*?(?=^## )/m;
 
 async function text(relative) {
   return readFile(path.join(root, relative), 'utf8');
@@ -72,26 +82,54 @@ async function verifyGenerationReceipts(generation, mirrorVersion, repositoryRoo
     'candidate package must not be older than the last verified published receipt');
 }
 
-test('public ChatGPT descriptor resolves immutable Project Forge contract v21', async () => {
+test('public ChatGPT descriptor resolves immutable Project Forge contract v22', async () => {
   const value = await descriptor();
   assert.equal(value.schemaVersion, 1);
   assert.equal(value.channel, 'stable');
-  assert.equal(value.contractVersion, 21);
-  assert.equal(value.snapshotPath, 'chatgpt/contracts/v21');
-  assert.deepEqual(value.documents.map((item) => path.basename(item.path)), requiredDocuments);
+  assert.equal(value.contractVersion, 22);
+  assert.equal(value.snapshotPath, 'chatgpt/contracts/v22');
+  assert.deepEqual(value.documents.map((item) => item.path),
+    requiredDocuments.map((name) => contractPath(value, name)));
 
-  const actual = {};
-  const declared = {};
-  const seen = new Set();
   for (const document of value.documents) {
-    assert.ok(document.path.startsWith(`${value.snapshotPath}/`));
-    assert.match(document.sha256, /^[0-9a-f]{64}$/);
-    assert.equal(seen.has(document.path), false, `duplicate document ${document.path}`);
-    seen.add(document.path);
-    actual[document.path] = createHash('sha256').update(canonicalGitBlob(document.path)).digest('hex');
-    declared[document.path] = document.sha256;
+    assert.equal(document.sha256, createHash('sha256').update(canonicalGitBlob(document.path)).digest('hex'),
+      `descriptor hash must match immutable bytes of ${document.path}`);
   }
-  assert.deepEqual(declared, actual, 'descriptor hashes must match immutable v21 document bytes');
+});
+
+test('v22 preserves v21 and changes only the learning guidance and schema ID', () => {
+  for (const name of requiredDocuments) {
+    const previous = canonicalGitBlob(`chatgpt/contracts/v21/${name}`);
+    const successor = canonicalGitBlob(`chatgpt/contracts/v22/${name}`);
+    assert.equal(createHash('sha256').update(previous).digest('hex'), v21Hashes[name], name);
+
+    if (name === 'PROJECT_RULES.md') {
+      assert.deepEqual(successor.toString().split(learningSection), previous.toString().split(learningSection));
+    } else if (name === 'USER_PROFILE.schema.json') {
+      const expected = previous.toString().replace('/v21/USER_PROFILE.schema.json', '/v22/USER_PROFILE.schema.json');
+      assert.deepEqual(successor, Buffer.from(expected));
+    } else {
+      assert.deepEqual(successor, previous, name);
+    }
+  }
+});
+
+test('learning routes requested visuals with host fallback and source evidence boundaries', async () => {
+  const rules = await text(contractPath(await descriptor(), 'PROJECT_RULES.md'));
+  const learning = rules.match(learningSection)?.[0];
+  assert.ok(learning, 'expected a Learning section');
+  assert.match(learning, /optional and must not block delivery/);
+  assert.match(learning, /respond conversationally to `\/learn`, `\/visualize`, and equivalent natural-language requests/);
+  assert.match(learning, /Keep ordinary learning nonvisual/);
+  assert.match(learning, /`\/visualize` or a visual explanation requested within `\/learn`.*host-native interactive diagram if available; otherwise offer plain text or Mermaid/);
+  assert.match(learning, /Do not invoke AI automatically/);
+  assert.match(learning, /authorized repository and exact commit and cite relevant file paths and lines/);
+  assert.match(learning, /individual connector files do not establish a complete checkout/);
+  assert.match(learning, /source evidence, inference, and unobserved runtime behavior/);
+  assert.match(learning, /Do not forward private source/);
+  assert.match(learning, /conversational explanation, not evidence that an upstream skill or framework was installed or run/);
+  assert.match(learning, /upstream rendering, runtime diagnosis, or exports unless the authorized host supports and verifies them/);
+  assert.match(learning, /offer the repository's existing native editor\/CLI `\/visualize` workflow where installed/);
 });
 
 test('descriptor keeps private foundational source topology out of the active public contract', async () => {
@@ -119,6 +157,7 @@ test('generation aligns the published package with the accepted Bootstrap revisi
   assert.equal(value.generation.bootstrap.portableRequirements.bootstrapRevision, value.generation.bootstrap.revision);
   assert.equal(value.generation.package, '@mriekki/project-forge');
   const pkg = JSON.parse(await text('package.json'));
+  assert.equal(value.generation.packageVersion, '4.54.0');
   await verifyGenerationReceipts(value.generation, pkg.version);
   assert.equal(value.generation.profile, 'greenfield-project');
   assert.equal(value.generation.bootstrapProtocolVersion, 12);
@@ -343,7 +382,7 @@ test('public contract makes one canonical instruction plus one personal profile 
   assert.equal(schema.title, 'Project Forge Developer Profile');
   assert.equal(schema.additionalProperties, false);
   assert.deepEqual(schema.required, ['schemaVersion', 'githubOwner']);
-  assert.match(schema.$id, /mriekki\/project-forge-platform\/main\/chatgpt\/contracts\/v21/);
+  assert.match(schema.$id, /mriekki\/project-forge-platform\/main\/chatgpt\/contracts\/v22/);
 
   for (const forbidden of ['password', 'token', 'secret', `${predecessorLower}State`, 'projectState', 'workItem', 'commitSha']) {
     assert.equal(Object.hasOwn(schema.properties, forbidden), false);
@@ -447,7 +486,7 @@ test('Workflow v2 pages use installed lifecycle and preserve predecessor boundar
   assert.match(existing, /Keep the workaround and handoff unstaged/);
   assert.match(setup, /installed WORKFLOW\.md/);
   const previous = JSON.parse(await text('chatgpt/contracts/v20/USER_PROFILE.schema.json'));
-  const successor = JSON.parse(await text(contractPath(value, 'USER_PROFILE.schema.json')));
+  const successor = JSON.parse(await text('chatgpt/contracts/v21/USER_PROFILE.schema.json'));
   assert.equal(successor.$id, previous.$id.replace('/v20/', '/v21/'));
   successor.$id = previous.$id;
   assert.deepEqual(successor, previous);
