@@ -1,4 +1,4 @@
-# Project Forge VS Code extension 0.9.0
+# Project Forge VS Code extension 0.9.1
 
 The managed extension provides a native Developer Console, streaming Delivery Cockpit, read-only work-item status, safe review-artifact previews, optional user-clicked Copilot CLI handoffs and local usage reporting. It never invokes AI automatically without an explicit button click.
 
@@ -10,9 +10,9 @@ Badges show only observed branch, PR, or closure evidence; they do not prove acc
 
 ## Developer Console
 
-Open **Project Forge** in the Activity Bar. **Workflow Cheat Sheet** opens the workspace `WORKFLOW.md`. A **Spec Ready** node appears for every safe root-level `.project-forge/spec*.md` file; its actions open that exact read-only artifact, launch **Run Implementation (Luna)** in Copilot CLI when installed (for ticket-scoped `spec-<id>.md`), or copy `/implement-work-item <id>` (legacy `spec.md` omits the ID). The **Open Spec** and **Copy /implement-work-item Command** palette actions offer an exact-file picker. File changes refresh the nodes.
+Open **Project Forge** in the Activity Bar. **Workflow Cheat Sheet** opens the workspace `WORKFLOW.md`. A **Spec Ready** node appears for every safe root-level `.project-forge/spec*.md` file; its actions open that exact read-only artifact, launch **Run Implementation…** in Copilot CLI when installed (for ticket-scoped `spec-<id>.md`), or copy `/implement-work-item <id>` (legacy `spec.md` omits the ID). Implementation, unblock and fix launches first ask which model to use, with the role default listed first; cancelling launches nothing. The **Open Spec** and **Copy /implement-work-item Command** palette actions offer an exact-file picker. File changes refresh the nodes.
 
-A root-level `.project-forge/blocker-<id>.md` appears as an expanded **Blocker** node with **Open Blocker**, **Run Unblock (Sol)** when Copilot CLI is installed, and **Copy "/unblock \<id\>" (+ New Chat -> Sol)**. Deleting the file clears the node. In trusted workspaces, creating or changing a spec or blocker opens its rendered Markdown preview; startup scans, unchanged writes and archived files do not open previews. Set `projectForge.console.autoOpenSpecs` to `false` to disable automatic previews without hiding manual actions.
+A root-level `.project-forge/blocker-<id>.md` appears as an expanded **Blocker** node with **Open Blocker**, **Run Unblock…** when Copilot CLI is installed, and **Copy "/unblock \<id\>" (+ New Chat -> Sol)**. Deleting the file clears the node. In trusted workspaces, creating or changing a spec or blocker opens its rendered Markdown preview; startup scans, unchanged writes and archived files do not open previews. Set `projectForge.console.autoOpenSpecs` to `false` to disable automatic previews without hiding manual actions.
 
 Matching local delivery receipts add an expanded **Ready to Deliver** or **Needs Review** shortcut (automatically flipping `ELEVATED` items to **Ready to Deliver** once `.project-forge/review-<slug>.md` records `READY` at the exact `HEAD` or across a verified same-branch/base docs/test-only follow-up commit). When `Needs Review` is active, **Run Independent Review (Terra)** streams a read-only Copilot CLI review inside the Delivery Cockpit and **Copy "/review-work-item \<subject\>"** copies the prompt. **Deliver** opens the 4-stage **Delivery Cockpit** Webview (`0` AI tokens for normal delivery) with multi-ticket selection, inline Issue closure choice, live CI polling, 1-click rebase/merge/cleanup, and pre-extracted CI failure digests. PR creation and merge remain two separate human clicks.
 
@@ -22,7 +22,18 @@ After successful finalization, Cockpit shows the completed delivery and notes an
 
 Actions use workspace-owned tasks and declared debugger configurations. The Testing group and specialized test actions appear only when matching tasks exist. **Preview / Debug (F5)** uses the workspace debugger. **Deploy Local** prepares one build from the clean commit and read-only evidence, then prompts once before changing the enrolled app at `https://localhost`. **Stop Local** confirms exact current custody without building. Both require the installed rollout-capable Deployment Kit and a tracked `LOCAL_ROLLOUT.json`; this does not configure the shared `:18443` gateway or remote targets. Existing Project tasks remain available from **Tasks: Run Task**. **Deliver** first reads `deliver --status --json`; each write transition is named and confirmed separately, then revalidated by the CLI. PR creation and merge cannot happen in one click. Backlog supports local, GitHub Issues and hybrid sources.
 
-**Learning & Coaching** and **Usage** are visible by default. **Usage & Cost Flags** reads aggregate metadata from the local Copilot session store only when clicked; it makes no network or AI calls and does not inspect prompts, messages, code, or session summaries. Configure Console Groups to change visibility. Environment Check shows read-only Luna/Terra routing status. Setup asks in a separate modal before applying global routing changes; declining leaves global settings unchanged.
+**Learning & Coaching** and **Usage** are visible by default. **Usage & Cost Flags** reads aggregate metadata from the local Copilot session store only when clicked; it makes no network or AI calls and does not inspect prompts, messages, code, or session summaries. **Toggle Copilot Usage Status Bar** is a separate default-off, local
+per-workspace preference. In a trusted single-root Forge workspace, enable it
+from Usage or the Command Palette. The item shows today's observed tokens and
+approximate dollar-equivalent Copilot usage; hover for time range, model,
+input/output/cache, coverage and latest observed session details, or click to
+open Usage & Cost Flags. Automatic reads occur only while focused, no more
+than once per minute per window. Toggle again to pause and hide; unavailable,
+partial and stale observations are labelled, not silently replaced with zero.
+Totals use the extension host's local calendar day and are not billed charges
+or a measure of ChatGPT/Codex or unobserved Copilot activity.
+
+Configure Console Groups to change visibility. Environment Check shows read-only Luna/Terra routing status. Setup asks in a separate modal before applying global routing changes; declining leaves global settings unchanged.
 
 **Platform Release** appears only in trusted canonical Source with verified origin identity. It delegates to the Source-owned Release Cockpit Webview for streaming release status and explicitly confirmed owner transitions; consumer workspaces never expose or load Source release tooling, and the Console never invokes AI.
 

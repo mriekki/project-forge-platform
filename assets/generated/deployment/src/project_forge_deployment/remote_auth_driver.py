@@ -5499,6 +5499,7 @@ class RemoteAuthHostDriver:
     def _rollout_successor(self, preparation: RemoteAuthPreparation, publication: dict[str, Any],
                            successor_review: dict[str, Any] | None) -> dict[str, Any]:
         from .image_transfer import inspect_local_registry_image
+        from .release_reconciliation import verify_registry_manifest
         from .remote_auth_state import rollout_schema_capability
 
         preparation.validate_candidate(self.candidate)
@@ -5506,8 +5507,14 @@ class RemoteAuthHostDriver:
                 or publication.get("appSlug") != self.candidate.app_slug
                 or publication.get("publisherRecord") != "matched"):
             raise DeploymentKitError("Publication does not match the protected Project and app.")
-        image, image_id = publication["registryImage"], publication["recordedLocalImageId"]
+        image = publication["registryImage"]
         inspected = inspect_local_registry_image(image)
+        config = verify_registry_manifest(image, publication["recordedLocalImageId"])
+        # Classic stores report the config digest as the image ID, containerd stores the manifest
+        # digest. Pin the one this engine reports; later stages compare only that exact ID.
+        image_id = inspected["Id"]
+        if image_id not in (config, image.rsplit("@", 1)[1]):
+            raise DeploymentKitError("Workstation image ID matches neither the verified config nor manifest.")
         capability = rollout_schema_capability(inspected, image, image_id.removeprefix("sha256:"))
         return {"imageReference": image, "imageConfigIdSha256": image_id.removeprefix("sha256:"),
                 "productionRecoveryReview": successor_review, "schemaCapability": capability,

@@ -17,7 +17,7 @@ Every merge requires explicit approval of the exact PR head and current base. Me
 Narrow context; RTK if present; recover raw evidence. For `src/`, `web/`, `tests/`, follow applicable `.github/instructions/{backend,frontend,tests}.instructions.md`.
 <!-- project-forge:workflow-rules:end -->
 
-**Mode 1 — Direct:** Luna executes bounded work. **Mode 2 — Split:** use `+ New Chat` when required. Where permitted, combine exact-PR acceptance and merge.
+**Mode 1 — Direct:** Luna executes mechanical work; nontrivial work uses Sonnet 5.6 or Sol. **Mode 2 — Split:** use `+ New Chat` when required. Where permitted, combine exact-PR acceptance and merge.
 
 Use `vscode_askQuestions` for bounded decisions when available.
 

@@ -100,6 +100,27 @@ The Console no longer exposes Usage Setup. Its **Usage & Cost Flags** action is
 separate: it reads aggregate metadata from the local Copilot session store only
 when clicked and requires no reporter configuration.
 
+The separate opt-in **Toggle Copilot Usage Status Bar** action uses the same
+read-only native metadata store. It is disabled by default, bound to one
+trusted exact workspace and refreshes at most once per minute while focused.
+It does not require the optional reporter. The summary is available explicitly
+as `python3 -B tools/dev/forge.py usage --summary --json` (Source) or
+`python3 -B tools/project-forge-core/forge_cli.py usage --summary --json`
+(consumer). Summary scope is today's extension-host local calendar day; broad
+or alternate-period selection is unsupported. Missing counters remain unknown;
+input + output is the observed token subtotal, with cache subsets shown
+separately. The latest uniquely observed session is not necessarily active.
+
+The dollar-equivalent estimate uses recorded nano-AIU divided by 100 billion.
+[GitHub's credit conversion](https://docs.github.com/en/copilot/concepts/billing-and-usage/individuals/billing)
+is one AI credit per cent; an owner check on December 29, 2026 matched the
+conversion against token pricing in 381 comparable native records across three
+models (119 records were excluded). This is an observed subtotal, not an
+invoice, account allowance, or a guarantee of complete coverage. Missing cost
+counters are unavailable; partial totals are marked. No price fetch, raw
+session identifiers, prompt content, collection, or new persistent telemetry
+is involved. Over-limit, ambiguous, or unavailable reads fail closed.
+
 The selected-file reporter remains optional and is configured explicitly with
 the local usage CLI shown above. Before enabling it, personally opt in and
 verify the effective native host settings, including the actual Remote Machine

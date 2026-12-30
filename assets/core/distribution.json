@@ -385,6 +385,18 @@
       "destination": ".agents/skills/manage-backlog/agents/openai.yaml"
     },
     {
+      "source": "core/skills/analyze-work-item/SKILL.md",
+      "destination": ".github/skills/analyze-work-item/SKILL.md"
+    },
+    {
+      "source": "core/skills/analyze-work-item/SKILL.md",
+      "destination": ".agents/skills/analyze-work-item/SKILL.md"
+    },
+    {
+      "source": "core/codex/explicit-only.openai.yaml",
+      "destination": ".agents/skills/analyze-work-item/agents/openai.yaml"
+    },
+    {
       "source": "core/skills/design/SKILL.md",
       "destination": ".github/skills/design/SKILL.md"
     },

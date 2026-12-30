@@ -67,14 +67,33 @@ def _private_identity(repository, slug, *, get):
     return repo["id"], owner["id"], package_id
 
 
+def verify_registry_manifest(image, config, *, run=subprocess.run):
+    """Prove with workstation credentials that the exact manifest names ``config``.
+
+    Buildx may append one newline to stdout; accept either byte sequence only
+    if it exactly hashes to the requested immutable digest.
+    """
+    require(isinstance(image, str) and image.count("@") == 1, "immutable registry image required")
+    digest = image.rsplit("@", 1)[1]
+    try:
+        completed = run(["docker", "buildx", "imagetools", "inspect", "--raw", image],
+                        check=True, capture_output=True, timeout=60, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError):
+        raise DeploymentKitError("registry evidence unavailable or inconsistent") from None
+    raw = completed.stdout
+    require(isinstance(raw, bytes) and 0 < len(raw) <= MAX_MANIFEST + 1,
+            "bounded raw registry manifest required")
+    if "sha256:" + hashlib.sha256(raw).hexdigest() != digest and raw.endswith(b"\n"):
+        raw = raw[:-1]
+    return check_manifest_config(raw, digest, config)
+
+
 def observe_registry_manifest(publication, *, get=_get_json, run=subprocess.run, clock=None):
     """Read exact existing GHCR digest with the workstation's Docker client.
 
     Only use a successful #205 publisher collector result in the caller;
     no accepting JSON flags as authorization. The independent GitHub package
     and Docker raw manifest reads do not authenticate source-build lineage.
-    Buildx may append one newline to stdout; accept either byte sequence only
-    if it exactly hashes to the requested immutable digest.
     """
     require(isinstance(publication, dict)
             and publication.get("publisherRecord") == "matched"
@@ -104,15 +123,7 @@ def observe_registry_manifest(publication, *, get=_get_json, run=subprocess.run,
         identity = _private_identity(repo, slug, get=get)
         require(identity[0] == publication["projectRepositoryId"],
                 "private package repository differs from publisher repository")
-        completed = run(["docker", "buildx", "imagetools", "inspect", "--raw", image],
-                        check=True, capture_output=True, timeout=60, stdin=subprocess.DEVNULL)
-        raw = completed.stdout
-        require(isinstance(raw, bytes) and 0 < len(raw) <= MAX_MANIFEST + 1,
-                "bounded raw registry manifest required")
-        if ("sha256:" + hashlib.sha256(raw).hexdigest() != digest
-                and raw.endswith(b"\n")):
-            raw = raw[:-1]
-        actual_config = check_manifest_config(raw, digest, config)
+        actual_config = verify_registry_manifest(image, config, run=run)
         require(_private_identity(repo, slug, get=get) == identity,
                 "private package identity changed during collection")
     except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError, RecursionError):
