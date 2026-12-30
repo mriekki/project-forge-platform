@@ -704,12 +704,7 @@ public sealed partial class ProjectAuthStore
             """))
             if (Convert.ToInt32(collision.ExecuteScalar(), CultureInfo.InvariantCulture) != 0)
                 throw new InvalidOperationException("Application schema provisioning used the reserved Auth enrollment name.");
-        using (var marker = Sql(db, tx, """
-            CREATE TABLE app_project_auth_policy (
-                singleton INTEGER PRIMARY KEY NOT NULL CHECK(singleton=1),
-                binding_id TEXT NOT NULL,
-                policy_version INTEGER NOT NULL CHECK(policy_version>0)
-            );
+        using (var marker = Sql(db, tx, AuthPolicySchema + """
             INSERT INTO app_project_auth_policy(singleton,binding_id,policy_version)
             VALUES(1,$binding,$version);
             """, ("$binding", policy.BindingId.ToString("N")),
@@ -728,16 +723,25 @@ public sealed partial class ProjectAuthStore
         return store;
     }
 
+    private const string AuthPolicySchema = """
+        CREATE TABLE app_project_auth_policy (
+            singleton INTEGER PRIMARY KEY NOT NULL CHECK(singleton=1),
+            binding_id TEXT NOT NULL,
+            policy_version INTEGER NOT NULL CHECK(policy_version>0)
+        );
+        """;
+
     private static List<(string Type, string Name, string? Definition)> ReadEnrollmentAuthSchema(
-        SqliteConnection db, SqliteTransaction tx)
+        SqliteConnection db, SqliteTransaction tx, bool includePolicy = false)
     {
         using var cmd = Sql(db, tx, """
             SELECT type, name, sql FROM main.sqlite_schema
             WHERE tbl_name IN ('accounts','external_identities','invitations','sessions','pf_local_store_identity')
                OR name IN ('passkey_schema','passkey_users','passkey_credentials',
                            'passkey_ceremonies','passkey_recent_google')
+               OR ($includePolicy=1 AND tbl_name='app_project_auth_policy')
             ORDER BY name;
-            """);
+            """, ("$includePolicy", includePolicy ? 1 : 0));
         using var rows = cmd.ExecuteReader();
         var schema = new List<(string, string, string?)>();
         while (rows.Read())
@@ -1053,6 +1057,85 @@ public sealed partial class ProjectAuthStore
             throw new ProjectAuthPolicyEnrollmentException();
     }
 
+    /// <summary>
+    /// Invalidates credentials in an existing, policy-enrolled regular restore copy.
+    /// The caller verifies the backup and exact application instance and keeps the
+    /// copy private and offline. This operation does not admit it to serving.
+    /// The trusted participant performs app-owned DML only and records or verifies
+    /// the app's restore generation on the borrowed transaction. This is not a sandbox.
+    /// If commit cannot be verified on the exact offline copy, discard and restage it.
+    /// </summary>
+    public static void InvalidateRestoredRegularStore(string databasePath,
+        ProjectAuthApplicationPolicy policy, ProjectRecoveryInvalidationParticipant participant,
+        DateTimeOffset now)
+    {
+        ValidateApplicationPolicy(policy);
+        ArgumentNullException.ThrowIfNull(participant);
+        RequireLocalPath(databasePath, mustExist: true);
+        using var db = new SqliteConnection(new SqliteConnectionStringBuilder
+        {
+            DataSource = databasePath,
+            Mode = SqliteOpenMode.ReadWrite,
+            ForeignKeys = true,
+            Pooling = false
+        }.ToString());
+        db.Open();
+        using var tx = db.BeginTransaction(deferred: false);
+
+        void RequireRegularEnrollment()
+        {
+            using var unsupported = Sql(db, tx, """
+                SELECT EXISTS(SELECT 1 FROM main.sqlite_schema
+                    WHERE lower(name) IN ('pf_local_store_identity','auth_recovery_mirror')
+                       OR lower(name) GLOB 'passkey_*');
+                """);
+            using var version = Sql(db, tx, "PRAGMA main.user_version;");
+            if (unsupported.ExecuteScalar() is not 0L || version.ExecuteScalar() is not 1L)
+                throw new InvalidOperationException("Restore invalidation requires a regular Auth v1 store without passkeys.");
+            RequireApplicationPolicyMarker(db, tx, policy);
+        }
+
+        void RequireIntegrity()
+        {
+            using var integrity = Sql(db, tx, "PRAGMA main.integrity_check;");
+            using var foreignKeys = Sql(db, tx, "PRAGMA main.foreign_key_check;");
+            using var violations = foreignKeys.ExecuteReader();
+            if (integrity.ExecuteScalar() is not "ok" || violations.Read())
+                throw new InvalidOperationException("Restored database integrity failed.");
+        }
+
+        RequireRegularEnrollment();
+        RequireIntegrity();
+        // Let SQLite normalize the same DDL used by initialization without modifying the copy.
+        using (var expected = new SqliteConnection("Data Source=:memory:;Pooling=False"))
+        {
+            expected.Open();
+            using var reference = expected.BeginTransaction();
+            using var create = Sql(expected, reference, AuthV1Schema + AuthPolicySchema);
+            create.ExecuteNonQuery();
+            if (!ReadEnrollmentAuthSchema(db, tx, includePolicy: true)
+                .SequenceEqual(ReadEnrollmentAuthSchema(expected, reference, includePolicy: true)))
+                throw new InvalidOperationException("Restored Auth schema does not match the supported schema.");
+        }
+
+        using var schemaVersion = Sql(db, tx, "PRAGMA main.schema_version;");
+        var beforeVersion = schemaVersion.ExecuteScalar();
+        var schema = ReadDatabaseSchemaSha256(db, tx, isolatedRecovery: false);
+        var invalidatedAt = Utc(now);
+        var core = ReadInvalidationInventory(db, tx, invalidatedAt, expectedTerminal: true);
+        var ids = InvalidateOutstandingCredentials(db, tx, invalidatedAt, core);
+        if (!participant(ids, db, tx))
+            throw new InvalidOperationException("Application restore reconciliation refused.");
+
+        if (ReadInvalidationInventory(db, tx, invalidatedAt, expectedTerminal: false) != core ||
+            !Equals(beforeVersion, schemaVersion.ExecuteScalar()) ||
+            ReadDatabaseSchemaSha256(db, tx, isolatedRecovery: false) != schema)
+            throw new InvalidOperationException("Restore reconciliation changed Auth records or database schema.");
+        RequireRegularEnrollment();
+        RequireIntegrity();
+        tx.Commit();
+    }
+
     // Internal transaction building block for the separately authorized
     // isolated recovery driver. NOT an operator entrypoint or fence/epoch
     // authority. The driver must already hold external recovery custody,
@@ -1064,16 +1147,20 @@ public sealed partial class ProjectAuthStore
         ProjectAuthRemoteScope Source, ProjectAuthRemoteScope Destination,
         long PreviousEpoch, long AdvancedEpoch);
 
-    internal static string IsolatedRecoverySchemaSha256(SqliteConnection db, SqliteTransaction? tx)
+    internal static string IsolatedRecoverySchemaSha256(SqliteConnection db, SqliteTransaction? tx) =>
+        ReadDatabaseSchemaSha256(db, tx, isolatedRecovery: true);
+
+    private static string ReadDatabaseSchemaSha256(SqliteConnection db, SqliteTransaction? tx,
+        bool isolatedRecovery)
     {
         // Bind the exact reviewed same-image application + Auth schema,
         // including indexes, triggers and views, rather than assume unknown
         // application tables contain no independent credential mechanisms.
         using var schema = Sql(db, tx, """
             SELECT type,name,tbl_name,sql FROM main.sqlite_schema
-            WHERE name NOT GLOB 'sqlite_*' AND tbl_name != 'auth_recovery_mirror'
+            WHERE $isolated=0 OR (name NOT GLOB 'sqlite_*' AND tbl_name != 'auth_recovery_mirror')
             ORDER BY type,name;
-            """);
+            """, ("$isolated", isolatedRecovery ? 1 : 0));
         using var rows = schema.ExecuteReader();
         var definitions = new List<string?[]>();
         while (rows.Read())
@@ -1151,41 +1238,9 @@ public sealed partial class ProjectAuthStore
         // hashes, ownership and audit timestamps. Existing terminal dates
         // must not change, including through a trusted application callback.
         var invalidatedAt = Utc(now);
-        string CoreInventory(bool expectedTerminal)
-        {
-            using var command = Sql(db, tx, """
-                SELECT json_array(
-                    (SELECT json_group_array(json(row)) FROM (
-                        SELECT json_array(id,email,normalized_email,email_verified,is_admin,disabled,created_utc) AS row
-                        FROM main.accounts ORDER BY id)),
-                    (SELECT json_group_array(json(row)) FROM (
-                        SELECT json_array(account_id,issuer,subject) AS row
-                        FROM main.external_identities ORDER BY issuer,subject)),
-                    (SELECT json_group_array(json(row)) FROM (
-                        SELECT json_array(id,recipient_email,recipient_normalized,token_hash,expires_utc,created_by,created_utc,
-                            CASE WHEN $expected=1 THEN coalesce(consumed_utc,$time) ELSE consumed_utc END) AS row
-                        FROM main.invitations ORDER BY id)),
-                    (SELECT json_group_array(json(row)) FROM (
-                        SELECT json_array(token_hash,account_id,created_utc,expires_utc,
-                            CASE WHEN $expected=1 THEN coalesce(revoked_utc,$time) ELSE revoked_utc END) AS row
-                        FROM main.sessions ORDER BY token_hash)));
-                """, ("$expected", expectedTerminal ? 1 : 0), ("$time", invalidatedAt));
-            return (string)command.ExecuteScalar()!;
-        }
-        var core = CoreInventory(expectedTerminal: true);
-        var ids = new List<string>();
-        using (var command = Sql(db, tx,
-            "SELECT id FROM main.invitations WHERE consumed_utc IS NULL ORDER BY id;"))
-        using (var rows = command.ExecuteReader())
-            while (rows.Read()) ids.Add(rows.GetString(0));
-        using (var command = Sql(db, tx, """
-            UPDATE main.sessions SET revoked_utc=$time WHERE revoked_utc IS NULL;
-            UPDATE main.invitations SET consumed_utc=$time WHERE consumed_utc IS NULL;
-            """, ("$time", invalidatedAt)))
-            command.ExecuteNonQuery();
-        if (CoreInventory(expectedTerminal: false) != core)
-            throw new InvalidOperationException("Recovery invalidation changed core audit state.");
-        if (!participant(ids.AsReadOnly(), db, tx))
+        var core = ReadInvalidationInventory(db, tx, invalidatedAt, expectedTerminal: true);
+        var ids = InvalidateOutstandingCredentials(db, tx, invalidatedAt, core);
+        if (!participant(ids, db, tx))
             throw new InvalidOperationException("Application recovery invalidation refused.");
         using (var pending = Sql(db, tx, """
             SELECT EXISTS(SELECT 1 FROM main.sessions WHERE revoked_utc IS NULL)
@@ -1193,7 +1248,8 @@ public sealed partial class ProjectAuthStore
             """))
             if (pending.ExecuteScalar() is not 0L)
                 throw new InvalidOperationException("Recovered authentication is not completely invalidated.");
-        if (CoreInventory(expectedTerminal: false) != core || IsolatedRecoverySchemaSha256(db, tx) != binding.SchemaSha256)
+        if (ReadInvalidationInventory(db, tx, invalidatedAt, expectedTerminal: false) != core ||
+            IsolatedRecoverySchemaSha256(db, tx) != binding.SchemaSha256)
             throw new InvalidOperationException("Recovery invalidation changed protected inventory.");
         RequireExistingLocalSchema(db, tx, source.StoreId, true, source.IdentitySha256);
         RequireApplicationPolicyMarker(db, tx, policy);
@@ -1214,6 +1270,47 @@ public sealed partial class ProjectAuthStore
         using var integrity = Sql(db, tx, "PRAGMA integrity_check;");
         if (integrity.ExecuteScalar() is not "ok")
             throw new InvalidOperationException("Isolated recovery database integrity failed.");
+    }
+
+    private static string ReadInvalidationInventory(SqliteConnection db, SqliteTransaction tx,
+        string invalidatedAt, bool expectedTerminal)
+    {
+        using var command = Sql(db, tx, """
+            SELECT json_array(
+                (SELECT json_group_array(json(row)) FROM (
+                    SELECT json_array(id,email,normalized_email,email_verified,is_admin,disabled,created_utc) AS row
+                    FROM main.accounts ORDER BY id)),
+                (SELECT json_group_array(json(row)) FROM (
+                    SELECT json_array(account_id,issuer,subject) AS row
+                    FROM main.external_identities ORDER BY issuer,subject)),
+                (SELECT json_group_array(json(row)) FROM (
+                    SELECT json_array(id,recipient_email,recipient_normalized,token_hash,expires_utc,created_by,created_utc,
+                        CASE WHEN $expected=1 THEN coalesce(consumed_utc,$time) ELSE consumed_utc END) AS row
+                    FROM main.invitations ORDER BY id)),
+                (SELECT json_group_array(json(row)) FROM (
+                    SELECT json_array(token_hash,account_id,created_utc,expires_utc,
+                        CASE WHEN $expected=1 THEN coalesce(revoked_utc,$time) ELSE revoked_utc END) AS row
+                    FROM main.sessions ORDER BY token_hash)));
+            """, ("$expected", expectedTerminal ? 1 : 0), ("$time", invalidatedAt));
+        return (string)command.ExecuteScalar()!;
+    }
+
+    private static IReadOnlyList<string> InvalidateOutstandingCredentials(SqliteConnection db,
+        SqliteTransaction tx, string invalidatedAt, string expectedCore)
+    {
+        var ids = new List<string>();
+        using (var command = Sql(db, tx,
+            "SELECT id FROM main.invitations WHERE consumed_utc IS NULL ORDER BY id;"))
+        using (var rows = command.ExecuteReader())
+            while (rows.Read()) ids.Add(rows.GetString(0));
+        using (var command = Sql(db, tx, """
+            UPDATE main.sessions SET revoked_utc=$time WHERE revoked_utc IS NULL;
+            UPDATE main.invitations SET consumed_utc=$time WHERE consumed_utc IS NULL;
+            """, ("$time", invalidatedAt)))
+            command.ExecuteNonQuery();
+        if (ReadInvalidationInventory(db, tx, invalidatedAt, expectedTerminal: false) != expectedCore)
+            throw new InvalidOperationException("Recovery invalidation changed core audit state.");
+        return ids.AsReadOnly();
     }
 
     private static void RequireHeldRecoveryMirror(SqliteConnection db, SqliteTransaction? tx,
@@ -1422,7 +1519,27 @@ public sealed partial class ProjectAuthStore
         }
         if (freshLocalStoreId is not null && version != 0)
             throw new InvalidOperationException("Fresh local initialization requires an empty schema.");
-        using var schema = Sql(db, tx, """
+        using var schema = Sql(db, tx, AuthV1Schema);
+        schema.ExecuteNonQuery();
+        if (freshLocalStoreId is not null)
+        {
+            var markerValue = remoteScopeSha256 is not null
+                ? ProtectedRemotePrefix + remoteScopeSha256 + ":" + freshLocalStoreId
+                : protectedSetup ? ProtectedLocalPrefix + freshLocalStoreId : freshLocalStoreId;
+            var idLength = markerValue.Length;
+            using var marker = Sql(db, tx, $"""
+                CREATE TABLE pf_local_store_identity (
+                    singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+                    store_id TEXT NOT NULL CHECK(length(store_id)={idLength})
+                );
+                INSERT INTO pf_local_store_identity(singleton,store_id) VALUES(1,$id);
+                """, ("$id", markerValue));
+            marker.ExecuteNonQuery();
+        }
+        tx.Commit();
+    }
+
+    private const string AuthV1Schema = """
             CREATE TABLE IF NOT EXISTS accounts (
                 id TEXT PRIMARY KEY NOT NULL,
                 email TEXT NOT NULL,
@@ -1460,25 +1577,7 @@ public sealed partial class ProjectAuthStore
             );
             CREATE INDEX IF NOT EXISTS ix_sessions_account ON sessions(account_id);
             PRAGMA user_version=1;
-            """);
-        schema.ExecuteNonQuery();
-        if (freshLocalStoreId is not null)
-        {
-            var markerValue = remoteScopeSha256 is not null
-                ? ProtectedRemotePrefix + remoteScopeSha256 + ":" + freshLocalStoreId
-                : protectedSetup ? ProtectedLocalPrefix + freshLocalStoreId : freshLocalStoreId;
-            var idLength = markerValue.Length;
-            using var marker = Sql(db, tx, $"""
-                CREATE TABLE pf_local_store_identity (
-                    singleton INTEGER PRIMARY KEY CHECK(singleton=1),
-                    store_id TEXT NOT NULL CHECK(length(store_id)={idLength})
-                );
-                INSERT INTO pf_local_store_identity(singleton,store_id) VALUES(1,$id);
-                """, ("$id", markerValue));
-            marker.ExecuteNonQuery();
-        }
-        tx.Commit();
-    }
+            """;
 
     /// <summary>
     /// First administrator is provisioned only through trusted local host

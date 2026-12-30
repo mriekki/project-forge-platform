@@ -1,4 +1,4 @@
-# Project Forge VS Code extension 0.9.1
+# Project Forge VS Code extension
 
 The managed extension provides a native Developer Console, streaming Delivery Cockpit, read-only work-item status, safe review-artifact previews, optional user-clicked Copilot CLI handoffs and local usage reporting. It never invokes AI automatically without an explicit button click.
 
@@ -22,7 +22,11 @@ After successful finalization, Cockpit shows the completed delivery and notes an
 
 Actions use workspace-owned tasks and declared debugger configurations. The Testing group and specialized test actions appear only when matching tasks exist. **Preview / Debug (F5)** uses the workspace debugger. **Deploy Local** prepares one build from the clean commit and read-only evidence, then prompts once before changing the enrolled app at `https://localhost`. **Stop Local** confirms exact current custody without building. Both require the installed rollout-capable Deployment Kit and a tracked `LOCAL_ROLLOUT.json`; this does not configure the shared `:18443` gateway or remote targets. Existing Project tasks remain available from **Tasks: Run Task**. **Deliver** first reads `deliver --status --json`; each write transition is named and confirmed separately, then revalidated by the CLI. PR creation and merge cannot happen in one click. Backlog supports local, GitHub Issues and hybrid sources.
 
-**Learning & Coaching** and **Usage** are visible by default. **Usage & Cost Flags** reads aggregate metadata from the local Copilot session store only when clicked; it makes no network or AI calls and does not inspect prompts, messages, code, or session summaries. **Toggle Copilot Usage Status Bar** is a separate default-off, local
+**Learning & Coaching** is hidden by default. Use **Project Forge: Learning & Coaching** in the Command Palette, or enable the group in **Configure Console Groups**. Saved visibility choices are preserved. The picker opens existing learning documentation, copies `/learn` or `/visualize` when the skill is installed, and never sends an AI prompt. Visualize Changes and Architecture Diagnosis are not available yet.
+
+On a trusted native VS Code WSL workspace with the declared Archify launcher, **Visualization Setup** checks the pinned cache and confirms before install or update. A present cache is not proof of readiness. **Open Generated Artifacts** lists only verified completed outputs for the selected workspace and current Git revision. It opens the selected HTML in a dedicated offline WSLg Chromium window using existing Bubblewrap and Chromium (including supported Playwright Chromium). It does not open the default browser, invoke AI, or regenerate the diagram. Older output paths without completion evidence are left alone. No automatic setup, scanning, or ordinary-work readiness check depends on visualization.
+
+**Usage** is visible by default. **Usage & Cost Flags** reads aggregate metadata from the local Copilot session store only when clicked; it makes no network or AI calls and does not inspect prompts, messages, code, or session summaries. **Toggle Copilot Usage Status Bar** is a separate default-off, local
 per-workspace preference. In a trusted single-root Forge workspace, enable it
 from Usage or the Command Palette. The item shows today's observed tokens and
 approximate dollar-equivalent Copilot usage; hover for time range, model,

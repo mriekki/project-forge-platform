@@ -340,6 +340,13 @@ def main() -> int:
     try:
         if args.action == "status":
             result = {"platform": platform(), "tools": inventory(root, check_search=True)}
+            archify = Path(__file__).with_name("archify.py")
+            if archify.is_symlink():
+                result["optionalArchify"] = {"status": "conflict", "detail": "Archify launcher symlink refused"}
+            elif archify.is_file():
+                code, output = run([sys.executable, "-B", str(archify), "status"])
+                result["optionalArchify"] = ({"status": "failed", "detail": output} if code
+                                             else json.loads(output))
             previous = marker_check(root, record=args.record_check)
             if previous is not None:
                 result["previousCheckUtc"] = previous

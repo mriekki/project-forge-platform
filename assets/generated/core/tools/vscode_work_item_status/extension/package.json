@@ -1,7 +1,7 @@
 {
   "name": "project-forge-work-item-status",
   "displayName": "Project Forge",
-  "description": "Native Project Forge Developer Console, work-item status and review-artifact helpers.",
+  "description": "Native Project Forge Developer Console, work-item status, review artifacts and optional offline visualization.",
   "version": "0.10.0",
   "publisher": "project-forge",
   "license": "UNLICENSED",
