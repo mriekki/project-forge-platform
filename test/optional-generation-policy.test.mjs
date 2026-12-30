@@ -28,7 +28,7 @@ function response(url, body, overrides = {}) {
   const res = new Response(typeof body === 'string' ? body : JSON.stringify(body));
   return { status: 200, url, redirected: false, headers: res.headers, body: res.body, ...overrides };
 }
-function fakeFetch(bodies) {
+function fakeFetch(bodies, authorizationFor = () => undefined) {
   const calls = [];
   const fn = async (url, options) => {
     calls.push(url);
@@ -36,7 +36,7 @@ function fakeFetch(bodies) {
     assert.equal(options.credentials, 'omit');
     assert.equal(options.cache, 'no-store');
     assert.ok(options.signal);
-    assert.equal(Object.hasOwn(options.headers, 'authorization'), false);
+    assert.equal(options.headers.authorization, authorizationFor(url));
     assert.ok(bodies.length, 'unexpected network call');
     const body = bodies.shift();
     return typeof body === 'function' ? body(url, options) : response(url, body);
@@ -236,6 +236,21 @@ test('transient 503 retries and GitHub contents API raw fallback recover cleanly
   });
   assert.equal(proof.controlPlaneCommit, a);
   assert.deepEqual(calls, [refUrl, refUrl, rawUrl(a), rawUrl(a), apiUrl, refUrl]);
+});
+
+test('CI authentication stays on fixed Control Plane API requests, never raw content', async () => {
+  const apiUrl = 'https://api.github.com/repos/' + cp + '/contents/config/optional-generation-approvals.json?ref=' + a;
+  const { fn, calls } = fakeFetch([
+    ref(a),
+    url => response(url, 'unavailable', { status: 503 }),
+    url => response(url, policy()),
+    ref(a),
+  ], url => url === refUrl || url === apiUrl ? 'Bearer fixture-token' : undefined);
+  const proof = await verifyLiveOptionalPolicy(descriptor(), {
+    fetchImpl: fn, fallbackToApiContents: true, githubApiToken: 'fixture-token',
+  });
+  assert.equal(proof.controlPlaneCommit, a);
+  assert.deepEqual(calls, [refUrl, rawUrl(a), apiUrl, refUrl]);
 });
 
 test('required CI and existing alignment/health paths invoke the new gate; tests remain offline', async () => {
