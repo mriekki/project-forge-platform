@@ -321,6 +321,37 @@ and the other app tables; this does not expand recovery or qualify rollback.
 Enrollment does not protect a writable copy given to an older binary, an
 arbitrary SQLite writer, or an administrator with storage access.
 
+### Offline invalidation on a restored regular store
+
+Use `ProjectAuthStore.InvalidateRestoredRegularStore` with the absolute path
+of an existing staged copy, the exact enrolled policy, a required trusted
+`ProjectRecoveryInvalidationParticipant`, and the invalidation time. Before
+calling it, verify the backup and exact application instance and keep the
+copy private and inaccessible to serving. Auth checks the enrollment, schema
+and database integrity; it refuses local (including dev-loopback), protected,
+remote, recovered, and passkey-bearing stores. It does not create, repair, or
+migrate the store, verify offline custody, or admit the copy to serving.
+
+In one Auth-owned write transaction, every unrevoked session is revoked and
+every unused invitation is made terminal, including expired ones. The
+participant receives the exact affected invitation IDs, not bearer tokens.
+Use that borrowed transaction to reconcile invitation metadata and the roster
+against current authorization, then persist the app's fresh restore ID as its
+recovery generation. The participant may do app-owned DML only: no Auth
+writes, schema changes, transaction control, retained handles, async work, or
+external effects. This trusted callback is not a sandbox. Auth checks that
+accounts, external identities, terminal audit state and schema are preserved
+and that only the intended Auth transitions occurred. Refusal or failure
+before commit rolls back both owners' writes.
+
+Resume only the exact still-offline copy with the same restore ID. The app
+verifies its committed generation and makes a confirmed repeat a no-op; an
+empty set of affected invitations is not evidence of completion. If commit
+status cannot be verified, discard the candidate and restage the verified
+backup. A separate restore, even from the same snapshot, gets a new ID.
+There is no Auth receipt or new serving fence. Rotating framework keys does
+not invalidate database-backed sessions.
+
 ## Disposable container deployment (review-only templates)
 
 The Auth Kit now includes

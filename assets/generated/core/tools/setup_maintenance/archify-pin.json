@@ -1,0 +1,9 @@
+{
+  "version": "3.5.0",
+  "tagCommit": "e34325a0509413d9e69b4c7a51ad7d79e6f28ab8",
+  "url": "https://github.com/tt-a1i/archify/releases/download/v3.5.0/archify.zip",
+  "sha256": "beaf5f36a6d929fcc8bde223c71ead1480236e4d7345e633d905bf366fa7d1cc",
+  "size": 6665606,
+  "expandedSize": 25501627,
+  "minNodeMajor": 18
+}

@@ -51,7 +51,7 @@ const GROUPS = [
   {name:'Learning & Coaching', actions:['learning']},
 ];
 const GROUP_STATE = 'projectForge.console.hiddenGroups';
-const DEFAULT_HIDDEN = [];
+const DEFAULT_HIDDEN = ['Learning & Coaching'];
 const LOCAL_DEPLOY_ACTIONS = new Set(['deployLocal','stopLocal']);
 function rolloutConfirmation(plan,stop) {
   const image=/^sha256:[0-9a-f]{64}$/;
@@ -1427,6 +1427,11 @@ const LEARNING_DOCS = [
   ['Learning map','learning/LEARNING_MAP.md'], ['Learning progress','learning/LEARNING_PROGRESS.md'],
 ];
 const LEARNING_SKILLS=['learn'];
+const archifyLauncher=root=>isSource(root)?'packages/core/tools/setup_maintenance/archify.py':'tools/project-forge-setup/archify.py';
+function learningSkill(root,skill) {
+  const candidates=['.agents/skills/','.github/skills/',...(isSource(root)?['packages/core/core/skills/']:[])];
+  return candidates.some(prefix=>safeFile(root,prefix+skill+'/SKILL.md'));
+}
 function documentationChoices(root,learning=false) {
   const candidates=learning ? LEARNING_DOCS : DOCS;
   const choices=[];
@@ -1443,10 +1448,21 @@ function documentationChoices(root,learning=false) {
       if(target) {choices.push({label,description:rel,relative:rel});break;}
     }
   }
-  if(learning) for(const skill of LEARNING_SKILLS) {
-    const candidates=['.agents/skills/','.github/skills/',...(isSource(root)?['packages/core/core/skills/']:[])];
-    if(candidates.some(prefix=>safeFile(root,prefix+skill+'/SKILL.md')))
+  if(learning) {
+    const visualize=learningSkill(root,'visualize');
+    const launcher=safeFile(root,archifyLauncher(root));
+    for(const skill of LEARNING_SKILLS) if(learningSkill(root,skill))
       choices.push({label:'/'+skill,description:'AI-assisted · copy explicit skill command',skill});
+    if(visualize)
+      choices.push({label:'Visualize Architecture',description:'AI-assisted · copy /visualize',skill:'visualize'});
+    if(launcher) {
+      choices.push({label:'Open Generated Artifacts',description:'Offline WSL viewer · no AI',visualization:'artifacts'},
+        {label:'Visualization Setup',description:'Check or change optional Archify setup · no AI',visualization:'setup'});
+    }
+    if(visualize||launcher) {
+      choices.push({label:'Visualize Changes',description:'Unavailable · planned in Stage 5',visualization:'later'},
+        {label:'Architecture Diagnosis',description:'Unavailable · planned in Stage 5',visualization:'later'});
+    }
   }
   return choices;
 }
@@ -1708,38 +1724,103 @@ function compactTokens(value) {
 function estimatedUsd(value) {
   return value===null?'cost unavailable':value>0&&value<0.005?'~<$0.01':'~$'+value.toFixed(2);
 }
+// Use the recorded wall clock and explicit offset, not the viewer's timezone.
+// A DST transition can give midnight and the observation different offsets.
+function usageDisplayTime(value) {
+  const match=typeof value==='string'&&/^(\d{4})-(\d\d)-(\d\d)T(\d\d):(\d\d):(\d\d)(?:\.\d{1,6})?(Z|[+-]\d\d:\d\d)$/.exec(value);
+  if(!match||!Number.isFinite(Date.parse(value))) return null;
+  const [,year,month,day,hour,minute,second,offset]=match;
+  const y=Number(year),m=Number(month),d=Number(day),h=Number(hour);
+  const days=[31,(y%4===0&&(y%100!==0||y%400===0))?29:28,31,30,31,30,31,31,30,31,30,31];
+  if(m<1||m>12||d<1||d>days[m-1]||h>23||Number(minute)>59||Number(second)>59) return null;
+  const date=['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'][m-1]+' '+d+', '+year;
+  return {date,time:(h%12||12)+':'+minute+' '+(h<12?'AM':'PM'),
+    offset:offset==='Z'||offset==='+00:00'||offset==='-00:00'?'UTC':'UTC'+offset};
+}
+function usageObservationPeriod(summary) {
+  const from=usageDisplayTime(summary.start),to=usageDisplayTime(summary.through);
+  const zone=to&&typeof summary.timezone==='string'&&/^[A-Za-z0-9+:_ /-]{1,40}$/.test(summary.timezone)&&
+    summary.timezone!=='local'?summary.timezone:to?.offset;
+  const changed=from&&to&&from.offset!==to.offset;
+  const endZone=changed&&zone!==to.offset?zone+' ('+to.offset+')':zone;
+  const last=to?to.time+' '+endZone:'unavailable';
+  if(!from||!to||Date.parse(summary.start)>Date.parse(summary.through))
+    return {period:'unavailable',last,valid:false};
+  const first=from.date+' · '+from.time+(changed?' '+from.offset:'');
+  const sameDay=from.date===to.date;
+  return {period:first+(sameDay?'–':' – '+to.date+' · ')+last,last,valid:true};
+}
+function usagePartial(t) {
+  return t.calls>0&&(!t.tokensComplete||t.nano_aiu.missing>0);
+}
+function usageSubtotal(t) {
+  return compactTokens(t.tokens)+' · '+estimatedUsd(t.usdEquivalent)+(usagePartial(t)?' (partial)':'');
+}
+function usageCoverage(t) {
+  if(!t.calls) return ['No observed calls; coverage not applicable.'];
+  const known=k=>t[k].known+'/'+t.calls;
+  if(['input','output','nano_aiu','cache_read','cache_write'].every(k=>t[k].missing===0))
+    return [t.calls+' calls; complete coverage (input, output, cost and cache).'];
+  return [t.calls+' calls observed.',
+    'Input known '+known('input')+' · output known '+known('output'),
+    'Cost known '+known('nano_aiu'),
+    'Cache read known '+known('cache_read')+' · cache write known '+known('cache_write')];
+}
 function usageStatusPresentation(summary,state,scopeName) {
-  const lines=['Project Forge — Observed Copilot usage',
-    'Workspace: '+scopeName,
-    'Dollar-equivalent usage, not billed charges; excludes unobserved Copilot, ChatGPT and Codex activity.'];
+  const strong=text=>({text,bold:true});
+  const groups=[];
+  const group=(...rows)=>groups.push(rows.map(row=>{
+    const entry=typeof row==='string'?{text:row}:row;
+    return {...entry,text:entry.text.replace(/\s+/g,' ').trim()};
+  }));
+  group(strong('Project Forge — Observed Copilot usage'),'Workspace: '+scopeName);
+  const finish=text=>{
+    group('Observed Copilot only; estimated USD, not billed charges. Excludes unobserved Copilot, ChatGPT and Codex activity.',
+      'Click to open Usage & Cost Flags.');
+    return {text,groups,lines:groups.flat().map(row=>row.text)};
+  };
   if(!summary) {
     const reason=state==='paused'?'paused':state==='loading'?'loading':'unavailable';
-    return {text:'$(graph) Copilot usage: '+reason,lines:[...lines,'Today: '+reason,'Click to open Usage & Cost Flags.']};
+    group(strong('Today — workspace total'),reason);
+    if(reason!=='loading') group(strong('Attention'),
+      reason==='paused'?'Observation paused; no previous result available.':'Observation unavailable; no total can be reported.');
+    return finish('$(graph) Copilot usage: '+reason);
   }
-  const t=summary.totals;
-  const partial=t.calls>0&&(!t.tokensComplete||t.nano_aiu.missing>0);
-  const subtitle=summary.status==='no-observations'?'no observed usage':compactTokens(t.tokens)+' · '+estimatedUsd(t.usdEquivalent)+(partial?' (partial)':'');
+
+  const t=summary.totals,empty=summary.status==='no-observations';
+  const previous=state==='stale'||state==='paused';
+  const subtitle=empty?'no observed usage':usageSubtotal(t);
   const prefix=state==='stale'?'Copilot last observed (stale)':state==='paused'?'Copilot last observed (paused)':'Copilot today (observed)';
-  lines.push('Period: '+summary.start+' → '+summary.through+' ('+summary.timezone+')',
-    'Last successful observation: '+summary.through,
-    (state==='stale'||state==='paused'?'Previous total: ':'Today: ')+subtitle,
-    'Calls observed: '+t.calls+'; input known '+t.input.known+'/'+t.calls+
-      ', output known '+t.output.known+'/'+t.calls+', cost known '+t.nano_aiu.known+'/'+t.calls,
-    'Cache read known '+t.cache_read.known+'/'+t.calls+', cache write known '+t.cache_write.known+'/'+t.calls,
-    'Input: '+compactTokens(t.input.value)+'; output: '+compactTokens(t.output.value),
-    'Cache read: '+compactTokens(t.cache_read.value)+'; write: '+compactTokens(t.cache_write.value)+
-      '; hit rate: '+(t.cacheHitPercent===null?'unavailable':t.cacheHitPercent.toFixed(1)+'%'),
-    'Cache counters are not added to total input/output.');
-  if(state==='stale'||state==='paused') lines.push('Previous observation only; current usage has not been refreshed.');
-  for(const model of summary.models) lines.push(model.model+': '+compactTokens(model.tokens)+' · '+
-    estimatedUsd(model.usdEquivalent)+((!model.tokensComplete||model.nano_aiu.missing)?' (partial)':''));
-  const latest=summary.latestSessionToday;
-  lines.push(latest?'Latest observed workspace session (today portion): '+compactTokens(latest.tokens)+' · '+
-      estimatedUsd(latest.usdEquivalent)+((!latest.tokensComplete||latest.nano_aiu.missing)?' (partial)':''):
-    'Latest observed workspace session: unavailable or ambiguous.',
-    'The latest observed session is not necessarily active.',
-    'Click to open Usage & Cost Flags.');
-  return {text:'$(graph) '+prefix+': '+subtitle,lines};
+  const latest=empty?null:summary.latestSessionToday;
+  group(strong('Latest observed workspace session ('+(previous?'recorded day':'today')+' portion)'),
+    latest?strong(usageSubtotal(latest)):empty?'No observed session.':'Unavailable or ambiguous.',
+    'The latest observed session is not necessarily active.');
+  group(strong(previous?'Previous — workspace total':'Today — workspace total'),strong(subtitle));
+
+  const observation=usageObservationPeriod(summary);
+  const concerns=[];
+  if(previous) concerns.push('Observation '+state+'; current usage has not been refreshed.');
+  if(!observation.valid) concerns.push('Observation time unavailable or invalid.');
+  if(!empty) {
+    if(!latest) concerns.push('Latest observed session unavailable or ambiguous.');
+    if(!t.tokensComplete) concerns.push('Token coverage incomplete; total may be understated.');
+    if(t.nano_aiu.missing) concerns.push('Cost missing for '+t.nano_aiu.missing+' of '+t.calls+' calls; estimate may be understated.');
+    if(t.cache_read.missing||t.cache_write.missing) concerns.push('Cache coverage incomplete; see counts below.');
+    if(latest&&usagePartial(latest)) concerns.push('Latest session has partial token or cost coverage.');
+  }
+  if(concerns.length) group(strong('Attention'),...concerns,'Open Usage & Cost Flags for details.');
+  group('Period: '+observation.period,'Last observed: '+observation.last);
+
+  if(!empty) {
+    group(strong('Usage breakdown'),'Input: '+compactTokens(t.input.value),'Output: '+compactTokens(t.output.value));
+    if(summary.models.length) group(strong('By model'),...summary.models.map(model=>model.model+': '+usageSubtotal(model)));
+    group(strong('Cache'),'Read: '+compactTokens(t.cache_read.value)+' · write: '+compactTokens(t.cache_write.value),
+      'Hit rate: '+(t.cacheHitPercent===null?'unavailable':t.cacheHitPercent.toFixed(1)+'%'),
+      'Cache counters are not added to total input/output.');
+  }
+  group(strong('Coverage'),...usageCoverage(t));
+  if(latest&&usagePartial(latest)) group(strong('Latest session coverage'),...usageCoverage(latest));
+  return finish('$(graph) '+prefix+': '+subtitle);
 }
 function activateUsageStatusBar(context,vscode,{getScope,readSummary,clock=Date.now,schedule=setTimeout,cancel=clearTimeout}) {
   if(!context.workspaceState||!vscode.window.createStatusBarItem||!vscode.window.onDidChangeWindowState)
@@ -1763,14 +1844,29 @@ function activateUsageStatusBar(context,vscode,{getScope,readSummary,clock=Date.
     }
     const detail=usageStatusPresentation(last,state,scope.name);
     item.text=detail.text;
-    // Plain text fragments in a native tooltip: no trusted commands/HTML or
-    // interpretation of model, workspace or store-derived content.
+    // Only static Markdown formatting. All values go through appendText;
+    // disable command, HTML and icon interpretation of workspace/store text.
     if(vscode.MarkdownString) {
       const tooltip=new vscode.MarkdownString();
-      tooltip.appendMarkdown('**Project Forge — Observed Copilot usage**\n\n');
-      for(const line of detail.lines.slice(1)) {tooltip.appendText(line);tooltip.appendMarkdown('\n\n');}
+      tooltip.isTrusted=false;
+      tooltip.supportHtml=false;
+      tooltip.supportThemeIcons=false;
+      detail.groups.forEach((rows,i)=>{
+        if(i) tooltip.appendMarkdown('\n\n');
+        rows.forEach((row,j)=>{
+          if(j) tooltip.appendMarkdown('  \n');
+          if(row.bold) tooltip.appendMarkdown('**');
+          // appendText preserves spaces as nonbreaking spaces in VS Code.
+          // Separate escaped words with static ordinary spaces for narrow hovers.
+          row.text.split(' ').forEach((word,k)=>{
+            if(k) tooltip.appendMarkdown(' ');
+            tooltip.appendText(word);
+          });
+          if(row.bold) tooltip.appendMarkdown('**');
+        });
+      });
       item.tooltip=tooltip;
-    } else item.tooltip=detail.lines.join('\n');
+    } else item.tooltip=detail.groups.map(rows=>rows.map(row=>row.text).join('\n')).join('\n\n');
     item.show();
   }
   function align() {
@@ -2081,7 +2177,7 @@ function activateConsole(context, vscode, deps) {
     const root=folder.uri.fsPath;
     const choices=documentationChoices(root,learning);
     if(!choices.length) throw Error('No applicable documentation or learning resources in this Project');
-    const selected=await vscode.window.showQuickPick(choices,{placeHolder:learning?'Open learning resources or copy an optional AI skill':'Open Project documentation'});
+    const selected=await vscode.window.showQuickPick(choices,{placeHolder:learning?'Open learning resources, copy a skill or use offline visualization':'Open Project documentation'});
     if(!selected) return;
     ensureSelected(folder);
     if(selected.skill) {
@@ -2090,9 +2186,99 @@ function activateConsole(context, vscode, deps) {
       await notify('Skill copied. Paste into your chosen AI assistant only if wanted; this may consume tokens.');
       return;
     }
+    if(selected.visualization==='later') {
+      notify(`${selected.label} is not available yet.`);
+      return;
+    }
+    if(selected.visualization==='setup') {
+      await visualizationSetup(folder);
+      return;
+    }
+    if(selected.visualization==='artifacts') {
+      await openGeneratedArtifact(folder);
+      return;
+    }
     const target=safeFile(root,selected.relative);
     if(!target) throw Error('Documentation unavailable or moved');
     await vscode.commands.executeCommand('projectForge.openReviewArtifact',{path:target});
+  }
+  function visualizationWorkspace(folder) {
+    ensureSelected(folder);
+    if(vscode.env?.remoteName!=='wsl'||process.platform!=='linux'||!/microsoft/i.test(os.release()))
+      throw Error('Visualization setup and offline artifacts require a native VS Code WSL workspace.');
+    const root=fs.realpathSync(folder.uri.fsPath);
+    const target=safeFile(root,archifyLauncher(root));
+    if(!target) throw Error('The declared Archify launcher is unavailable in this Project.');
+    return {root,target:fs.realpathSync(target)};
+  }
+  async function archify(folder,scope,args,timeout=15000) {
+    const now=visualizationWorkspace(folder);
+    if(now.root!==scope.root||now.target!==scope.target) throw Error('Visualization workspace or launcher changed; reopen the picker.');
+    let stdout;
+    try {
+      ({stdout}=await (deps.archifyExec||execFileAsync)('/usr/bin/python3',['-B',scope.target,...args],{
+        cwd:scope.root,encoding:'utf8',timeout,maxBuffer:MAX_OUTPUT,
+      }));
+    } catch(error) {
+      let failed;
+      try {failed=JSON.parse(error.stderr);} catch {}
+      const detail=failed?.status==='failed'&&typeof failed.error==='string'&&failed.error.length<=1400
+        ? ': '+failed.error.replace(/[\x00-\x1f\x7f]+/g,' ')
+        : '';
+      throw Error('Archify '+args[0]+' failed'+detail+'.');
+    }
+    try {return JSON.parse(stdout);} catch {throw Error('Archify returned invalid status.');}
+  }
+  async function visualizationSetup(folder) {
+    const scope=visualizationWorkspace(folder);
+    const before=await archify(folder,scope,['status']);
+    if(before?.status==='unsupported-host') throw Error('Archify is not supported on this execution host.');
+    if(before?.status==='conflict') throw Error('Archify cache conflicts with the pinned setup; no changes made.');
+    if(!['absent','present-unverified'].includes(before?.status)||!/^\d+\.\d+\.\d+$/.test(before.version)||
+       !/^[0-9a-f]{64}$/.test(before.pinSha256)||typeof before.path!=='string'||!path.isAbsolute(before.path))
+      throw Error('Archify did not return a valid pin and cache status.');
+    const absent=before.status==='absent';
+    const action=absent?'Install':'Verify / Update';
+    const choice=await vscode.window.showInformationMessage(
+      `Archify ${before.version}: ${absent?'not installed':'present, not verified'}`,
+      {modal:true,detail:`${action} the pinned version at ${before.path}. ${absent?'This may download the official release.':'The launcher verifies the cached version before reporting it current.'}`},
+      action,
+    );
+    if(choice!==action) return;
+    const now=await archify(folder,scope,['status']);
+    if(!now||['status','version','path','pinSha256'].some(key=>before[key]!==now[key]))
+      throw Error('Archify pin or cache state changed; request setup again.');
+    const done=await archify(folder,scope,[absent?'install':'update','--confirm','--expect-pin',before.pinSha256],120000);
+    if(done?.status!==(absent?'installed':'current')||done.version!==before.version||
+       done.pinSha256!==before.pinSha256||done.path!==before.path)
+      throw Error('Archify setup did not confirm the selected pin.');
+    notify(`Archify ${done.version}: ${absent?'installed':'verified current'}. Render and viewer prerequisites are checked when used.`);
+  }
+  async function openGeneratedArtifact(folder) {
+    const scope=visualizationWorkspace(folder);
+    const result=await archify(folder,scope,['list-artifacts','--repo-root',scope.root]);
+    if(result?.status!=='listed'||!/^[0-9a-f]{40}$/.test(result.revision)||!Array.isArray(result.artifacts)
+       ||!Number.isSafeInteger(result.rejected)||result.rejected<0)
+      throw Error('Archify did not return a valid artifact list.');
+    const digest=/^[0-9a-f]{64}$/;
+    const id=/^[0-9a-f]{32}$/;
+    const artifactTypes=new Set(['architecture','workflow','sequence','dataflow','lifecycle','erd','class','tree','timeline','waterfall']);
+    if(result.artifacts.some(row=>!row||row.revision!==result.revision||!artifactTypes.has(row.type)||
+       typeof row.title!=='string'||!/^[^\x00-\x1f\x7f]{1,120}$/u.test(row.title)||!id.test(row.id)||!digest.test(row.sha256))||
+       new Set(result.artifacts.map(row=>row.id)).size!==result.artifacts.length)
+      throw Error('Archify returned malformed or ambiguous artifact identities.');
+    if(result.rejected) await refuse(`${result.rejected} Archify output(s) failed verification and will not be shown.`);
+    if(!result.artifacts.length) {
+      notify('No verified Archify artifacts for this workspace revision. Render one explicitly with /visualize.');
+      return;
+    }
+    const choices=result.artifacts.map(row=>({label:row.title,description:`${row.type} · ${row.id.slice(0,8)}`,detail:row.revision,row}));
+    const selected=await vscode.window.showQuickPick(choices,{placeHolder:'Select a verified diagram to open offline'});
+    if(!selected) return;
+    const {row}=selected;
+    const closed=await archify(folder,scope,['open-artifact','--repo-root',scope.root,'--id',row.id,'--revision',row.revision,'--sha256',row.sha256],0);
+    if(closed?.status!=='closed'||['id','type','title','revision','sha256'].some(key=>row[key]!==closed[key]))
+      throw Error('Offline viewer did not confirm the selected Archify artifact.');
   }
   async function python(root,relative,args,timeout=15000) {
     const target=safeFile(root,relative);

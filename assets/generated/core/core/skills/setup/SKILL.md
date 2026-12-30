@@ -19,3 +19,5 @@ Inspect before changing files; preserve unrelated configuration and managed base
 For local https and OAuth setup, keep `/run/secrets/pf-google-client-secret` local.
 Never put credentials, passphrases, or private keys in chat.
 Setup readiness is not deployment or Production authorization.
+
+Optional Archify `--help`: `tools/project-forge-setup/archify.py` (Source: `packages/core/tools/setup_maintenance/archify.py`).

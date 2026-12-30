@@ -197,6 +197,14 @@
       "destination": "tools/project-forge-setup/maintenance.py"
     },
     {
+      "source": "tools/setup_maintenance/archify.py",
+      "destination": "tools/project-forge-setup/archify.py"
+    },
+    {
+      "source": "tools/setup_maintenance/archify-pin.json",
+      "destination": "tools/project-forge-setup/archify-pin.json"
+    },
+    {
       "source": "core/skills/start-work/SKILL.md",
       "destination": ".agents/skills/start-work/SKILL.md"
     },
@@ -467,6 +475,18 @@
     {
       "source": "core/codex/explicit-only.openai.yaml",
       "destination": ".agents/skills/learn/agents/openai.yaml"
+    },
+    {
+      "source": "core/skills/visualize/SKILL.md",
+      "destination": ".github/skills/visualize/SKILL.md"
+    },
+    {
+      "source": "core/skills/visualize/SKILL.md",
+      "destination": ".agents/skills/visualize/SKILL.md"
+    },
+    {
+      "source": "core/codex/explicit-only.openai.yaml",
+      "destination": ".agents/skills/visualize/agents/openai.yaml"
     }
   ],
   "retiredPaths": [
