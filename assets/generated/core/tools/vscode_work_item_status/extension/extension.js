@@ -12,32 +12,11 @@ const WORK_ITEMS_RELATIVE = path.join('docs', 'work-items');
 const ID_FROM_NAME = /^([A-Za-z][A-Za-z0-9]*-\d+)(?:-|$)/;
 const ID_FROM_BRANCH = /(?:^|\/)((?:[A-Za-z][A-Za-z0-9]*-\d+)|(?:[1-9]\d*))(?:-|\/|$)/i;
 const MARKER = /<!--\s*project-forge-work-item:\s*([A-Za-z][A-Za-z0-9]*-\d+)\s*-->/gi;
-const ACTIVE_SPEC_NAME = /^spec-([1-9]\d*|(?:fb|en)-[a-z0-9]+(?:-[a-z0-9]+)*)\.md$/i;
 const REFRESH_INTERVAL_MS = 120000;
 const REVIEW_TOOL_NAME = 'projectForge_openReviewArtifact';
 
 function normalizeId(value) {
   return value ? value.toUpperCase() : undefined;
-}
-
-function specWorkItemSelector(relative) {
-  if (typeof relative !== 'string') return undefined;
-  const match = ACTIVE_SPEC_NAME.exec(path.posix.basename(relative.replace(/\\/g, '/')));
-  if (!match) return undefined;
-  const slug = match[1];
-  return /^[1-9]\d*$/.test(slug) ? slug : slug.toUpperCase();
-}
-
-function localSpecForIssue(issue, record, specs, diagnostics) {
-  if (record.conflict) return undefined;
-  const matches = specs.filter(spec =>
-    spec.issueNumber === issue.number ||
-    (record.id && spec.slug.toUpperCase() === record.id.toUpperCase()));
-  if (matches.length > 1) {
-    diagnostics.push('Issue #' + issue.number + ': multiple active local specs match');
-    return undefined;
-  }
-  return matches.length === 1 ? matches[0].relative : undefined;
 }
 
 function workItemIdFromFolderName(name) {
@@ -83,65 +62,20 @@ function failureCode(error) {
   return 'command failed';
 }
 
-async function command(commandName, args, cwd, timeout = 15000) {
+async function command(commandName, args, cwd, timeout = 15000, input) {
   try {
-    const result = await execFileAsync(commandName, args, {
+    const execution = execFileAsync(commandName, args, {
       cwd, encoding: 'utf8', timeout, windowsHide: true, maxBuffer: MAX_OUTPUT,
       env: { ...process.env, GH_PROMPT_DISABLED: '1', GIT_TERMINAL_PROMPT: '0', GH_NO_UPDATE_NOTIFIER: '1' },
     });
+    const [result] = await Promise.all([execution, input === undefined ? undefined : new Promise((resolve, reject) => {
+      execution.child.stdin.once('error', reject);
+      execution.child.stdin.end(input, resolve);
+    })]);
     return { ok: true, value: (result.stdout || '').trim() };
   } catch (error) {
     // Never include CLI stderr, tokens, URLs with credentials or issue bodies in diagnostics.
     return { ok: false, error: failureCode(error) };
-  }
-}
-
-async function listActiveSpecs(root) {
-  const directory = path.join(root, '.project-forge');
-  try {
-    if (!isPathInside(root, directory) || fs.lstatSync(directory).isSymbolicLink() ||
-        !fs.statSync(directory).isDirectory()) return [];
-    const realRoot = fs.realpathSync(root);
-    const realDirectory = fs.realpathSync(directory);
-    if (realDirectory !== path.join(realRoot, '.project-forge')) return [];
-    const entries = await fsp.readdir(directory, { withFileTypes: true });
-    return entries.flatMap(entry => {
-      const match = ACTIVE_SPEC_NAME.exec(entry.name);
-      if (!entry.isFile() || !match) return [];
-      const relative = path.posix.join('.project-forge', entry.name);
-      const candidate = verifiedActiveSpec(root, relative);
-      if (!candidate) return [];
-      const slug = match[1];
-      return [{
-        slug,
-        issueNumber: /^[1-9]\d*$/.test(slug) ? Number(slug) : undefined,
-        relative,
-      }];
-    });
-  } catch (error) {
-    if (error.code === 'ENOENT') return [];
-    throw error;
-  }
-}
-
-function verifiedActiveSpec(root, relative) {
-  if (!root || typeof relative !== 'string') return undefined;
-  const segments = relative.split(/[\\/]/);
-  if (segments.length !== 2 || segments[0] !== '.project-forge' ||
-      !ACTIVE_SPEC_NAME.test(segments[1])) return undefined;
-  try {
-    const directory = path.join(root, '.project-forge');
-    const candidate = path.resolve(root, relative);
-    if (!isPathInside(root, candidate) || fs.lstatSync(directory).isSymbolicLink() ||
-        fs.lstatSync(candidate).isSymbolicLink() || !fs.statSync(candidate).isFile()) return undefined;
-    const realRoot = fs.realpathSync(root);
-    const realDirectory = fs.realpathSync(directory);
-    const realCandidate = fs.realpathSync(candidate);
-    if (realDirectory !== path.join(realRoot, '.project-forge') ||
-        realCandidate !== path.join(realDirectory, segments[1])) return undefined;
-    return realCandidate;
-  } catch {
-    return undefined;
   }
 }
 
@@ -539,16 +473,9 @@ function resolveIssueRows(issues, prs, folders, evidence) {
     const status = issueDisposition(issue, active);
     const folder = !record.conflict && record.id ? folders.find(f => f.id === record.id) : undefined;
     const artifact = folder && record.links.find(link => link.verified && link.folder === folder);
-    const localSpec = localSpecForIssue(
-      issue, record, evidence.activeSpecs || [], diagnostics,
-    );
-    if (localSpec && status.group === 'Backlog') {
-      status.group = 'Todo (Spec Ready)';
-      status.detail += '; active local spec found; approval is not implied';
-    }
     return { ...status, number: issue.number, id: record.conflict ? undefined : record.id,
       title: String(issue.title || 'Issue #' + issue.number), url: issue.html_url, prs: linkedPrs,
-      folder, artifact: artifact && artifact.relative, localSpec };
+      folder, artifact: artifact && artifact.relative };
   });
   return { rows, diagnostics, blockedIds: [...blockedIds] };
 }
@@ -572,12 +499,12 @@ function resolveLocalRows(folders, prs, evidence) {
 }
 
 async function computeRootStatus(root, execute = command) {
-  const [config, folders, activeSpecs] = await Promise.all([
-    workspaceSource(root), listWorkItemFolders(root), listActiveSpecs(root),
+  const [config, folders] = await Promise.all([
+    workspaceSource(root), listWorkItemFolders(root),
   ]);
   if (config.error) return { source: 'unknown', rows: [], diagnostics: [config.error] };
-  if (config.unsupported) return { source: config.source, rows: [], diagnostics: ['Configured work-item source is not supported by this view'] };
-  if (config.source === 'local-docs' && !folders.length) return { source: config.source, rows: [], diagnostics: ['No local work-item folders'] };
+  if (config.unsupported) return { source: config.source, rows: [], diagnostics: ['Configured work-item source is not supported for decorations'] };
+  if (!folders.length) return { source: config.source, rows: [], diagnostics: ['No local work-item folders'] };
   const evidence = await checkoutEvidence(root, execute);
   const diagnostics = [];
   if (evidence.error) {
@@ -624,7 +551,7 @@ async function computeRootStatus(root, execute = command) {
     ...item, nativeStatus: nativeStatuses.get(item.number),
   }));
   const result = resolveIssueRows(issues, prs, folders, {
-    ...evidence, root, activeSpecs,
+    ...evidence, root,
   });
   const rows = config.source === 'hybrid'
     ? [...result.rows, ...resolveLocalRows(folders.filter(folder =>
@@ -853,141 +780,6 @@ class WorkItemDecorationProvider {
   dispose() { this._onDidChangeFileDecorations.dispose(); }
 }
 
-class WorkItemTree {
-  constructor() {
-    this._onDidChangeTreeData = new vscode.EventEmitter();
-    this.onDidChangeTreeData = this._onDidChangeTreeData.event;
-    this.snapshots = [];
-  }
-
-  setSnapshots(snapshots) {
-    this.snapshots = snapshots;
-    this._onDidChangeTreeData.fire(undefined);
-  }
-
-  getChildren(element) {
-    if (!element) return this.snapshots.map(snapshot => ({ type: 'root', snapshot }));
-    if (element.type === 'root') {
-      const snapshot = element.snapshot;
-      const groups = new Map();
-      for (const row of snapshot.rows) {
-        if (!groups.has(row.group)) groups.set(row.group, []);
-        groups.get(row.group).push(row);
-      }
-      const order = ['In review', 'In progress', 'Todo (Spec Ready)', 'Todo', 'Backlog',
-        'Waiting / blocked', 'Done', 'Closed — completed', 'Not planned / Duplicate',
-        'Closed — other / unknown', 'Merged PR', 'No execution evidence', 'Unknown'];
-      const nodes = [...groups].sort((a, b) => order.indexOf(a[0]) - order.indexOf(b[0]))
-        .map(([group, rows]) => ({ type: 'group', group, rows, snapshot }));
-      const diagnostics = snapshot.diagnostics.map(message => ({ type: 'diagnostic', message }));
-      return [...diagnostics, ...nodes, ...(!diagnostics.length && !nodes.length ? [{ type: 'diagnostic', message: 'No work items found' }] : [])];
-    }
-    if (element.type === 'group') return element.rows.map(row => ({ type: 'row', row, snapshot: element.snapshot }));
-    if (element.type === 'row') {
-      const { row, snapshot } = element;
-      const children = [];
-      let linkedCandidate;
-      if (row.localSpec) {
-        const candidate = verifiedActiveSpec(snapshot.root, row.localSpec);
-        const implementSelector = specWorkItemSelector(row.localSpec);
-        if (candidate && implementSelector) {
-          children.push({ type: 'artifact', root: snapshot.root, candidate, label: 'Open Spec' });
-          children.push({
-            type: 'implement',
-            root: snapshot.root,
-            relative: row.localSpec,
-            label: 'Copy "/implement-work-item ' + implementSelector + '"',
-          });
-        }
-      }
-      if (row.url) children.push({ type: 'link', url: row.url, label: 'Open Issue #' + row.number, icon: 'issues' });
-      if (row.artifact) {
-        linkedCandidate = verifiedSpecification(snapshot.root, row.folder, row.artifact);
-        if (linkedCandidate) {
-          children.push({ type: 'artifact', root: snapshot.root, candidate: linkedCandidate, label: 'Open linked specification' });
-        }
-      }
-      if (row.folder) {
-        for (const name of ['brief.md', 'README.md']) {
-          const relative = path.join('docs', 'work-items', row.folder.name, name);
-          const candidate = verifiedSpecification(snapshot.root, row.folder, relative);
-          if (candidate && candidate !== linkedCandidate) {
-            children.push({ type: 'artifact', root: snapshot.root, candidate, label: 'Open ' + name });
-          }
-        }
-      }
-      for (const pr of row.prs || []) children.push({ type: 'link', url: pr.url, label: 'Open PR #' + pr.number, icon: 'git-pull-request' });
-      if (!['complete', 'closed'].includes(row.state)) {
-        const target = row.id || (row.number ? '#' + row.number : undefined);
-        if (target) children.push({ type: 'plan', target, label: 'Copy "/plan-work-item ' + target + '"' });
-      }
-      return children;
-    }
-    return [];
-  }
-
-  getTreeItem(element) {
-    const S = vscode.TreeItemCollapsibleState;
-    if (element.type === 'root') {
-      const item = new vscode.TreeItem(element.snapshot.name, S.Expanded);
-      item.description = element.snapshot.source + (element.snapshot.repo ? ' · ' + element.snapshot.repo : '');
-      item.iconPath = new vscode.ThemeIcon('repo');
-      return item;
-    }
-    if (element.type === 'group') {
-      const item = new vscode.TreeItem(element.group, S.Expanded);
-      item.description = String(element.rows.length);
-      return item;
-    }
-    if (element.type === 'row') {
-      const row = element.row;
-      const children = this.getChildren(element);
-      const item = new vscode.TreeItem(row.title, children.length ? S.Collapsed : S.None);
-      item.description = [row.id && !row.title.startsWith(row.id) ? row.id : undefined, row.number ? '#' + row.number : undefined].filter(Boolean).join(' · ');
-      item.tooltip = row.detail;
-      item.iconPath = new vscode.ThemeIcon(row.state === 'complete' ? 'check' :
-        row.state === 'in-progress' ? 'circle-filled' : row.state === 'closed' ? 'circle-slash' : 'circle-outline');
-      if (row.url) item.command = { command: 'projectForge.openWorkItemLink', title: 'Open Issue', arguments: [row.url] };
-      return item;
-    }
-    const item = new vscode.TreeItem(element.label || element.message, S.None);
-    if (element.type === 'link') {
-      item.iconPath = new vscode.ThemeIcon(element.icon);
-      item.command = { command: 'projectForge.openWorkItemLink', title: element.label, arguments: [element.url] };
-    } else if (element.type === 'artifact') {
-      item.iconPath = new vscode.ThemeIcon('file');
-      item.command = { command: 'projectForge.openWorkItemArtifact', title: element.label, arguments: [element.root, element.candidate] };
-    } else if (element.type === 'plan') {
-      item.iconPath = new vscode.ThemeIcon('clippy');
-      item.command = { command: 'projectForge.copyPlanCommand', title: element.label, arguments: [element.target] };
-    } else if (element.type === 'implement') {
-      item.iconPath = new vscode.ThemeIcon('clippy');
-      item.command = {
-        command: 'projectForge.console.copyImplementWorkItem',
-        title: element.label,
-        arguments: [element.root, element.relative],
-      };
-    } else item.iconPath = new vscode.ThemeIcon('info');
-    return item;
-  }
-
-  hasUrl(url) {
-    return this.snapshots.some(snapshot => snapshot.rows.some(row => row.url === url || (row.prs || []).some(pr => pr.url === url)));
-  }
-
-  hasArtifact(root, candidate) {
-    return this.snapshots.some(snapshot => snapshot.root === root && snapshot.rows.some(row => {
-      if (row.localSpec && verifiedActiveSpec(root, row.localSpec) === candidate) return true;
-      if (row.artifact && verifiedSpecification(root, row.folder, row.artifact) === candidate) return true;
-      if (!row.folder) return false;
-      return ['brief.md', 'README.md'].some(name =>
-        verifiedSpecification(root, row.folder, path.join('docs', 'work-items', row.folder.name, name)) === candidate);
-    }));
-  }
-
-  dispose() { this._onDidChangeTreeData.dispose(); }
-}
-
 // One in-flight load, at most one start per interval, and one trailing load.
 // Ordinary events do not discard valid results. Authority changes explicitly
 // invalidate in-flight results; the caller immediately removes old evidence.
@@ -1155,12 +947,10 @@ async function collectRootSnapshots(folders, compute, readAuthority, ensureWatch
 function activate(context, dependencies = {}) {
   require('./console.js').activateConsole(context, vscode, {command, checkoutEvidence, workspaceSource, githubOrigin});
   const provider = new WorkItemDecorationProvider();
-  const tree = new WorkItemTree();
-  context.subscriptions.push(provider, tree,
-    vscode.window.registerFileDecorationProvider(provider),
-    vscode.window.registerTreeDataProvider('projectForge.workItems', tree));
-  const roots = () => vscode.workspace.workspaceFolders || [];
-  const publish = snapshots => { provider.setSnapshots(snapshots); tree.setSnapshots(snapshots); };
+  context.subscriptions.push(provider, vscode.window.registerFileDecorationProvider(provider));
+  const roots = () => vscode.workspace.isTrusted === true ? vscode.workspace.workspaceFolders || [] : [];
+  let snapshots = [];
+  const publish = next => { snapshots = next; provider.setSnapshots(next); };
   const compute = dependencies.compute || computeRootStatus;
   const readAuthority = dependencies.readAuthority || readRootAuthority;
   const openAuthorityWatch = dependencies.watchAuthorityFiles || watchAuthorityFiles;
@@ -1175,21 +965,41 @@ function activate(context, dependencies = {}) {
     authorityWatches.set(root, watch);
     return watch;
   }
-  const queue = createRefreshQueue(async () => collectRootSnapshots(roots(), compute, readAuthority, ensureWatch), publish, () => publish(roots().map(folder => ({
-    root: folder.uri.fsPath, name: folder.name, source: 'unknown', rows: [], diagnostics: ['Refresh failed; evidence unavailable'],
-  }))), {
+  // Only roots with real local item folders can display Explorer badges.
+  // Keep local folder watchers to discover newly created items, but never
+  // poll GitHub or inspect Git authority merely to populate an absent tree.
+  let timer;
+  const stopTimer = () => {
+    if (timer !== undefined) (dependencies.clearInterval || clearInterval)(timer);
+    timer = undefined;
+  };
+  const queue = createRefreshQueue(async () => {
+    const eligible = [];
+    for (const folder of roots()) {
+      if ((await listWorkItemFolders(folder.uri.fsPath)).length) eligible.push(folder);
+    }
+    if (disposed) return [];
+    const current = new Set(eligible.map(folder => folder.uri.fsPath));
+    for (const [root, watch] of authorityWatches) {
+      if (!current.has(root)) { watch.dispose(); authorityWatches.delete(root); }
+    }
+    if (!eligible.length) { stopTimer(); return []; }
+    if (timer === undefined) timer = (dependencies.setInterval || setInterval)(() => void refresh(), REFRESH_INTERVAL_MS);
+    return collectRootSnapshots(eligible, compute, readAuthority, ensureWatch);
+  }, publish, () => publish([]), {
     ...dependencies.queueOptions,
     onStart: () => publish(roots().map(pendingSnapshot)),
   });
   context.subscriptions.push(queue, { dispose: () => {
     disposed = true;
+    stopTimer();
     for (const watch of authorityWatches.values()) watch.dispose();
     authorityWatches.clear();
   } });
   const refresh = () => queue.request();
   const invalidateRoot = root => {
     if (disposed || !roots().some(folder => folder.uri.fsPath === root)) return Promise.resolve();
-    const previous = new Map(tree.snapshots.map(snapshot => [snapshot.root, snapshot]));
+    const previous = new Map(snapshots.map(snapshot => [snapshot.root, snapshot]));
     publish(roots().map(folder => folder.uri.fsPath === root || !previous.has(folder.uri.fsPath)
       ? pendingSnapshot(folder) : previous.get(folder.uri.fsPath)));
     return queue.request({ invalidate: true });
@@ -1197,36 +1007,6 @@ function activate(context, dependencies = {}) {
   context.subscriptions.push(
     vscode.commands.registerCommand('projectForge.refreshWorkItemStatus', refresh),
     vscode.commands.registerCommand('projectForge.openReviewArtifact', openReviewArtifact),
-    vscode.commands.registerCommand('projectForge.workItemDiagnostics', async () => {
-      await refresh();
-      const summary = tree.snapshots.map(s => s.name + ': ' + s.source + ' · ' + s.rows.length + ' work items' +
-        (s.diagnostics.length ? ' · ' + s.diagnostics.join('; ') : ' · evidence loaded')).join('\n');
-      await vscode.window.showInformationMessage('Project Forge extension active. ' + (summary || 'No workspace open.'));
-    }),
-    vscode.commands.registerCommand('projectForge.openWorkItemLink', async url => {
-      if (typeof url !== 'string' || !tree.hasUrl(url)) return;
-      await vscode.env.openExternal(vscode.Uri.parse(url));
-    }),
-    vscode.commands.registerCommand('projectForge.openWorkItemArtifact', async (root, candidate) => {
-      if (!tree.hasArtifact(root, candidate) || !roots().some(folder => folder.uri.fsPath === root) ||
-          !isPathInside(root, candidate) || !isRegularFile(candidate)) return;
-      // Open the checked path directly; do not independently resolve a redirected alias.
-      const uri = vscode.Uri.file(candidate);
-      if (/\.(md|markdown)$/i.test(candidate)) {
-        try { await vscode.commands.executeCommand('markdown.showPreview', uri); return; }
-        catch { if (!tree.hasArtifact(root, candidate)) return; }
-      }
-      await vscode.commands.executeCommand('vscode.open', uri, { preview: true, preserveFocus: false });
-    }),
-    vscode.commands.registerCommand('projectForge.copyPlanCommand', async target => {
-      if (typeof target !== 'string' || !/^(?:[A-Za-z][A-Za-z0-9]*-\d+|#[1-9]\d*)$/.test(target)) return;
-      try {
-        await vscode.env.clipboard.writeText('/plan-work-item ' + target);
-        await vscode.window.showInformationMessage('Copied "/plan-work-item ' + target + '". No AI was invoked.');
-      } catch {
-        await vscode.window.showWarningMessage('Project Forge: Clipboard unavailable; no AI was invoked.');
-      }
-    }),
   );
 
   if (
@@ -1249,10 +1029,10 @@ function activate(context, dependencies = {}) {
     watchers = [];
     for (const folder of roots()) {
       for (const pattern of ['.git', '.git/HEAD', '.git/refs/heads/**', '.git/config',
-        '.git/config.worktree', 'docs/work-items/**', '.project-forge/spec-*.md',
+        '.git/config.worktree', 'docs/work-items', 'docs/work-items/**',
         '.github/project-forge-workspace.json']) {
         const watcher = vscode.workspace.createFileSystemWatcher(new vscode.RelativePattern(folder, pattern));
-        const authority = pattern !== 'docs/work-items/**';
+        const authority = !pattern.startsWith('docs/work-items');
         const invalidate = () => void invalidateRoot(folder.uri.fsPath);
         watcher.onDidChange(authority ? invalidate : () => void refresh());
         watcher.onDidCreate(invalidate);
@@ -1273,8 +1053,6 @@ function activate(context, dependencies = {}) {
     void queue.request({ invalidate: true });
   }));
   context.subscriptions.push({ dispose: () => { for (const watcher of watchers) watcher.dispose(); } });
-  const timer = (dependencies.setInterval || setInterval)(() => void refresh(), REFRESH_INTERVAL_MS);
-  context.subscriptions.push({ dispose: () => (dependencies.clearInterval || clearInterval)(timer) });
   void refresh();
 }
 
@@ -1284,7 +1062,7 @@ module.exports = {
   activate, deactivate, openReviewArtifact, presentReviewArtifact, resolveReviewUri,
   // Pure/fixture-testable evidence and refresh functions; no new runtime dependencies.
   githubOrigin, failureCode, workspaceSource, githubPages, githubIssueStatuses,
-  listActiveSpecs, verifiedActiveSpec, checkoutEvidence, resolveIssueRows, resolveLocalRows,
-  computeRootStatus, createRefreshQueue, WorkItemDecorationProvider, WorkItemTree,
+  checkoutEvidence, resolveIssueRows, resolveLocalRows,
+  computeRootStatus, createRefreshQueue, WorkItemDecorationProvider,
   readRootAuthority, watchAuthorityFiles, collectRootSnapshots,
 };

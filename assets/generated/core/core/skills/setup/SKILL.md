@@ -13,7 +13,7 @@ For a generated Project with GitHub Issues selected, run `forge_cli.py sync-issu
 Present the missing approved initial work-item IDs, repository, and any missing V1 label.
 Only after explicit confirmation, run `forge_cli.py sync-issues --initialize --apply --expected-plan <preview-planSha256> --json`.
 Never use ordinary sync or overwrite to initialize; preserve existing open and closed Issues.
-Verify the result and refresh the Project Forge Work Items view. If incomplete, preview again before retrying.
+Verify the result and open the verified GitHub Issue list using the Developer Console Backlog action or GitHub directly. If incomplete, preview again before retrying.
 If the installed package does not support initialization, report action needed; do not claim the backlog is ready.
 Inspect before changing files; preserve unrelated configuration and managed baselines.
 For local https and OAuth setup, keep `/run/secrets/pf-google-client-secret` local.

@@ -2,7 +2,7 @@
   "name": "project-forge-work-item-status",
   "displayName": "Project Forge",
   "description": "Native Project Forge Developer Console, work-item status, review artifacts and optional offline visualization.",
-  "version": "0.10.0",
+  "version": "0.11.0",
   "publisher": "project-forge",
   "license": "UNLICENSED",
   "engines": {
@@ -24,9 +24,6 @@
     "onCommand:projectForge.openReviewArtifact",
     "onLanguageModelTool:projectForge_openReviewArtifact",
     "workspaceContains:.github/project-forge-workspace.json",
-    "onView:projectForge.workItems",
-    "onCommand:projectForge.refreshWorkItemStatus",
-    "onCommand:projectForge.workItemDiagnostics",
     "onView:projectForge.console",
     "workspaceContains:PROJECT_FORGE_BASELINE.json",
     "workspaceContains:config/platform-development.json",
@@ -54,6 +51,7 @@
     "onCommand:projectForge.console.restoreGroups",
     "onCommand:projectForge.console.update",
     "onCommand:projectForge.console.usageFlags",
+    "onCommand:projectForge.console.issueUsage",
     "onCommand:projectForge.console.toggleUsageStatus",
     "onCommand:projectForge.console.testAll",
     "onCommand:projectForge.console.testUnit",
@@ -69,8 +67,7 @@
     "onCommand:projectForge.console.copyUnblock",
     "onCommand:projectForge.console.runImplement",
     "onCommand:projectForge.console.runReview",
-    "onCommand:projectForge.console.runUnblock",
-    "onCommand:projectForge.copyPlanCommand"
+    "onCommand:projectForge.console.runUnblock"
   ],
   "main": "./extension.js",
   "extensionKind": [
@@ -85,17 +82,8 @@
   "contributes": {
     "commands": [
       {
-        "command": "projectForge.refreshWorkItemStatus",
-        "title": "Project Forge: Refresh Work Item Status",
-        "icon": "$(refresh)"
-      },
-      {
         "command": "projectForge.openReviewArtifact",
         "title": "Project Forge: Open Review Artifact"
-      },
-      {
-        "command": "projectForge.workItemDiagnostics",
-        "title": "Project Forge: Work Item Diagnostics"
       },
       {
         "command": "projectForge.console.build",
@@ -216,6 +204,11 @@
         "icon": "$(warning)"
       },
       {
+        "command": "projectForge.console.issueUsage",
+        "title": "Project Forge: Issue Usage & Cost",
+        "icon": "$(graph)"
+      },
+      {
         "command": "projectForge.console.toggleUsageStatus",
         "title": "Project Forge: Toggle Copilot Usage Status Bar",
         "icon": "$(graph)"
@@ -294,11 +287,6 @@
         "command": "projectForge.console.runUnblock",
         "title": "Project Forge: Run Unblock…",
         "icon": "$(terminal)"
-      },
-      {
-        "command": "projectForge.copyPlanCommand",
-        "title": "Project Forge: Copy /plan-work-item Command",
-        "icon": "$(clippy)"
       }
     ],
     "configuration": {
@@ -336,12 +324,6 @@
       }
     ],
     "views": {
-      "explorer": [
-        {
-          "id": "projectForge.workItems",
-          "name": "Project Forge Work Items"
-        }
-      ],
       "project-forge-console": [
         {
           "id": "projectForge.console",
@@ -351,16 +333,6 @@
     },
     "menus": {
       "view/title": [
-        {
-          "command": "projectForge.refreshWorkItemStatus",
-          "when": "view == projectForge.workItems",
-          "group": "navigation"
-        },
-        {
-          "command": "projectForge.workItemDiagnostics",
-          "when": "view == projectForge.workItems",
-          "group": "1_diagnostics"
-        },
         {
           "command": "projectForge.console.refresh",
           "when": "view == projectForge.console",

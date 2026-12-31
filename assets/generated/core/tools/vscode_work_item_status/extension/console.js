@@ -37,6 +37,7 @@ const ACTIONS = [
   ['learning','Learning & Coaching','mortar-board'],
   ['update','Update Project Forge','cloud-download'],
   ['usageFlags','Usage & Cost Flags','warning'],
+  ['issueUsage','Issue Usage & Cost','graph'],
   ['toggleUsageStatus','Toggle Copilot Usage Status Bar','graph'],
 ];
 const prefix = 'projectForge.console.';
@@ -47,7 +48,7 @@ const GROUPS = [
   {name:'Testing', actions:[...TEST_ACTIONS.keys()]},
   {name:'Workspace', actions:['status','gitStatus','pullLatest','ciStatus','backlog','deliver']},
   {name:'Project Forge', actions:['doctor','setup','update','platformRelease','docs']},
-  {name:'Usage', actions:['usageFlags','toggleUsageStatus']},
+  {name:'Usage', actions:['usageFlags','issueUsage','toggleUsageStatus']},
   {name:'Learning & Coaching', actions:['learning']},
 ];
 const GROUP_STATE = 'projectForge.console.hiddenGroups';
@@ -1681,6 +1682,20 @@ async function chooseSpecPath(specs, vscode, requested) {
 
 const USAGE_REFRESH_MS=60_000;
 const USAGE_STATUS_PREFERENCE='projectForge.console.usageStatusRoot';
+const USAGE_ATTRIBUTION_OPTOUT='projectForge.console.issueAttributionOptOut';
+const USAGE_SETUP_CHOICES={
+  attribution:{label:'Issue cost attribution',
+    detail:'Installs local hooks and keeps bounded, pseudonymous usage metadata in private workstation SQLite.'},
+  bar:{label:'Copilot usage status bar',
+    detail:'Read-only observed Copilot tokens and approximate cost; does not require Issue attribution.'},
+};
+const ATTRIBUTION_SETUP_STATES=new Map([
+  ['unset',['disabled']],['disabled',['disabled']],['enabled',['enabled','hook-missing','hook-conflict']],
+  ['unknown',['unavailable']],
+]);
+function nativeRemoteWsl(vscode) {
+  return vscode.env?.remoteName==='wsl'&&process.platform==='linux'&&/microsoft/i.test(os.release());
+}
 function usageMetric(value) {
   return value===null||(typeof value==='number'&&Number.isFinite(value)&&value>=0);
 }
@@ -1690,8 +1705,8 @@ function usageCounts(metric,calls) {
     metric.known+metric.missing===calls&&
     (metric.known===0)===(metric.value===null);
 }
-function validUsageTotals(value) {
-  if(!value||!Number.isSafeInteger(value.calls)||value.calls<0||value.calls>10_000||
+function validUsageTotals(value, maxCalls=10_000) {
+  if(!value||!Number.isSafeInteger(value.calls)||value.calls<0||value.calls>maxCalls||
      !usageMetric(value.tokens)||!usageMetric(value.usdEquivalent)||
      !usageMetric(value.cacheHitPercent)||(value.cacheHitPercent!==null&&value.cacheHitPercent>100)||
      typeof value.tokensComplete!=='boolean') return false;
@@ -1822,8 +1837,183 @@ function usageStatusPresentation(summary,state,scopeName) {
   if(latest&&usagePartial(latest)) group(strong('Latest session coverage'),...usageCoverage(latest));
   return finish('$(graph) '+prefix+': '+subtitle);
 }
+
+// Independent of the minute-based status bar. The user explicitly selects
+// one Issue in one verified repository; no native chat/branch guessing.
+function issueUsageNumber(value) {
+  return Number.isSafeInteger(value)&&value>0&&value<=2147483647;
+}
+function validAttributionTotals(value) {
+  if(!validUsageTotals(value,1_000_000)||!Number.isSafeInteger(value.sessions)||
+     value.sessions<0||value.sessions>value.calls||Boolean(value.calls)!==Boolean(value.sessions)) return false;
+  if(!value.calls) return value.firstObserved===null&&value.lastObserved===null;
+  return Boolean(usageDisplayTime(value.firstObserved)&&usageDisplayTime(value.lastObserved))&&
+    Date.parse(value.firstObserved)<=Date.parse(value.lastObserved);
+}
+function parseIssueUsage(raw,repository,issue=null) {
+  const invalid=()=>{throw Error('Unsupported or out-of-scope Issue usage report');};
+  if(typeof raw!=='string'||raw.length>512_000) invalid();
+  let value;
+  try {value=JSON.parse(raw);} catch {invalid();}
+  if(!value||value.repository!==repository) invalid();
+  if(value.status==='disabled') return {status:'disabled'};
+  if(value.schemaVersion!==1||value.scope!==(issue===null?'repository':'issue')||value.issue!==issue||
+     !['ok','partial'].includes(value.status)||!validAttributionTotals(value.totals)||
+     value.retentionDays!==180||value.eventCapacity!==1_000_000||
+     !value.refresh||!['ok','partial','disabled','native-unavailable','retry','capacity','unavailable-or-busy',
+       'hook-ready','hook-conflict','hook-missing','hook-unavailable','hook-disabled'].includes(value.refresh.status)) invalid();
+  const c=value.coverage;
+  if(!c||c.scope!=='repository'||c.completeProviderCoverage!==false||
+     !['observedCalls','attributedCalls','unattributedCalls','conflictingCalls'].every(k=>
+       Number.isSafeInteger(c[k])&&c[k]>=0&&c[k]<=value.eventCapacity)||
+     c.attributedCalls+c.unattributedCalls!==c.observedCalls||c.conflictingCalls>c.unattributedCalls||
+     (issue===null?value.totals.calls!==c.observedCalls:value.totals.calls>c.attributedCalls)) invalid();
+  if(!Array.isArray(value.workspaceCoverage)||value.workspaceCoverage.length!==1) invalid();
+  const w=value.workspaceCoverage[0];
+  if(w?.repository!==repository||
+     !['enrolledWorkspaces','refreshedWorkspaces','pendingWorkspaces'].every(k=>Number.isSafeInteger(w[k])&&w[k]>=0)||
+     w.enrolledWorkspaces<1||w.refreshedWorkspaces>w.enrolledWorkspaces||w.pendingWorkspaces>w.enrolledWorkspaces||
+     (w.oldestRefresh!==null&&!usageDisplayTime(w.oldestRefresh))) invalid();
+  const labels={
+    models:r=>typeof r.model==='string'&&/^[a-z0-9.\-]{1,48}$/.test(r.model),
+    phases:r=>r.phase===null||['analyze','plan','implement','review','unblock','deliver','work','mixed','unknown'].includes(r.phase),
+    sessions:r=>typeof r.session==='string'&&/^session-[0-9a-f]{16}$/.test(r.session),
+    issues:r=>r.repo===repository&&(r.issue===null||issueUsageNumber(r.issue))&&(issue===null||r.issue===issue),
+  };
+  for(const [name,validLabel] of Object.entries(labels)) {
+    const rows=value[name];
+    if(!Array.isArray(rows)||rows.length>50||typeof value[name+'Truncated']!=='boolean'||
+       !rows.every(r=>validAttributionTotals(r)&&r.calls>0&&r.calls<=value.totals.calls&&validLabel(r))||
+       rows.reduce((sum,r)=>sum+r.calls,0)>value.totals.calls) invalid();
+  }
+  const numbers=value.issues.map(r=>r.issue);
+  if(new Set(numbers).size!==numbers.length) invalid();
+  return value;
+}
+function issueUsageDetail(report) {
+  const total=report.totals,c=report.coverage,w=report.workspaceCoverage[0];
+  const lines=[
+    report.repository+'#'+report.issue+' — observed Copilot cost so far',
+    total.calls?usageSubtotal(total):'No attributed observations in the retained data; cost unknown.',
+    total.sessions+' observed associated sessions · '+total.calls+' attributed calls',
+    'Observation period (UTC): '+(total.calls?total.firstObserved+' – '+total.lastObserved:'unavailable'),
+    'Retained history: '+report.retentionDays+' days; '+report.eventCapacity.toLocaleString('en-US')+' event capacity.',
+    'Refresh: '+report.status+' ('+report.refresh.status+'); only the selected workspace was reconciled.',
+    'Repository coverage: '+c.attributedCalls+' attributed / '+c.observedCalls+' observed calls; '+
+      c.unattributedCalls+' unattributed ('+c.conflictingCalls+' conflicting). These are repository-wide, not Issue totals.',
+    'Workspaces: '+w.refreshedWorkspaces+'/'+w.enrolledWorkspaces+' previously refreshed; '+w.pendingWorkspaces+' pending.',
+    'Other opted-in workspaces may be stale. Oldest recorded refresh: '+(w.oldestRefresh||'unavailable'),
+    ...usageCoverage(total),
+    'Observed Copilot only, approximate USD—not billed charges or total engineering cost. ChatGPT, Codex and unobserved usage are excluded.',
+  ];
+  for(const [name,key] of [['models','model'],['phases','phase'],['sessions','session']]) {
+    lines.push('',name[0].toUpperCase()+name.slice(1)+':');
+    for(const row of report[name]) lines.push('  '+(row[key]||'unknown')+' — '+usageSubtotal(row)+' · '+row.calls+' calls');
+    if(report[name+'Truncated']) lines.push('  Additional breakdown rows omitted; totals include them.');
+    if(!report[name].length) lines.push('  No observations.');
+  }
+  return lines;
+}
+
+const ISSUE_USAGE_MARKER = '<!-- project-forge-issue-cost-summary:v1 -->';
+const ISSUE_USAGE_COMMENT_HEADING = '### Observed Copilot Issue cost';
+function issueUsageComment(report) {
+  const total=report.totals;
+  if(!total?.calls) return null;
+  const usd=total.usdEquivalent;
+  const cost=usd===null?'unknown':usd>0&&usd<0.0001?'< $0.0001':'~$'+usd.toFixed(4);
+  const tokens=total.tokens===null?'unknown':total.tokens.toLocaleString('en-US');
+  const incomplete=report.status!=='ok'||report.refresh.status!=='ok'||
+    report.workspaceCoverage[0].pendingWorkspaces>0;
+  return [
+    ISSUE_USAGE_MARKER, ISSUE_USAGE_COMMENT_HEADING, '',
+    `- Approximate USD: ${cost}${usd!==null&&total.nano_aiu.missing?' (partial)':''}`,
+    `- Tokens: ${tokens}${total.tokens!==null&&!total.tokensComplete?' (partial)':''}`,
+    `- Observed associated sessions: ${total.sessions}; attributed calls: ${total.calls}`,
+    `- Observed dates (UTC): ${new Date(total.firstObserved).toISOString().slice(0,10)} to ${new Date(total.lastObserved).toISOString().slice(0,10)}`,
+    '',
+    ...(incomplete?['Local reconciliation is incomplete; the subtotal may be stale or partial.']:[]),
+    'The subtotal may not include the latest observations.',
+    'Retained, attributed Copilot observations only. Unobserved or unattributed usage and other providers are excluded, not zero. This is not billed cost or total engineering cost.',
+  ].join('\n');
+}
+
+async function issueUsageGitHub(root, execute, method, endpoint, extra=[], body) {
+  const result=await execute('gh',['api','--hostname','github.com','--method',method,endpoint,...extra],root,15000,body);
+  const failure=method==='GET'?'GitHub Issue summary verification failed':
+    'Comment write could not be verified; inspect the Issue before trying again';
+  if(!result.ok) throw Error(failure);
+  try {return JSON.parse(result.value);} catch {throw Error(failure);}
+}
+
+async function issueUsageTarget(root, execute, repository, issue) {
+  const get=endpoint=>issueUsageGitHub(root,execute,'GET',endpoint);
+  const repo=await get('repos/'+repository), owner=await get('user');
+  if(!repo||repo.private!==true||repo.visibility!=='private'||repo.owner?.type!=='User'||
+     !Number.isSafeInteger(repo.id)||repo.id<=0||!Number.isSafeInteger(owner?.id)||owner.id<=0||
+     owner.id!==repo.owner.id||typeof owner.login!=='string'||
+     owner.login.toLowerCase()!==repository.split('/')[0]||
+     typeof repo.full_name!=='string'||repo.full_name.toLowerCase()!==repository)
+    throw Error('Publishing requires the authenticated personal owner of this private GitHub repository');
+  const endpoint=`repos/${repo.full_name}/issues/${issue}`;
+  const url=`https://github.com/${repo.full_name}/issues/${issue}`;
+  const apiUrl=`https://api.github.com/${endpoint}`;
+  const item=await get(endpoint);
+  if(!item||item.pull_request!==undefined||item.number!==issue||
+     !Number.isSafeInteger(item.id)||item.id<=0||item.html_url!==url||
+     item.repository_url!==`https://api.github.com/repos/${repo.full_name}`)
+    throw Error('A genuine Issue in the verified private repository is required');
+  if(!Number.isSafeInteger(item.comments)||item.comments<0||item.comments>2000)
+    throw Error('Managed comment discovery is incomplete; nothing was written');
+  const pages=await issueUsageGitHub(root,execute,'GET',endpoint+'/comments?per_page=100',['--paginate','--slurp']);
+  if(!Array.isArray(pages)||!pages.length||pages.length>20||pages.some(page=>!Array.isArray(page)||page.length>100))
+    throw Error('Managed comment discovery is incomplete; nothing was written');
+  const comments=pages.flat();
+  if(comments.length!==item.comments||comments.some(comment=>typeof comment?.body!=='string'||
+     !Number.isSafeInteger(comment.id)||comment.id<=0)||new Set(comments.map(comment=>comment.id)).size!==comments.length)
+    throw Error('Managed comment discovery is incomplete; nothing was written');
+  const matches=comments.filter(comment=>comment.body.includes(ISSUE_USAGE_MARKER));
+  const existing=matches[0];
+  if(matches.length>1||(existing&&(!existing.body.startsWith(ISSUE_USAGE_MARKER+'\n'+ISSUE_USAGE_COMMENT_HEADING+'\n')||
+     !verifiedIssueUsageComment(existing,owner.id,apiUrl,url))))
+    throw Error('An ambiguous or foreign managed comment exists; nothing was written');
+  return {repoId:repo.id,ownerId:owner.id,ownerLogin:owner.login,issueId:item.id,endpoint,apiUrl,url,
+    comment:existing?{id:existing.id,body:existing.body,updated:existing.updated_at}:null};
+}
+
+function verifiedIssueUsageComment(comment, ownerId, apiUrl, issueUrl) {
+  return Number.isSafeInteger(comment?.id)&&comment.id>0&&comment.user?.id===ownerId&&
+    comment.issue_url===apiUrl&&comment.html_url===`${issueUrl}#issuecomment-${comment.id}`&&
+    typeof comment.updated_at==='string'&&Number.isFinite(Date.parse(comment.updated_at));
+}
+
+async function withIssueUsagePublishGuard(target, publish) {
+  const parent=path.join(os.homedir(),'.project-forge');
+  if(typeof process.getuid!=='function'||!path.isAbsolute(parent))
+    throw Error('Local Issue summary publish guard unavailable');
+  fs.mkdirSync(parent,{recursive:true,mode:0o700});
+  if(fs.realpathSync(parent)!==parent) throw Error('Local Issue summary publish guard unavailable');
+  const root=path.join(parent,'issue-cost-publish');
+  fs.mkdirSync(root,{recursive:true,mode:0o700});
+  const directory=fs.lstatSync(root);
+  if(!directory.isDirectory()||directory.uid!==process.getuid()||(directory.mode&0o077)!==0)
+    throw Error('Local Issue summary publish guard unavailable');
+  const lock=path.join(root,`issue-cost-${target.repoId}-${target.issueId}.lock`);
+  let fd;
+  try {fd=fs.openSync(lock,'wx',0o600);}
+  catch(error) {
+    if(error.code!=='EEXIST') throw error;
+    throw Error(`Issue summary publication is active. If no window is publishing, inspect the Issue and then remove the stale lock ${lock}`);
+  }
+  try {return await publish();}
+  finally {
+    try {fs.closeSync(fd);}
+    finally {fs.unlinkSync(lock);}
+  }
+}
+
 function activateUsageStatusBar(context,vscode,{getScope,readSummary,clock=Date.now,schedule=setTimeout,cancel=clearTimeout}) {
-  if(!context.workspaceState||!vscode.window.createStatusBarItem||!vscode.window.onDidChangeWindowState)
+  if(!context.workspaceState||!context.globalState||!vscode.window.createStatusBarItem||!vscode.window.onDidChangeWindowState)
     return null;
   const item=vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 10);
   item.name='Project Forge: Copilot Usage';
@@ -1831,9 +2021,16 @@ function activateUsageStatusBar(context,vscode,{getScope,readSummary,clock=Date.
   let disposed=false, timer=null, epoch=0, current=null, lastAttempt=-Infinity, inFlight=false, last=null, failed=false;
   const stopTimer=()=>{if(timer!==null){cancel(timer);timer=null;}};
   const focus=()=>vscode.window.state?.focused===true;
+  const preferenceKey=scope=>USAGE_STATUS_PREFERENCE+'.'+scope.key;
+  function preference(scope) {
+    const value=context.globalState.get(preferenceKey(scope));
+    if(value===true||value===false)return value;
+    if(context.workspaceState.get(USAGE_STATUS_PREFERENCE)===scope.key)return true;
+    return undefined;
+  }
   const eligible=()=>{
     const scope=getScope();
-    return scope&&context.workspaceState.get(USAGE_STATUS_PREFERENCE)===scope.key?scope:null;
+    return scope&&preference(scope)===true?scope:null;
   };
   function render(scope,state) {
     if(!scope||disposed){item.hide();return;}
@@ -1917,13 +2114,26 @@ function activateUsageStatusBar(context,vscode,{getScope,readSummary,clock=Date.
     vscode.workspace.onDidChangeWorkspaceFolders(changed)];
   if(vscode.workspace.onDidGrantWorkspaceTrust)listeners.push(vscode.workspace.onDidGrantWorkspaceTrust(changed));
   const controller={
+    preference,
+    async fromSetup(scope,selected) {
+      if(disposed||getScope()?.key!==scope.key) throw Error('Status bar workspace changed');
+      const current=preference(scope);
+      if(current!==undefined)return current?'already on; unchanged':'paused; unchanged';
+      await context.globalState.update(preferenceKey(scope),selected);
+      changed();
+      if(disposed||getScope()?.key!==scope.key||preference(scope)!==selected)
+        throw Error('Status bar preference was not verified');
+      return selected?'preference saved; check the bar for observations':'not enabled; choice saved';
+    },
     async toggle() {
       const scope=getScope();
       if(!scope)throw Error('Usage status requires a trusted, single Project Forge workspace');
-      const enabled=context.workspaceState.get(USAGE_STATUS_PREFERENCE)===scope.key;
-      await context.workspaceState.update(USAGE_STATUS_PREFERENCE,enabled?undefined:scope.key);
+      const enabled=preference(scope)!==true;
+      await context.globalState.update(preferenceKey(scope),enabled);
+      if(!enabled&&context.workspaceState.get(USAGE_STATUS_PREFERENCE)===scope.key)
+        await context.workspaceState.update(USAGE_STATUS_PREFERENCE,undefined);
       changed();
-      return !enabled;
+      return enabled;
     },
     dispose() {
       disposed=true;++epoch;stopTimer();
@@ -2204,7 +2414,7 @@ function activateConsole(context, vscode, deps) {
   }
   function visualizationWorkspace(folder) {
     ensureSelected(folder);
-    if(vscode.env?.remoteName!=='wsl'||process.platform!=='linux'||!/microsoft/i.test(os.release()))
+    if(!nativeRemoteWsl(vscode))
       throw Error('Visualization setup and offline artifacts require a native VS Code WSL workspace.');
     const root=fs.realpathSync(folder.uri.fsPath);
     const target=safeFile(root,archifyLauncher(root));
@@ -2754,16 +2964,17 @@ function activateConsole(context, vscode, deps) {
   }
   const stableByRoot=new Map();
   const usageHelper=root=>isSource(root)?'tools/dev/forge.py':'tools/project-forge-core/forge_cli.py';
+  function usageScope() {
+    const all=vscode.workspace.workspaceFolders||[];
+    if(vscode.workspace.isTrusted!==true||all.length!==1||!allowed(all[0]))return null;
+    try {
+      const folder=all[0], root=fs.realpathSync(folder.uri.fsPath), helper=usageHelper(root);
+      if(!safeFile(root,helper))return null;
+      return {key:createHash('sha256').update(root).digest('hex'),root,helper,name:folder.name};
+    } catch {return null;}
+  }
   const usageStatus=activateUsageStatusBar(context,vscode,{
-    getScope:()=>{
-      const all=vscode.workspace.workspaceFolders||[];
-      if(vscode.workspace.isTrusted!==true||all.length!==1||!allowed(all[0]))return null;
-      try {
-        const folder=all[0], root=fs.realpathSync(folder.uri.fsPath), helper=usageHelper(root);
-        if(!safeFile(root,helper))return null;
-        return {key:createHash('sha256').update(root).digest('hex'),root,helper,name:folder.name};
-      } catch {return null;}
-    },
+    getScope:usageScope,
     readSummary:async(scope,valid)=>{
       const top=await command('git',['rev-parse','--show-toplevel'],scope.root,3000);
       if(!valid()||!top.ok||!contained(scope.root,top.value)||!contained(top.value,scope.root))return {ok:false};
@@ -2771,6 +2982,121 @@ function activateConsole(context, vscode, deps) {
       return python(scope.root,scope.helper,['usage','--summary','--json'],5000);
     }
   });
+  const attributionOptOut=scope=>USAGE_ATTRIBUTION_OPTOUT+'.'+scope.key;
+  async function setupUsageScope(folder) {
+    const exactScope=()=>{
+      const scope=usageScope();
+      return nativeRemoteWsl(vscode)&&usageStatus&&sameFolder(vscode.workspace.workspaceFolders?.[0],folder)&&
+        scope?.root===folder.uri.fsPath?scope:null;
+    };
+    const scope=exactScope();
+    if(!scope)return null;
+    const {root,helper}=scope;
+    if(!isSource(root)&&installedVersion(root)==='Installed package unknown')return null;
+    await rootGit(root,command);
+    const origin=await command('git',['remote','get-url','origin'],root,3000);
+    const repo=origin.ok&&repositoryFromOrigin(origin.value)?.toLowerCase();
+    if(!repo||(isSource(root)&&!isSourceOrigin(origin.value))||exactScope()?.key!==scope.key)return null;
+    const result=await python(root,helper,['usage','--attribution-setup-status','--json'],5000);
+    if(!result.ok||exactScope()?.key!==scope.key)return null;
+    let attribution;
+    try {attribution=JSON.parse(result.value);} catch {return null;}
+    if(attribution?.repository!==repo||!ATTRIBUTION_SETUP_STATES.get(attribution.preference)?.includes(attribution.status))
+      return null;
+    return {...scope,repo,attribution};
+  }
+  async function confirmSetup(folder,task) {
+    const root=folder.uri.fsPath;
+    const title='Run '+task.name+' in this workspace?';
+    let scope;
+    try {scope=await setupUsageScope(folder);} catch {scope=null;}
+    if(!scope) {
+      const answer=await vscode.window.showWarningMessage(title,{modal:true,detail:root+
+        '\n\nIssue cost attribution and the Copilot usage status bar will not be changed. Usage Setup requires a verified, trusted, single Forge Git workspace on native Remote-WSL.'},'Run Setup');
+      return answer==='Run Setup'?{}:null;
+    }
+    const personal='Personal Workspace', without='Run Without Usage Options';
+    const answer=await vscode.window.showWarningMessage('Is this a personal workspace, not work-managed?',
+      {modal:true,detail:root+'\n\nOptional local Copilot usage choices are for personal workspaces only.'},personal,without);
+    if(answer===without)return {};
+    if(answer!==personal)return null;
+
+    const choices=[];
+    if(scope.attribution.preference==='unset'&&context.globalState.get(attributionOptOut(scope))!==true)
+      choices.push('attribution');
+    if(usageStatus.preference(scope)===undefined)choices.push('bar');
+    let selected=[];
+    if(choices.length) {
+      const first='First-Time Usage Setup', unsure='Used Before or Unsure';
+      const history=await vscode.window.showWarningMessage('Is this your first usage Setup for the choices without a saved preference?',
+        {modal:true,detail:root+'\n\nIf you previously used or disabled a feature, or are unsure, its choice starts unchecked.'},first,unsure);
+      if(history!==first&&history!==unsure)return null;
+      const items=choices.map(id=>({...USAGE_SETUP_CHOICES[id],id,picked:history===first}));
+      const picked=await vscode.window.showQuickPick(items,{canPickMany:true,ignoreFocusOut:true,
+        title:'Optional Copilot usage for '+root,placeHolder:'Select either, both, or neither; Escape cancels Setup'});
+      if(!picked)return null;
+      selected=picked.map(item=>item.id);
+    }
+    const lines=Object.entries(USAGE_SETUP_CHOICES).map(([id,choice])=>choice.label+': '+
+      (!choices.includes(id)?(id==='attribution'&&scope.attribution.preference==='unknown'?'unverified':'unchanged'):
+        selected.includes(id)?'enable':'do not enable')+'. '+choice.detail);
+    const confirmed=await vscode.window.showWarningMessage(title,{modal:true,detail:
+      [root,...lines,'Change later: forge usage --attribution disable or Toggle Copilot Usage Status Bar.'].join('\n\n')},'Run Setup');
+    return confirmed==='Run Setup'?{scope,choices,selected}:null;
+  }
+  async function applyUsageSetup(folder,plan) {
+    const {scope,choices,selected}=plan;
+    async function verify() {
+      const live=await setupUsageScope(folder);
+      if(!live||live.key!==scope.key||live.repo!==scope.repo||live.helper!==scope.helper)
+        throw Error('Usage Setup scope changed');
+      return live;
+    }
+    let attribution,bar,unverified=false;
+    try {
+      const live=await verify();
+      const {preference,status}=live.attribution;
+      if(preference==='unknown'||(preference==='enabled'&&status!=='enabled'))
+        throw Error('Issue attribution state unavailable');
+      if(preference==='enabled') {
+        attribution='already on; unchanged. Installed hooks do not prove execution';
+      } else if(preference==='disabled'||context.globalState.get(attributionOptOut(live))===true) {
+        attribution='off; saved choice preserved';
+      } else if(!choices.includes('attribution')) {
+        attribution='not enabled; no selection confirmed';
+      } else if(!selected.includes('attribution')) {
+        await context.globalState.update(attributionOptOut(live),true);
+        attribution='not enabled; choice saved';
+      } else {
+        const result=await python(live.root,live.helper,['usage','--attribution-setup-enable',live.repo,'--json'],5000);
+        const applied=result.ok&&JSON.parse(result.value);
+        if(applied?.repository!==live.repo) throw Error('Issue attribution response unverified');
+        if(applied.status==='disabled'&&applied.preference==='disabled') {
+          attribution='off; saved choice preserved';
+        } else if(applied.status==='enabled'&&applied.hook==='ready'&&applied.nativeAcceptance==='required') {
+          attribution='hooks installed; native execution unverified';
+          unverified=true;
+        } else if(applied.status==='enabled'&&applied.hook==='ready'&&applied.preference==='enabled') {
+          attribution='already on; unchanged. Installed hooks do not prove execution';
+        } else throw Error('Issue attribution result unverified');
+      }
+    } catch {
+      unverified=true;
+      attribution='blocked or unverified; check forge usage --attribution status before retrying';
+    }
+    try {
+      const live=await verify();
+      bar=choices.includes('bar')?await usageStatus.fromSetup(live,selected.includes('bar')):'unchanged';
+    } catch {
+      unverified=true;
+      bar='blocked or unverified; check Toggle Copilot Usage Status Bar';
+    }
+    const outcomes=['Issue cost attribution: '+attribution+'.','Copilot usage status bar: '+bar+'.'];
+    for(const line of outcomes)channel.appendLine(line);
+    channel.show(true);
+    if(unverified)await refuse(outcomes.join(' '));
+    else await notify(outcomes.join(' '));
+  }
   async function usageFlags(folder) {
     ensureSelected(folder);
     const root=folder.uri.fsPath, helper=usageHelper(root);
@@ -2783,6 +3109,110 @@ function activateConsole(context, vscode, deps) {
     for(const line of report.split(/\r?\n/)) channel.appendLine(line);
     channel.show(true);
   }
+
+  async function issueUsage(folder) {
+    const root=folder.uri.fsPath,helper=usageHelper(root);
+    const verify=async()=>{
+      ensureSelected(folder);
+      await rootGit(root,command);
+      const origin=await command('git',['remote','get-url','origin'],root,3000);
+      const repo=origin.ok&&repositoryFromOrigin(origin.value)?.toLowerCase();
+      ensureSelected(folder);
+      if(!repo||!safeFile(root,helper))throw Error('Verified local Forge GitHub workspace required');
+      return repo;
+    };
+    const repo=await verify();
+    const read=async(issue=null)=>{
+      if(await verify()!==repo)throw Error('Workspace repository changed');
+      const args=['usage','--attribution-report','--json'];
+      if(issue!==null)args.push('--issue',String(issue));
+      const result=await python(root,helper,args,60000);
+      if(!result.ok)throw Error('Issue attribution unavailable; check forge usage --attribution status');
+      if(await verify()!==repo)throw Error('Workspace repository changed');
+      return parseIssueUsage(result.value,repo,issue);
+    };
+    const report=await read();
+    if(report.status==='disabled'){
+      await notify('Issue attribution is disabled for this workspace. Enable explicitly with forge usage --attribution enable.');
+      return;
+    }
+    const items=[{label:'$(search) Enter an Issue number…',manual:true}];
+    // A verified local receipt is evidence of the delivery subject, not of an
+    // active Copilot chat. No branch-name/spec filename fallback.
+    let receipt;
+    try {receipt=await localDeliveryReceipt(root,command);}
+    catch {channel.appendLine('Current delivery shortcut unavailable; select or enter an Issue number.');}
+    const current=receipt&&receipt.repo.toLowerCase()===repo&&workItemFromBranch(receipt.branch)===receipt.subject&&
+      /^[1-9]\d{0,9}$/.test(receipt.subject)?Number(receipt.subject):null;
+    if(issueUsageNumber(current))items.push({label:'$(target) Issue #'+current+' — cost so far',
+      description:'Verified current delivery subject',issue:current});
+    for(const row of report.issues)if(row.issue!==null&&row.issue!==current)items.push({
+      label:'Issue #'+row.issue,description:usageSubtotal(row),detail:row.sessions+' associated sessions',issue:row.issue});
+    if(await verify()!==repo)throw Error('Workspace repository changed');
+    const selected=await vscode.window.showQuickPick(items,{placeHolder:
+      repo+' — '+(report.issuesTruncated?'bounded retained list; enter any Issue number':'select an Issue or enter its number')});
+    if(!selected)return;
+    let issue=selected.issue;
+    if(selected.manual){
+      const input=await vscode.window.showInputBox({prompt:'Issue number in '+repo,
+        validateInput:value=>/^[1-9]\d{0,9}$/.test(value)&&issueUsageNumber(Number(value))?undefined:'Enter a positive Issue number'});
+      if(input===undefined)return;
+      if(!/^[1-9]\d{0,9}$/.test(input)||!issueUsageNumber(Number(input))) throw Error('Invalid Issue number');
+      issue=Number(input);
+    }
+    if(!issueUsageNumber(issue))throw Error('Invalid Issue number');
+    const detail=await read(issue);
+    if(detail.status==='disabled'){await notify('Issue attribution is now disabled');return;}
+    if(await verify()!==repo)throw Error('Workspace repository changed');
+    for(const line of issueUsageDetail(detail))channel.appendLine(line);
+    channel.show(true);
+    const body=issueUsageComment(detail);
+    if(body) void offerIssueUsagePublish(folder,repo,issue,body,read,verify).catch(error=>
+      refuse(error instanceof Error&&!error.code?error.message:'Issue summary publication unavailable; inspect the Issue before retrying'));
+  }
+
+  async function offerIssueUsagePublish(folder,repo,issue,body,read,verify) {
+    const action='Publish Issue Cost Summary';
+    if(await vscode.window.showInformationMessage('Project Forge: Issue cost detail is in Output.',action)!==action) return;
+    const root=folder.uri.fsPath;
+    const verifyOrigin=async()=>{
+      const origin=await command('git',['config','--get-all','remote.origin.url'],root,3000);
+      if(!origin.ok||repositoryFromOrigin(origin.value)?.toLowerCase()!==repo||await verify()!==repo)
+        throw Error('Workspace repository changed; nothing was written');
+    };
+    await verifyOrigin();
+    const target=await issueUsageTarget(root,command,repo,issue);
+    if(target.comment?.body===body) {
+      await notify('The managed Issue cost summary is already up to date.');
+      return;
+    }
+    const verb=target.comment?'Update':'Create';
+    const confirmation=`${verb} GitHub Comment`;
+    const preview=target.comment?`${target.url}#issuecomment-${target.comment.id}`:target.url;
+    if(await vscode.window.showWarningMessage(`${confirmation} for ${repo}#${issue}?`,{
+      modal:true,detail:`${preview}\nAuthenticated owner: ${target.ownerLogin}\nVisible to everyone with access to this private Issue.\n\n${body}`,
+    },confirmation)!==confirmation) return;
+    await withIssueUsagePublishGuard(target,async()=>{
+      if(issueUsageComment(await read(issue))!==body)
+        throw Error('Observed Issue data changed; reopen the report before publishing');
+      await verifyOrigin();
+      const current=await issueUsageTarget(root,command,repo,issue);
+      if(JSON.stringify(current)!==JSON.stringify(target))
+        throw Error('GitHub Issue, owner or managed comment changed; nothing was written');
+      await verifyOrigin();
+      const endpoint=current.comment?`repos/${repo}/issues/comments/${current.comment.id}`:current.endpoint+'/comments';
+      const saved=await issueUsageGitHub(root,command,current.comment?'PATCH':'POST',endpoint,
+        ['--input','-'],JSON.stringify({body}));
+      if(!verifiedIssueUsageComment(saved,current.ownerId,current.apiUrl,current.url)||
+         (current.comment&&saved.id!==current.comment.id)||saved.body!==body)
+        throw Error('Comment write could not be verified; inspect the Issue before trying again');
+      ensureSelected(folder);
+      channel.appendLine('Verified managed Issue cost comment: '+saved.html_url);
+      channel.show(true);
+      await notify('Managed Issue cost summary '+(current.comment?'updated.':'published.'));
+    });
+  }
+
   async function updateForge(folder,requestedVersion) {
     const root=folder.uri.fsPath;
     if(isSource(root)) {
@@ -2879,17 +3309,20 @@ function activateConsole(context, vscode, deps) {
       } else if (taskActions.has(action)) {
         const task = await chooseTask(folder,action);
         if (!task) return;
-        if (action==='setup' && await vscode.window.showWarningMessage('Run '+task.name+' in '+folder.name+'? Use only the declared setup operation and applicable managed Console refresh; optional reporting remains a separate choice.',{modal:true},'Run Setup')!=='Run Setup') return;
+        const setup=action==='setup'?await confirmSetup(folder,task):null;
+        if(action==='setup'&&!setup)return;
         const code = await executeTask(folder,task);
         if (code===0) {
           await notify(task.name+' completed');
           if(action==='setup') {
+            if(setup.scope)await applyUsageSetup(folder,setup);
             await localReadiness(folder,true);
             await initializeBacklog(folder);
             await configureGlobalRouting(folder);
           }
         }
-        else await refuse(task.name+(code===undefined?' ended; exit unknown or cancelled':' failed (exit '+code+')')+'; inspect the task terminal.');
+        else await refuse(task.name+(code===undefined?' ended; exit unknown or cancelled':' failed (exit '+code+')')+
+          '; inspect the task terminal.'+(setup?.scope?' Neither usage choice was applied.':''));
       } else if (action==='debug') {
         const configs = launchConfigs(folder);
         if (!configs.length) throw Error('No declared debugger configuration');
@@ -2908,6 +3341,8 @@ function activateConsole(context, vscode, deps) {
         await openDocs(folder,action==='learning');
       } else if(action==='usageFlags') {
         await usageFlags(folder);
+      } else if(action==='issueUsage') {
+        await issueUsage(folder);
       } else if(action==='toggleUsageStatus') {
         if(!usageStatus)throw Error('Copilot usage status unavailable');
         const enabled=await usageStatus.toggle();
@@ -2937,16 +3372,7 @@ function activateConsole(context, vscode, deps) {
           ensureSelected(folder);
           if (identity.error) throw Error('Verified GitHub origin required');
           const issuesUrl='https://github.com/'+identity.repo+'/issues';
-          if(source.source==='hybrid') {
-            const selected=await vscode.window.showQuickPick([
-              {label:'Project Forge Work Items',target:'workItems'},
-              {label:'GitHub Issues',description:issuesUrl,target:'github'},
-            ],{placeHolder:'Open local and linked work-item evidence'});
-            if(selected?.target==='workItems') await vscode.commands.executeCommand('projectForge.workItems.focus');
-            else if(selected?.target==='github') await vscode.env.openExternal(vscode.Uri.parse(issuesUrl));
-          } else await vscode.env.openExternal(vscode.Uri.parse(issuesUrl));
-        } else if (source.source==='local-docs') {
-          await vscode.commands.executeCommand('projectForge.workItems.focus');
+          await vscode.env.openExternal(vscode.Uri.parse(issuesUrl));
         } else throw Error('Use the configured work-item tracker directly; this console does not change authority');
       }
     } catch(error) {
@@ -2968,8 +3394,6 @@ function activateConsole(context, vscode, deps) {
         await updateReceiptWatchers(roots);
         const hidden=hiddenGroups(context.globalState?.get(GROUP_STATE));
         const shortcuts=[];
-        if(roots.some(folder=>safeFile(folder.uri.fsPath,'WORKFLOW.md')))
-          shortcuts.push({action:['workflowCheatSheet','Workflow Cheat Sheet','book'],available:true});
         for(const folder of roots) for(const blockerPath of workspaceBlockers(folder.uri.fsPath)) {
           const name=path.posix.basename(blockerPath);
           const slug=blockerName.exec(name)[1].toLowerCase();
@@ -3076,7 +3500,7 @@ function activateConsole(context, vscode, deps) {
         if(id==='toggleUsageStatus')return Boolean(usageStatus&&single&&(vscode.workspace.workspaceFolders||[]).length===1&&safeFile(single.uri.fsPath,usageHelper(single.uri.fsPath)));
         if(!single) return true;
         const root=single.uri.fsPath;
-        if(id==='usageFlags') return Boolean(safeFile(root,usageHelper(root)));
+        if(id==='usageFlags'||id==='issueUsage') return Boolean(safeFile(root,usageHelper(root)));
         if(id==='docs'||id==='learning') return documentationChoices(root,id==='learning').length>0;
         if(id==='update') return isSource(root)||installedVersion(root)!=='Installed package unknown';
         if(id==='debug') return configs.length>0;
@@ -3169,5 +3593,5 @@ module.exports={
   repositoryFromOrigin,validDeliveryReceipt,localDeliveryReceipt,localReviewState,
   workspaceSpecs,rolloutConfirmation,releaseGateUrl,isSourceOrigin,
   resolveCopilotCommand,createEventParser,computeDeliverySteps,
-  sanitizeDeliveryViewReport,openDeliveryCockpit,activateUsageStatusBar,parseUsageSummary,usageStatusPresentation,
+  sanitizeDeliveryViewReport,openDeliveryCockpit,activateUsageStatusBar,parseUsageSummary,usageStatusPresentation,parseIssueUsage,issueUsageDetail,
 };
