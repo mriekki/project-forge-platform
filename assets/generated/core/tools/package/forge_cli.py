@@ -11531,7 +11531,14 @@ def build_parser() -> argparse.ArgumentParser:
     setup_parser.add_argument("--root", type=Path, default=Path.cwd())
 
     usage_parser = commands.add_parser("usage")
-    usage_parser.add_argument("--days", type=int, default=30)
+    usage_parser.add_argument("--days", type=int)
+    attribution_mode = usage_parser.add_mutually_exclusive_group()
+    attribution_mode.add_argument("--attribution", choices=("enable", "disable", "status"))
+    attribution_mode.add_argument("--attribution-report", action="store_true")
+    attribution_mode.add_argument("--attribution-setup-status", action="store_true", help=argparse.SUPPRESS)
+    attribution_mode.add_argument("--attribution-setup-enable", metavar="REPOSITORY", help=argparse.SUPPRESS)
+    usage_parser.add_argument("--issue", type=int)
+    usage_parser.add_argument("--workstation", action="store_true")
     usage_parser.add_argument("--all-workspaces", action="store_true")
     usage_parser.add_argument("--db", type=Path)
     usage_parser.add_argument("--json", action="store_true")
@@ -11935,17 +11942,22 @@ def main(argv: list[str] | None = None) -> int:
                       + ", ".join(item["name"] + "=" + item["status"] for item in entries))
             return 2 if result["status"] == "FAILED" else 0
         if args.command == "usage":
+            module = _session_store_module(root)
+            attribution_result = module.attribution_cli(root, args)
+            if attribution_result is not None:
+                return attribution_result
+            args.days = 30 if args.days is None else args.days
             if args.summary:
                 if not args.json or args.all_workspaces or args.days != 30:
                     fail("Usage summary requires --json and exact workspace scope")
-                print(json.dumps(_session_store_module(root).today_summary(root, db_path=args.db), sort_keys=True))
+                print(json.dumps(module.today_summary(root, db_path=args.db), sort_keys=True))
                 return 0
-            report = _session_store_module(root).analyze_session_store(
+            report = module.analyze_session_store(
                 root, load_registry(root), db_path=args.db, days=args.days,
                 all_workspaces=args.all_workspaces,
             )
             print(json.dumps(report, sort_keys=True) if args.json
-                  else _session_store_module(root).format_usage_report(report))
+                  else module.format_usage_report(report))
             return 0
         if args.command == "preflight":
             result = preflight(root, args.id, args.spec)

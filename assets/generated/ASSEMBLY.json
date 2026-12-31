@@ -1,10 +1,10 @@
 {
   "schemaVersion": 2,
   "package": "@mriekki/project-forge",
-  "version": "4.54.0",
+  "version": "4.55.0",
   "components": {
     "core": {
-      "revision": "8b5de3ff8b3a2e2d9174bcfb036ccf577f455d1e",
+      "revision": "9f7255ed3d2fac3c8bd75774382dc8867c2cee08",
       "distribution": "greenfield-workspace",
       "files": [
         {
@@ -50,7 +50,7 @@
         {
           "source": "core/skills/setup/SKILL.md",
           "destination": ".github/skills/setup/SKILL.md",
-          "sha256": "729cfaa9a0f965950284d1748aba85083aa4acafec5f8c3393b7a35d9d73bdef"
+          "sha256": "876a0ff6ead8aa17aa4b697f731710c759620d75c1ab32116d31b0afc991ddfe"
         },
         {
           "source": "core/skills/progress/SKILL.md",
@@ -200,17 +200,17 @@
         {
           "source": "tools/vscode_work_item_status/extension/package.json",
           "destination": "tools/project-forge-vscode/work-item-status/extension/package.json",
-          "sha256": "71ad90aa63c0d21aa9bee657f10a29662a0aa0492609f890416bba6843e0e3b0"
+          "sha256": "cae8501a6e73e209555651d1dabba86aff3114f5a14faff702f84cc1ef252d80"
         },
         {
           "source": "tools/vscode_work_item_status/extension/extension.js",
           "destination": "tools/project-forge-vscode/work-item-status/extension/extension.js",
-          "sha256": "b9fd3512c3f1f6cd387cb78a63dee669efeb109f9e1f9b5dde50a740b89d21bf"
+          "sha256": "483e499985d744323def4f58463ea202a40f9e3c02799cd99f724138b05f8822"
         },
         {
           "source": "tools/vscode_work_item_status/extension/console.js",
           "destination": "tools/project-forge-vscode/work-item-status/extension/console.js",
-          "sha256": "0e31b9d69e67ce766d21ccbfcee9f82b7347ab3c3aae4ccefbda37dbb1ce888d"
+          "sha256": "3af9d41058d157d8e8d75987b8d3c72c67e0a1c7f356159464c88a078776ab45"
         },
         {
           "source": "tools/vscode_work_item_status/extension/console.svg",
@@ -220,7 +220,7 @@
         {
           "source": "tools/vscode_work_item_status/extension/README.md",
           "destination": "tools/project-forge-vscode/work-item-status/extension/README.md",
-          "sha256": "5c1290abe4c23925a15195a07e0000bffb403ec84c7e3cc6218c82dc67b4f3bd"
+          "sha256": "13c12b64f01b307a18677efe014a5086c0ddd57549b57c76bcb8669164538245"
         },
         {
           "source": "tools/package/check_baseline.py",
@@ -275,7 +275,7 @@
         {
           "source": "core/skills/setup/SKILL.md",
           "destination": ".agents/skills/setup/SKILL.md",
-          "sha256": "729cfaa9a0f965950284d1748aba85083aa4acafec5f8c3393b7a35d9d73bdef"
+          "sha256": "876a0ff6ead8aa17aa4b697f731710c759620d75c1ab32116d31b0afc991ddfe"
         },
         {
           "source": "core/codex/explicit-only.openai.yaml",
@@ -420,12 +420,12 @@
         {
           "source": "tools/copilot_usage/session_store.py",
           "destination": "tools/project-forge-copilot-usage/session_store.py",
-          "sha256": "b20fe3a0bfca6c0b3adc6d0f403725771a8ed15416c7091435dd03d01b3dbc6f"
+          "sha256": "f17e9b74cc25b2a3e5cbb77e71cc0657a6c0bd583ec9ede030eeb67e5f31831d"
         },
         {
           "source": "tools/copilot_usage/README.md",
           "destination": "tools/project-forge-copilot-usage/README.md",
-          "sha256": "4019684d198e70d40967d45e2915d2712f40cec520391687bc40aced98cf3c28"
+          "sha256": "556046f180d3a3c190ad97fb03c591d4369b3e062f578014e943aea02a98e516"
         },
         {
           "source": "tools/package/ci_observe.py",
@@ -480,7 +480,7 @@
         {
           "source": "tools/package/forge_cli.py",
           "destination": "tools/project-forge-core/forge_cli.py",
-          "sha256": "15b1704378b3de6c1bddc298a024378f9a3868663b60c088ff623e7e4e91050e"
+          "sha256": "8f12aed9b413c9911a84f5e551e52fe4ce12471187f8557e54d3a72a670f576d"
         },
         {
           "source": "core/skills/manage-backlog/SKILL.md",

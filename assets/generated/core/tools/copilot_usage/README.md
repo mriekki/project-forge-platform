@@ -326,3 +326,67 @@ Over-limit input is refused, not truncated. Ordinary reporting limits are
 unchanged. Native metadata/capture behavior requires installed-host
 acceptance. If a dimension is unavailable, use native diagnostics rather than
 enabling additional content capture.
+
+## Optional cross-session Issue cost attribution (Stage 3, Slice A)
+
+This is separate from both the read-only status bar and the legacy Agent Host
+export reporter. It stays off until explicitly enabled. Developer Console
+Setup offers independent choices for attribution and the status bar in a
+verified, trusted, personal Remote-WSL workspace. First-time users see both
+preselected; legacy users without a saved choice can leave them unchecked.
+Setup preserves saved opt-outs and never disables an already-enabled feature.
+You can also explicitly opt in using Source's
+`python3 -B tools/dev/forge.py usage --attribution enable` or a consumer's
+`python3 -B tools/project-forge-core/forge_cli.py usage --attribution enable`.
+Use the same CLI prefix for:
+
+- `usage --attribution status`: inspect readiness without creating data.
+- `usage --attribution-report --issue 487`: observed cumulative Issue cost.
+- `usage --attribution-report`: current repository, including opted-in worktrees.
+- `usage --attribution-report --workstation`: explicit aggregate of enrolled workspaces.
+- `usage --attribution disable`: record the exact workspace opt-out first, then remove only the owned hook. Use explicit `enable` to reverse this choice.
+
+Add `--json` for structured output. The local ignored hook configuration uses
+the SessionStart and UserPromptSubmit form proven on the selected WSL host.
+Confirm the actual installed hook execution before relying on the report.
+Neither generation nor updates activate attribution. Do not enroll employer or
+unrelated workspaces or change editor trust settings.
+
+Use a new session with an explicit first prompt such as `/plan-work-item 487`,
+`/implement-work-item 487`, `/review-work-item 487`, or `work on issue 487`.
+The recognized commands also include analyze-work-item, unblock and deliver
+with explicit numeric Issue selectors, and a matching owner/repository#number.
+An explicit conflicting Issue or malformed work-item selector leaves the session
+unattributed. Free-form prose is not interpreted as Issue identity: use a fresh
+chat when changing Issues. If the native creation time and prior-usage check
+cannot corroborate a witnessed new session, attribution stays unknown. A
+matching known binding may resume; phase switches are mixed when turn linkage
+is not proven. Hook absence, dropped events, unsupported providers and opaque
+free-form switches limit coverage. No raw prompt, response or session ID is
+stored, injected or logged.
+
+The private local store is
+`~/.project-forge/usage-attribution/attribution.sqlite3` (one per effective
+WSL user/host). Do not share or place it inside Git. It does not write to the
+native Copilot database. Usage rows are deduplicated by locally keyed identities,
+only for exact opted-in roots; native repository conflicts are withheld.
+Reconciliation advances in bounded pages and cyclically rechecks older pages
+within the active enrollment window. Repeat on-demand reports when pending.
+There is no background collector and no backfill before opt-in. Retention is
+180 days, capped at 1,000,000 usage-event records; expired evidence is pruned
+during successful reconciliation. Large histories can take several seconds to
+report. If capacity or a reconciliation budget is reached, unexpired evidence
+is preserved and the report is incomplete. If the retained summary itself
+times out, it is unavailable, not zero. Do not assume the retained native
+data covers all provider calls.
+
+Reports use observed nano-AIU / 100 billion as a USD-equivalent and input +
+output as observed tokens, not actual charges or total engineering cost.
+Unknown cost/counters are not zero; cache is not extra tokens. Session detail
+uses local pseudonyms and model/phase/Issue breakdowns are bounded; totals
+include the complete selected retained observation set. A repository report
+combines currently enrolled roots of that repository. Workstation reports
+combine already persisted data from enrolled roots; only the invoking root is
+refreshed, and other roots may be stale. Disabled workspaces retain private
+history within retention but are excluded while disabled. No GitHub, network,
+or AI calls are used. Actual GitHub Issue open/closed status is not inferred.
