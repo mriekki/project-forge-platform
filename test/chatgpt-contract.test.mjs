@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { copyFile, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { test } from 'node:test';
 import path from 'node:path';
@@ -9,6 +9,8 @@ import { fileURLToPath } from 'node:url';
 import { loadReleaseReceipt } from '../scripts/release-receipt.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const promotionCheck = process.argv[2] === '--check-promotion';
+const generationTest = 'generation aligns the published package with the accepted Bootstrap revision';
 const predecessorUpper = ['P', 'OC'].join('');
 const predecessorLower = predecessorUpper.toLowerCase();
 const requiredDocuments = [
@@ -46,7 +48,15 @@ function canonicalGitBlob(relative) {
 }
 
 async function descriptor() {
-  return JSON.parse(await text('chatgpt/current.json'));
+  const value = JSON.parse(await text('chatgpt/current.json'));
+  if (promotionCheck) {
+    assert.equal(process.argv.length, 4, 'expected one candidate version');
+    const target = process.argv[3];
+    const pkg = JSON.parse(await text('package.json'));
+    assert.equal(target, pkg.version, 'candidate version must match the checked-out mirror');
+    value.generation.packageVersion = target;
+  }
+  return value;
 }
 
 function contractPath(value, name) {
@@ -80,6 +90,19 @@ async function verifyGenerationReceipts(generation, mirrorVersion, repositoryRoo
     (mirror[0] === published[0] && mirror[1] > published[1]) ||
     (mirror[0] === published[0] && mirror[1] === published[1] && mirror[2] >= published[2]),
     'candidate package must not be older than the last verified published receipt');
+}
+
+function assertGenerationDescriptor(value) {
+  semver(value.generation.packageVersion);
+  assert.equal(value.generation.manifestFilename, 'PROJECT_BOOTSTRAP.json');
+  assert.equal(value.generation.bootstrap.revision, '40999197ec4e9cbf5b550d4045014bb4aea9cd85');
+  assert.equal(value.generation.bootstrap.protocolVersion, 12);
+  assert.equal(value.generation.bootstrap.catalogVersion, 13);
+  assert.equal(value.generation.bootstrap.portableRequirements.bootstrapRevision, value.generation.bootstrap.revision);
+  assert.equal(value.generation.package, '@mriekki/project-forge');
+  assert.equal(value.generation.profile, 'greenfield-project');
+  assert.equal(value.generation.bootstrapProtocolVersion, 12);
+  assert.equal(value.bootstrapUrl, 'https://raw.githubusercontent.com/mriekki/project-forge-platform/main/chatgpt/current.json');
 }
 
 test('public ChatGPT descriptor resolves immutable Project Forge contract v22', async () => {
@@ -148,44 +171,75 @@ test('descriptor keeps private foundational source topology out of the active pu
   assert.equal(value.adoption.kit.protocolVersion, 1);
 });
 
-test('generation aligns the published package with the accepted Bootstrap revision', async () => {
+test(generationTest, async (t) => {
   const value = await descriptor();
-  assert.equal(value.generation.manifestFilename, 'PROJECT_BOOTSTRAP.json');
-  assert.equal(value.generation.bootstrap.revision, '40999197ec4e9cbf5b550d4045014bb4aea9cd85');
-  assert.equal(value.generation.bootstrap.protocolVersion, 12);
-  assert.equal(value.generation.bootstrap.catalogVersion, 13);
-  assert.equal(value.generation.bootstrap.portableRequirements.bootstrapRevision, value.generation.bootstrap.revision);
-  assert.equal(value.generation.package, '@mriekki/project-forge');
-  const pkg = JSON.parse(await text('package.json'));
-  await verifyGenerationReceipts(value.generation, pkg.version);
-  assert.equal(value.generation.profile, 'greenfield-project');
-  assert.equal(value.generation.bootstrapProtocolVersion, 12);
-  assert.equal(value.bootstrapUrl, 'https://raw.githubusercontent.com/mriekki/project-forge-platform/main/chatgpt/current.json');
+  assertGenerationDescriptor(value);
+  if (promotionCheck) t.diagnostic(`Checked stable descriptor promotion to ${value.generation.packageVersion}`);
 });
 
-test('a verified newer native receipt can land while stable keeps its prior selection', async (t) => {
+test('prepublication runs the normal generation test against the projected version', async (t) => {
+  const fixture = await mkdtemp(path.join(tmpdir(), 'pf-contract-promotion-'));
+  t.after(() => rm(fixture, { recursive: true }));
+  for (const dir of ['chatgpt', 'scripts', 'test']) await mkdir(path.join(fixture, dir));
+  for (const relative of ['chatgpt/current.json', 'scripts/release-receipt.mjs', 'scripts/native-source-receipt.mjs']) {
+    await copyFile(path.join(root, relative), path.join(fixture, relative));
+  }
+  const stable = JSON.parse(await text('chatgpt/current.json')).generation.packageVersion;
+  const [major, minor, patch] = semver(stable);
+  const target = `${major}.${minor}.${patch + 1}`;
+  await writeFile(path.join(fixture, 'package.json'), JSON.stringify({ version: target }));
+  const script = fileURLToPath(import.meta.url);
+  const fixtureScript = path.join(fixture, 'test', path.basename(script));
+  const source = await readFile(script, 'utf8');
+  const env = { ...process.env };
+  delete env.NODE_TEST_CONTEXT;
+  const run = () => spawnSync(process.execPath, [
+    '--test-reporter=tap', `--test-name-pattern=^${generationTest}$`, fixtureScript, '--check-promotion', target,
+  ], { cwd: fixture, env, encoding: 'utf8' });
+  await writeFile(fixtureScript, source);
+  const passing = run();
+  assert.equal(passing.status, 0, passing.stdout || passing.stderr);
+  assert.ok(passing.stdout.includes(`# Checked stable descriptor promotion to ${target}\n`), passing.stdout);
+
+  const generationAssertion = '  assertGenerationDescriptor(value);';
+  assert.notEqual(source.indexOf(generationAssertion), -1);
+  await writeFile(fixtureScript, source.replace(generationAssertion,
+    `  assert.equal((await descriptor()).generation.packageVersion, ${JSON.stringify(stable)});\n${generationAssertion}`));
+  const pinned = run();
+  assert.equal(pinned.status, 1, pinned.stdout || pinned.stderr);
+  assert.match(pinned.stdout, /ERR_ASSERTION/);
+  assert.ok(pinned.stdout.includes(target));
+});
+
+test('stable generation selects a published receipt with an intact chain', async () => {
+  const value = await descriptor();
+  const pkg = JSON.parse(await text('package.json'));
+  await verifyGenerationReceipts(value.generation, pkg.version);
+});
+
+test('stable can lag or select a newer receipt, but cannot select missing or invalid receipts', async (t) => {
   const fixture = await mkdtemp(path.join(tmpdir(), 'pf-contract-receipt-'));
   t.after(() => rm(fixture, { recursive: true }));
   const receipts = path.join(fixture, 'release', 'receipts');
   await mkdir(receipts, { recursive: true });
   const stable = '4.36.7';
-  const successor = '4.37.0';
-  const predecessorBytes = await text(`release/receipts/${stable}.json`);
-  const newer = JSON.parse(predecessorBytes);
-  await writeFile(path.join(receipts, `${newer.source.previousVersion}.json`),
-    await text(`release/receipts/${newer.source.previousVersion}.json`));
-  await writeFile(path.join(receipts, `${stable}.json`), predecessorBytes);
-  newer.package.version = successor;
-  newer.source.previousVersion = stable;
-  newer.source.previousReceiptSha256 = createHash('sha256').update(predecessorBytes).digest('hex');
-  await writeFile(path.join(receipts, `${successor}.json`), JSON.stringify(newer));
+  const successor = '4.37.3';
+  for (const version of [stable, successor]) {
+    const bytes = await text(`release/receipts/${version}.json`);
+    const previous = JSON.parse(bytes).source.previousVersion;
+    await writeFile(path.join(receipts, `${version}.json`), bytes);
+    await writeFile(path.join(receipts, `${previous}.json`), await text(`release/receipts/${previous}.json`));
+  }
 
-  const generation = { package: newer.package.name, packageVersion: stable };
+  const generation = { package: '@mriekki/project-forge', packageVersion: stable };
+  const promoted = { ...generation, packageVersion: successor };
   await verifyGenerationReceipts(generation, successor, fixture);
-  assert.equal((await loadReleaseReceipt(successor, fixture)).source.previousVersion, stable);
+  await verifyGenerationReceipts(promoted, successor, fixture);
   await assert.rejects(verifyGenerationReceipts(generation, stable, fixture), /candidate package must not be older/);
-  await assert.rejects(verifyGenerationReceipts({ ...generation, packageVersion: '4.37.1' }, successor, fixture),
+  await assert.rejects(verifyGenerationReceipts({ ...generation, packageVersion: '4.37.4' }, successor, fixture),
     /Missing durable release receipt/);
+  await writeFile(path.join(receipts, `${successor}.json`), '{');
+  await assert.rejects(verifyGenerationReceipts(promoted, successor, fixture), /Unable to read durable release receipt/);
 });
 
 async function verifyOptionalGenerationAvailability(value) {
