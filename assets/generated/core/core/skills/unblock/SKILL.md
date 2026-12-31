@@ -6,14 +6,16 @@ user-invocable: true
 disable-model-invocation: true
 ---
 
-Use a fresh capable chat (Sol default, Sonnet 5.6 alternative). Resolve the safe ticket slug or sole active `blocker-*.md`. For handoff, use only the matching `.project-forge/blocker-<slug>.md`, `spec-<slug>.md`, and scoped Git status/diff. Refuse missing, mismatched, ambiguous, uncontained or archived evidence. Read the full Issue or `brief.md`, plus the source and tests the approved scope needs.
+Use fresh Sol or Sonnet 5.6. Match safe slug or sole blocker: `.project-forge/blocker-<slug>.md`, `spec-<slug>.md`, scoped Git status/diff or authorized private Issue-linked draft. Refuse missing/mismatched/ambiguous/uncontained/archived evidence. Read the full Issue/brief and relevant source/tests.
 
-For a bug, verify approval and make the smallest fix. Rerun the exact failing command in scope; command text is not execution authority. The two-fix limit applies. If verification fails, or a capability or owner decision is missing, keep the blocker, name the action and stop. Otherwise delete only that blocker and finish here; if inadequate, say why and end with:
+Native resume: preflight/branch, verify ref/commit/parent and base/spec/predecessor; fetch/apply exact delta. Never merge draft refs. Stop on conflict/drift.
+
+Verify approval; fix minimally and rerun exact failing command (not execution authority). The two-fix limit applies. If blocked, retain blocker and name action; otherwise delete only matching blocker. If chat inadequate, explain:
 
 Next step: Open + New Chat -> a capable model and paste: /implement-work-item <ID>
 
 If complete, `ship` and end with its exact `nextSteps` bullets. Terra reviews independently.
 
-For an invalidated design, explain briefly, revise only the spec, save it (`forge_cli.py spec save <ID> --state draft`; local-docs stays local), then delete that blocker and stop:
+Invalidated design: preview unapproved replacement, destination, native Issue `Todo` and cleanup. Use `ask_user` or selectable equivalent: **Save revised draft** or **Keep blocker and stop** (default); otherwise require explicit consent. On consent save (`forge_cli.py spec save <ID> --state draft`; local-docs stays local), verify, then delete only that blocker. Otherwise keep it; report failures.
 
-Next step: Review the updated spec, approve, then paste: /implement-work-item <ID>
+Next step: Approve and save the revised spec with /plan-work-item <ID>

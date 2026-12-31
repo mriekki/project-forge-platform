@@ -3393,16 +3393,7 @@ function activateConsole(context, vscode, deps) {
       if (!node) {
         await updateReceiptWatchers(roots);
         const hidden=hiddenGroups(context.globalState?.get(GROUP_STATE));
-        const shortcuts=[];
-        for(const folder of roots) for(const blockerPath of workspaceBlockers(folder.uri.fsPath)) {
-          const name=path.posix.basename(blockerPath);
-          const slug=blockerName.exec(name)[1].toLowerCase();
-          shortcuts.push({group:'Blocker ('+workItemLabel(slug)+' · '+name+')',
-            description:roots.length>1?folder.name:undefined,blockerRoot:folder.uri.fsPath,blockerPath,slug});
-        }
-        for(const folder of roots) for(const specPath of workspaceSpecs(folder.uri.fsPath))
-          shortcuts.push({group:'Spec Ready ('+specPath+')',description:roots.length>1?folder.name:undefined,
-            specRoot:folder.uri.fsPath,specPath});
+        const deliveryShortcuts=[];
         const receiptRows=[];
         for(const folder of roots) {
           try {
@@ -3423,7 +3414,7 @@ function activateConsole(context, vscode, deps) {
           const review=localReviewState(folder.uri.fsPath,receipt);
           const needsReview=receipt.risk==='elevated'&&!review.ready;
           const title=needsReview?'Needs Review':'Ready to Deliver';
-          shortcuts.push({
+          deliveryShortcuts.push({
             group:title+' ('+workItemLabel(receipt.subject)+' · '+receipt.branch+')',
             description:roots.length>1?folder.name:undefined,
             deliveryShortcut:true,deliveryRoot:folder.uri.fsPath,
@@ -3431,16 +3422,18 @@ function activateConsole(context, vscode, deps) {
             needsReview,
           });
         }
-        return [...shortcuts,...GROUPS.filter(g=>!hidden.includes(g.name) &&
+        const groups=GROUPS.filter(g=>!hidden.includes(g.name) &&
           (g.name!=='Testing'||g.actions.some(hasTesting)) &&
           (g.name!=='Deployment'||roots.some(f=>rolloutAvailable(f.uri.fsPath)))).map(g=>({group:g.name,
-          description:g.name==='Project Forge'&&single?installedVersion(single.uri.fsPath)+(stableByRoot.has(single.uri.toString())?' · stable observed '+stableByRoot.get(single.uri.toString()):''):undefined}))];
+          description:g.name==='Project Forge'&&single?installedVersion(single.uri.fsPath)+(stableByRoot.has(single.uri.toString())?' · stable observed '+stableByRoot.get(single.uri.toString()):''):undefined}));
+        if(deliveryShortcuts.length) groups.push({group:'Delivery',deliveryShortcuts});
+        return groups;
       }
-      const copilotAvailable=Boolean(resolveCopilotCommand(deps));
+      if(node.deliveryShortcuts) return node.deliveryShortcuts;
       if(node.deliveryShortcut) {
         const actions=[];
         if(node.needsReview) {
-          if(copilotAvailable) actions.push({
+          if(resolveCopilotCommand(deps)) actions.push({
             action:['runReview','Run Independent Review (Terra)','eye'],
             available:true,arguments:[node.deliveryRoot,node.deliverySubject],
           });
@@ -3452,37 +3445,6 @@ function activateConsole(context, vscode, deps) {
         actions.push({
           action:['deliver','Deliver','git-pull-request'],
           available:true,arguments:[node.deliveryRoot,node.deliverySubject],
-        });
-        return actions;
-      }
-      if(node.blockerRoot) {
-        const actions=[
-          {action:['openReviewArtifact','Open Blocker','file'],available:true,command:'projectForge.openReviewArtifact',
-            arguments:[{path:path.join(node.blockerRoot,node.blockerPath)}]},
-        ];
-        if(copilotAvailable) actions.push({
-          action:['runUnblock','Run Unblock…','terminal'],
-          available:true,arguments:[node.blockerRoot,node.blockerPath],
-        });
-        actions.push({
-          action:['copyUnblock','Copy "/unblock '+node.slug+'" (+ New Chat -> Sol)','clippy'],
-          available:true,arguments:[node.blockerRoot,node.blockerPath],
-        });
-        return actions;
-      }
-      if(node.specRoot) {
-        const specWorkItem=workItemFromSpec(node.specPath);
-        const actions=[
-          {action:['openSpec','Open Spec','file'],available:true,arguments:[node.specRoot,node.specPath]},
-        ];
-        if(copilotAvailable&&specWorkItem) actions.push({
-          action:['runImplement','Run Implementation…','play'],
-          available:true,arguments:[node.specRoot,node.specPath],
-        });
-        actions.push({
-          action:['copyImplementWorkItem','Copy "/implement-work-item'+
-            (specWorkItem?' '+specWorkItem:'')+'"','clippy'],
-          available:true,arguments:[node.specRoot,node.specPath],
         });
         return actions;
       }
@@ -3515,14 +3477,10 @@ function activateConsole(context, vscode, deps) {
     },
     getTreeItem(node) {
       if(node.group) {
-        const item=new vscode.TreeItem(node.group,node.blockerRoot||node.specRoot||node.deliveryShortcut||node.group==='Development'?vscode.TreeItemCollapsibleState.Expanded:vscode.TreeItemCollapsibleState.Collapsed);
-        item.id=node.blockerRoot
-          ?'projectForge.console.blocker.'+node.blockerRoot+'|'+node.blockerPath
-          :node.specRoot
-          ?'projectForge.console.spec.'+node.specRoot+'|'+node.specPath
-          :node.deliveryShortcut
-            ?'projectForge.console.delivery.'+node.deliveryRoot+'|'+node.deliverySubject
-            :'projectForge.console.group.'+node.group;
+        const item=new vscode.TreeItem(node.group,node.deliveryShortcut||node.group==='Development'?vscode.TreeItemCollapsibleState.Expanded:vscode.TreeItemCollapsibleState.Collapsed);
+        item.id=node.deliveryShortcut
+          ?'projectForge.console.delivery.'+node.deliveryRoot+'|'+node.deliverySubject
+          :'projectForge.console.group.'+node.group;
         if(node.description) item.description=node.description;
         return item;
       }

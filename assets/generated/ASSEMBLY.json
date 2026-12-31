@@ -1,10 +1,10 @@
 {
   "schemaVersion": 2,
   "package": "@mriekki/project-forge",
-  "version": "4.55.0",
+  "version": "4.56.0",
   "components": {
     "core": {
-      "revision": "9f7255ed3d2fac3c8bd75774382dc8867c2cee08",
+      "revision": "d409a7b40ec250b2997ccd506b5aec256c9d386b",
       "distribution": "greenfield-workspace",
       "files": [
         {
@@ -210,7 +210,7 @@
         {
           "source": "tools/vscode_work_item_status/extension/console.js",
           "destination": "tools/project-forge-vscode/work-item-status/extension/console.js",
-          "sha256": "3af9d41058d157d8e8d75987b8d3c72c67e0a1c7f356159464c88a078776ab45"
+          "sha256": "cc8e06b0c2b6ec9eb449859d3429f4079f856822e902df81e74d3c7a00512cf3"
         },
         {
           "source": "tools/vscode_work_item_status/extension/console.svg",
@@ -220,7 +220,7 @@
         {
           "source": "tools/vscode_work_item_status/extension/README.md",
           "destination": "tools/project-forge-vscode/work-item-status/extension/README.md",
-          "sha256": "13c12b64f01b307a18677efe014a5086c0ddd57549b57c76bcb8669164538245"
+          "sha256": "f11837714ff40a779701098b25363ba99ca2af42e9415a01e7b61725048af9b8"
         },
         {
           "source": "tools/package/check_baseline.py",
@@ -485,12 +485,12 @@
         {
           "source": "core/skills/manage-backlog/SKILL.md",
           "destination": ".github/skills/manage-backlog/SKILL.md",
-          "sha256": "b57a59c9461535f943d38fd6dd7b9e8cdcc9ccb2e0d8f17776b7d174bb8e5873"
+          "sha256": "1f79fc272220a2f413e58c14cfa371a3d7c0c6bf5b6ada5dc1e69dfd396efd10"
         },
         {
           "source": "core/skills/manage-backlog/SKILL.md",
           "destination": ".agents/skills/manage-backlog/SKILL.md",
-          "sha256": "b57a59c9461535f943d38fd6dd7b9e8cdcc9ccb2e0d8f17776b7d174bb8e5873"
+          "sha256": "1f79fc272220a2f413e58c14cfa371a3d7c0c6bf5b6ada5dc1e69dfd396efd10"
         },
         {
           "source": "core/codex/explicit-only.openai.yaml",
@@ -500,12 +500,12 @@
         {
           "source": "core/skills/analyze-work-item/SKILL.md",
           "destination": ".github/skills/analyze-work-item/SKILL.md",
-          "sha256": "84b01499d12a69d11bbb8863b18eeb30ee0b1d85473ccb412d994841863d6ace"
+          "sha256": "31be847f3b61553b4e92f1292093f7eb435c6fe9c36aea85251d6afff082aaa0"
         },
         {
           "source": "core/skills/analyze-work-item/SKILL.md",
           "destination": ".agents/skills/analyze-work-item/SKILL.md",
-          "sha256": "84b01499d12a69d11bbb8863b18eeb30ee0b1d85473ccb412d994841863d6ace"
+          "sha256": "31be847f3b61553b4e92f1292093f7eb435c6fe9c36aea85251d6afff082aaa0"
         },
         {
           "source": "core/codex/explicit-only.openai.yaml",
@@ -530,12 +530,12 @@
         {
           "source": "core/skills/plan-work-item/SKILL.md",
           "destination": ".github/skills/plan-work-item/SKILL.md",
-          "sha256": "528266a0eebb4a0c00facbc8aec804dc040b9468891f2db62f1b1b0db0cfcd00"
+          "sha256": "9240dea73b33f29aee928f61fbfdb5986403a91ca8c15bf587f2f7b56553575c"
         },
         {
           "source": "core/skills/plan-work-item/SKILL.md",
           "destination": ".agents/skills/plan-work-item/SKILL.md",
-          "sha256": "528266a0eebb4a0c00facbc8aec804dc040b9468891f2db62f1b1b0db0cfcd00"
+          "sha256": "9240dea73b33f29aee928f61fbfdb5986403a91ca8c15bf587f2f7b56553575c"
         },
         {
           "source": "core/codex/explicit-only.openai.yaml",
@@ -545,12 +545,12 @@
         {
           "source": "core/skills/implement-work-item/SKILL.md",
           "destination": ".github/skills/implement-work-item/SKILL.md",
-          "sha256": "3472ba807d949e832bcf763316f4cace6285ebc072b9cb9147f34aec44339952"
+          "sha256": "4c590cc6e4ca6bdefb34ee8aec45795a0c04bb63d92bc92f0c98de83d850e0b1"
         },
         {
           "source": "core/skills/implement-work-item/SKILL.md",
           "destination": ".agents/skills/implement-work-item/SKILL.md",
-          "sha256": "3472ba807d949e832bcf763316f4cace6285ebc072b9cb9147f34aec44339952"
+          "sha256": "4c590cc6e4ca6bdefb34ee8aec45795a0c04bb63d92bc92f0c98de83d850e0b1"
         },
         {
           "source": "core/codex/explicit-only.openai.yaml",
@@ -560,12 +560,12 @@
         {
           "source": "core/skills/unblock/SKILL.md",
           "destination": ".github/skills/unblock/SKILL.md",
-          "sha256": "5b0ae8d12749fe30662aa235a6bd4a572929bbdf0bb44e3a7b3d708764f317f9"
+          "sha256": "914ef273a279ccab5d46ecfb50b4118784065c0f6d1f4300507304553ef29981"
         },
         {
           "source": "core/skills/unblock/SKILL.md",
           "destination": ".agents/skills/unblock/SKILL.md",
-          "sha256": "5b0ae8d12749fe30662aa235a6bd4a572929bbdf0bb44e3a7b3d708764f317f9"
+          "sha256": "914ef273a279ccab5d46ecfb50b4118784065c0f6d1f4300507304553ef29981"
         },
         {
           "source": "core/codex/explicit-only.openai.yaml",
