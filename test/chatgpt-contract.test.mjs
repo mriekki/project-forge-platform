@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { writeSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { test } from 'node:test';
@@ -82,6 +83,31 @@ async function verifyGenerationReceipts(generation, mirrorVersion, repositoryRoo
     'candidate package must not be older than the last verified published receipt');
 }
 
+function assertGenerationDescriptor(value) {
+  semver(value.generation.packageVersion);
+  assert.equal(value.generation.manifestFilename, 'PROJECT_BOOTSTRAP.json');
+  assert.equal(value.generation.bootstrap.revision, '40999197ec4e9cbf5b550d4045014bb4aea9cd85');
+  assert.equal(value.generation.bootstrap.protocolVersion, 12);
+  assert.equal(value.generation.bootstrap.catalogVersion, 13);
+  assert.equal(value.generation.bootstrap.portableRequirements.bootstrapRevision, value.generation.bootstrap.revision);
+  assert.equal(value.generation.package, '@mriekki/project-forge');
+  assert.equal(value.generation.profile, 'greenfield-project');
+  assert.equal(value.generation.bootstrapProtocolVersion, 12);
+  assert.equal(value.bootstrapUrl, 'https://raw.githubusercontent.com/mriekki/project-forge-platform/main/chatgpt/current.json');
+}
+
+if (process.argv[2] === '--check-promotion') {
+  assert.equal(process.argv.length, 4, 'expected one candidate version');
+  const target = process.argv[3];
+  const pkg = JSON.parse(await text('package.json'));
+  assert.equal(target, pkg.version, 'candidate version must match the checked-out mirror');
+  const projected = await descriptor();
+  projected.generation.packageVersion = target;
+  assertGenerationDescriptor(projected);
+  writeSync(1, `Checked stable descriptor promotion to ${target}\n`);
+  process.exit(0);
+}
+
 test('public ChatGPT descriptor resolves immutable Project Forge contract v22', async () => {
   const value = await descriptor();
   assert.equal(value.schemaVersion, 1);
@@ -149,43 +175,38 @@ test('descriptor keeps private foundational source topology out of the active pu
 });
 
 test('generation aligns the published package with the accepted Bootstrap revision', async () => {
-  const value = await descriptor();
-  assert.equal(value.generation.manifestFilename, 'PROJECT_BOOTSTRAP.json');
-  assert.equal(value.generation.bootstrap.revision, '40999197ec4e9cbf5b550d4045014bb4aea9cd85');
-  assert.equal(value.generation.bootstrap.protocolVersion, 12);
-  assert.equal(value.generation.bootstrap.catalogVersion, 13);
-  assert.equal(value.generation.bootstrap.portableRequirements.bootstrapRevision, value.generation.bootstrap.revision);
-  assert.equal(value.generation.package, '@mriekki/project-forge');
-  const pkg = JSON.parse(await text('package.json'));
-  await verifyGenerationReceipts(value.generation, pkg.version);
-  assert.equal(value.generation.profile, 'greenfield-project');
-  assert.equal(value.generation.bootstrapProtocolVersion, 12);
-  assert.equal(value.bootstrapUrl, 'https://raw.githubusercontent.com/mriekki/project-forge-platform/main/chatgpt/current.json');
+  assertGenerationDescriptor(await descriptor());
 });
 
-test('a verified newer native receipt can land while stable keeps its prior selection', async (t) => {
+test('stable generation selects a published receipt with an intact chain', async () => {
+  const value = await descriptor();
+  const pkg = JSON.parse(await text('package.json'));
+  await verifyGenerationReceipts(value.generation, pkg.version);
+});
+
+test('stable can lag or select a newer receipt, but cannot select missing or invalid receipts', async (t) => {
   const fixture = await mkdtemp(path.join(tmpdir(), 'pf-contract-receipt-'));
   t.after(() => rm(fixture, { recursive: true }));
   const receipts = path.join(fixture, 'release', 'receipts');
   await mkdir(receipts, { recursive: true });
   const stable = '4.36.7';
-  const successor = '4.37.0';
-  const predecessorBytes = await text(`release/receipts/${stable}.json`);
-  const newer = JSON.parse(predecessorBytes);
-  await writeFile(path.join(receipts, `${newer.source.previousVersion}.json`),
-    await text(`release/receipts/${newer.source.previousVersion}.json`));
-  await writeFile(path.join(receipts, `${stable}.json`), predecessorBytes);
-  newer.package.version = successor;
-  newer.source.previousVersion = stable;
-  newer.source.previousReceiptSha256 = createHash('sha256').update(predecessorBytes).digest('hex');
-  await writeFile(path.join(receipts, `${successor}.json`), JSON.stringify(newer));
+  const successor = '4.37.3';
+  for (const version of [stable, successor]) {
+    const bytes = await text(`release/receipts/${version}.json`);
+    const previous = JSON.parse(bytes).source.previousVersion;
+    await writeFile(path.join(receipts, `${version}.json`), bytes);
+    await writeFile(path.join(receipts, `${previous}.json`), await text(`release/receipts/${previous}.json`));
+  }
 
-  const generation = { package: newer.package.name, packageVersion: stable };
+  const generation = { package: '@mriekki/project-forge', packageVersion: stable };
+  const promoted = { ...generation, packageVersion: successor };
   await verifyGenerationReceipts(generation, successor, fixture);
-  assert.equal((await loadReleaseReceipt(successor, fixture)).source.previousVersion, stable);
+  await verifyGenerationReceipts(promoted, successor, fixture);
   await assert.rejects(verifyGenerationReceipts(generation, stable, fixture), /candidate package must not be older/);
-  await assert.rejects(verifyGenerationReceipts({ ...generation, packageVersion: '4.37.1' }, successor, fixture),
+  await assert.rejects(verifyGenerationReceipts({ ...generation, packageVersion: '4.37.4' }, successor, fixture),
     /Missing durable release receipt/);
+  await writeFile(path.join(receipts, `${successor}.json`), '{');
+  await assert.rejects(verifyGenerationReceipts(promoted, successor, fixture), /Unable to read durable release receipt/);
 });
 
 async function verifyOptionalGenerationAvailability(value) {
