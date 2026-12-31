@@ -8,35 +8,34 @@ disable-model-invocation: true
 
 # Analyze work item
 
-For substantive or uncertain work; clear or trivial items may skip it. Read the full Issue (`gh issue view <N>`) or authoritative `brief.md` and only relevant current evidence (`forge_cli.py preflight <ID>`). Stay on `main`. Write no technical spec or code, create no branch and close nothing.
+Skip clear or trivial work. Read the full Issue (`gh issue view <N>`) or authoritative `brief.md` and relevant evidence (`forge_cli.py preflight <ID>`). Stay on `main`. Write no technical spec or code, create no branch and close nothing.
 
 ## Assess
 
-Check relevance, what is already delivered or partly satisfied, scope maturity and contradictions. Answer repository-resolvable questions from evidence; ask only unresolved choices that change the outcome. Challenge needless complexity. Route material architecture or product decisions to `/design`. Never slice scope silently. Recommend a disposition for satisfied or obsolete work.
+Check relevance, delivered and remaining scope, maturity and contradictions. Resolve what evidence can; ask only outcome-changing questions. Challenge complexity; route material design to `/design`. Never slice silently. Recommend a disposition for satisfied or obsolete work.
 
-## Record
+## Offer to save
 
-Propose changes to outcome, requirements, scope, acceptance criteria, constraints and evidence. Write them to the Issue or brief only after the user approves, preserving other content and any `## Implementation Spec`. Store no transcripts and make no unchanged rewrites. If a required write or approval is missing, or accepted scope is invalidated, stop before planning.
+Show the analysis and exact requirements edits first. For new output, name the work item and destinations; use `ask_user` or the host's selectable prompt: **Update requirements**, **Save analysis note**, **Save both**, or **Keep in chat** (default). Omit inapplicable choices. Without the tool, wait for an explicit choice. Dismissal or silence saves nothing.
 
-## Always finish in chat
+Save only selected outputs. Requirements go in the Issue body or authoritative `brief.md`; preserve unrelated content and any `## Implementation Spec`. For substantive work, save the shown summary as a separate dated advisory naming the analyzed base (Issue comment or local brief). No transcripts or unchanged rewrites; reconcile stale notes. Stop before planning if a required write or approval is missing or accepted scope is invalidated.
+
+## Chat summary
 
 - ID and link; readiness: ready, needs requirements or design, obsolete or satisfied, or blocked
-- Refined scope and acceptance, saved or unsaved
-- Engineering complexity (Low, Medium, High, unknown) with reason
-- Provisional consequence risk (LIGHT, STANDARD, ELEVATED, unknown) with reason
-- Model and effort for the next step, implementation and review; note uncertain or unsupported settings
-- Host, shortest next action, copyable command, and same or fresh session
+- Refined scope and acceptance
+- Complexity (Low, Medium, High, unknown) and provisional risk (LIGHT, STANDARD, ELEVATED, unknown), with reasons
+- Model/effort for next step, implementation and review; flag uncertainty
+- Host, next action, copyable command, and same or fresh session
 - Open decisions and prerequisites
 
-The risk is advisory: planning confirms risk and review authority; never downgrade from this note. Give no implementation plan.
-
-For substantive items, when authorized, save the same summary as a dated advisory note naming the analyzed base: an Issue comment, or for local work a note in the declared brief. Keep it separate from requirements and spec, and say whether it was saved. Reconcile stale notes; never repeat an unchanged one.
+Planning confirms risk and review authority; never downgrade from this note. Give no implementation plan. Report each save outcome separately, including failures.
 
 On request, triage several items read-only; record each only with its own agreement.
 
 ## Models
 
-Choose at session start; never switch mid-session. Check host support and say when effort is unknown.
+Choose at session start; never switch mid-session. Check host support.
 
 | Work | Model, effort |
 |---|---|
@@ -47,4 +46,4 @@ Choose at session start; never switch mid-session. Check host support and say wh
 | Implementation or root cause | Sonnet 5.6 or Sol; Medium, High if complex |
 | Independent review | Terra Medium; High if complex |
 
-Carbon only for a justified exceptional question. Recommend a fresh session if this one is inadequate.
+Carbon only for justified exceptions. Recommend a fresh session if needed.

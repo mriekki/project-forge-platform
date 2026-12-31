@@ -12,7 +12,10 @@ Summarize observation gaps, merged-PR reconciliation and stale or duplicate
 evidence, then present the top five ready items with short rationale.
 
 For a single idea, search open and closed Issues before proposing one concise
-new Issue; avoid duplicating an existing item. Preview exact proposed closures
-and updates. Distinguish COMPLETED, NOT_PLANNED and duplicates. Apply Issue
-writes only after explicit Builder confirmation; never close merely because a
-PR merged. Do not create requirements documentation for backlog capture.
+new Issue; avoid duplicates. Preview the exact draft, updates or closures
+and their destinations. Distinguish COMPLETED, NOT_PLANNED and duplicates.
+For proposed writes, use `ask_user` or the host's selectable prompt: **Apply shown changes**
+or **Keep in chat** (default). If no prompt is available, wait for explicit
+Builder confirmation. Dismissal or silence writes nothing. Apply only the
+confirmed changes and report outcomes. Never close merely because a PR merged
+or create requirements documentation for backlog capture.
