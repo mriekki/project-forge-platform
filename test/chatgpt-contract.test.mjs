@@ -157,7 +157,6 @@ test('generation aligns the published package with the accepted Bootstrap revisi
   assert.equal(value.generation.bootstrap.portableRequirements.bootstrapRevision, value.generation.bootstrap.revision);
   assert.equal(value.generation.package, '@mriekki/project-forge');
   const pkg = JSON.parse(await text('package.json'));
-  assert.equal(value.generation.packageVersion, '4.54.0');
   await verifyGenerationReceipts(value.generation, pkg.version);
   assert.equal(value.generation.profile, 'greenfield-project');
   assert.equal(value.generation.bootstrapProtocolVersion, 12);
