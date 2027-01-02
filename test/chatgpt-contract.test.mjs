@@ -13,6 +13,7 @@ const promotionCheck = process.argv[2] === '--check-promotion';
 const generationTest = 'generation aligns the published package with the accepted Bootstrap revision';
 const predecessorUpper = ['P', 'OC'].join('');
 const predecessorLower = predecessorUpper.toLowerCase();
+const bootstrapRevision = '649a5dbbd170b4f1261521e62dda14f7238684ef';
 const requiredDocuments = [
   'ADMIN.md',
   'EXISTING_PROJECT.md',
@@ -95,9 +96,9 @@ async function verifyGenerationReceipts(generation, mirrorVersion, repositoryRoo
 function assertGenerationDescriptor(value) {
   semver(value.generation.packageVersion);
   assert.equal(value.generation.manifestFilename, 'PROJECT_BOOTSTRAP.json');
-  assert.equal(value.generation.bootstrap.revision, '40999197ec4e9cbf5b550d4045014bb4aea9cd85');
+  assert.equal(value.generation.bootstrap.revision, bootstrapRevision);
   assert.equal(value.generation.bootstrap.protocolVersion, 12);
-  assert.equal(value.generation.bootstrap.catalogVersion, 13);
+  assert.equal(value.generation.bootstrap.catalogVersion, 14);
   assert.equal(value.generation.bootstrap.portableRequirements.bootstrapRevision, value.generation.bootstrap.revision);
   assert.equal(value.generation.package, '@mriekki/project-forge');
   assert.equal(value.generation.profile, 'greenfield-project');
@@ -105,18 +106,39 @@ function assertGenerationDescriptor(value) {
   assert.equal(value.bootstrapUrl, 'https://raw.githubusercontent.com/mriekki/project-forge-platform/main/chatgpt/current.json');
 }
 
-test('public ChatGPT descriptor resolves immutable Project Forge contract v22', async () => {
+test('public ChatGPT descriptor resolves immutable Project Forge contract v23', async () => {
   const value = await descriptor();
   assert.equal(value.schemaVersion, 1);
   assert.equal(value.channel, 'stable');
-  assert.equal(value.contractVersion, 22);
-  assert.equal(value.snapshotPath, 'chatgpt/contracts/v22');
+  assert.equal(value.contractVersion, 23);
+  assert.equal(value.snapshotPath, 'chatgpt/contracts/v23');
   assert.deepEqual(value.documents.map((item) => item.path),
     requiredDocuments.map((name) => contractPath(value, name)));
 
   for (const document of value.documents) {
     assert.equal(document.sha256, createHash('sha256').update(canonicalGitBlob(document.path)).digest('hex'),
       `descriptor hash must match immutable bytes of ${document.path}`);
+  }
+});
+
+test('v23 recommends app-owned Compose for the supported recipe and preserves unrelated guidance', () => {
+  for (const name of requiredDocuments) {
+    const previous = canonicalGitBlob(`chatgpt/contracts/v22/${name}`);
+    const successor = canonicalGitBlob(`chatgpt/contracts/v23/${name}`);
+    if (name === 'NEW_PROJECT.md') {
+      const discovery = successor.toString();
+      assert.match(discovery, /`dotnet-react-sqlite` web or service Project calls for Docker and persistent Local and Production.*`applicationScaffold\.strategy = "recipe"`/);
+      assert.match(discovery, /^- `local`: `placement: "workstation"`, `isolation: "compose-project"`, `exposure: "loopback"`, `targetProfile: "workstation-compose"`\.$/m);
+      assert.match(discovery, /^- `production`: `placement: "remote-target"`, `isolation: "compose-project"`, `adapter: "remote-ssh"`, `targetOs: "ubuntu"`, `targetProfile: "ubuntu-compose-host"`, `bindingState: "deferred"`\.$/m);
+      assert.match(discovery, /F5 is the disposable development loop, not the persistent Local deployment/);
+      assert.match(discovery, /Do not extend this recommendation to mobile, embedded, or other unlike recipes/);
+    } else if (name === 'USER_PROFILE.schema.json') {
+      const expected = previous.toString().replace('/v22/USER_PROFILE.schema.json', '/v23/USER_PROFILE.schema.json');
+      assert.deepEqual(successor, Buffer.from(expected));
+    } else {
+      assert.deepEqual(successor, previous, name);
+    }
+    assert.doesNotMatch(successor.toString(), /ubuntu-docker-host|forge-managed deployment/i);
   }
 });
 
@@ -161,9 +183,9 @@ test('descriptor keeps private foundational source topology out of the active pu
   assert.equal(Object.hasOwn(value.generation.bootstrap, 'repository'), false);
   assert.equal(Object.hasOwn(value.generation.bootstrap, 'commit'), false);
   assert.match(value.generation.bootstrap.revision, /^[0-9a-f]{40}$/);
-  assert.equal(value.generation.bootstrap.revision, '40999197ec4e9cbf5b550d4045014bb4aea9cd85');
+  assert.equal(value.generation.bootstrap.revision, bootstrapRevision);
   assert.equal(value.generation.bootstrap.protocolVersion, 12);
-  assert.equal(value.generation.bootstrap.catalogVersion, 13);
+  assert.equal(value.generation.bootstrap.catalogVersion, 14);
   assert.equal(Object.hasOwn(value.adoption.kit, 'repository'), false);
   assert.equal(Object.hasOwn(value.adoption.kit, 'commit'), false);
   assert.match(value.adoption.kit.revision, /^[0-9a-f]{40}$/);
@@ -247,7 +269,7 @@ async function verifyOptionalGenerationAvailability(value) {
   assert.deepEqual(value.generation.optionalProfiles, [
     'greenfield-household-project', 'greenfield-household-feedback-project',
   ]);
-  assert.equal(value.generation.bootstrap.revision, '40999197ec4e9cbf5b550d4045014bb4aea9cd85');
+  assert.equal(value.generation.bootstrap.revision, bootstrapRevision);
   const receipt = await loadReleaseReceipt(value.generation.packageVersion);
   assert.equal(receipt.package.name, value.generation.package);
 }
@@ -435,7 +457,8 @@ test('public contract makes one canonical instruction plus one personal profile 
   assert.equal(schema.title, 'Project Forge Developer Profile');
   assert.equal(schema.additionalProperties, false);
   assert.deepEqual(schema.required, ['schemaVersion', 'githubOwner']);
-  assert.match(schema.$id, /mriekki\/project-forge-platform\/main\/chatgpt\/contracts\/v22/);
+  assert.equal(schema.$id,
+    `https://raw.githubusercontent.com/mriekki/project-forge-platform/main/${contractPath(value, 'USER_PROFILE.schema.json')}`);
 
   for (const forbidden of ['password', 'token', 'secret', `${predecessorLower}State`, 'projectState', 'workItem', 'commitSha']) {
     assert.equal(Object.hasOwn(schema.properties, forbidden), false);
