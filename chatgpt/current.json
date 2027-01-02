@@ -1,36 +1,36 @@
 {
   "schemaVersion": 1,
   "channel": "stable",
-  "contractVersion": 22,
-  "snapshotPath": "chatgpt/contracts/v22",
+  "contractVersion": 23,
+  "snapshotPath": "chatgpt/contracts/v23",
   "documents": [
     {
-      "path": "chatgpt/contracts/v22/ADMIN.md",
+      "path": "chatgpt/contracts/v23/ADMIN.md",
       "sha256": "199f92e2b001911d605f72d06ef921d2bf6c445854b25602d75e2a819a8e8e14"
     },
     {
-      "path": "chatgpt/contracts/v22/EXISTING_PROJECT.md",
+      "path": "chatgpt/contracts/v23/EXISTING_PROJECT.md",
       "sha256": "b4b7edbee9352dd924212322d8298cc62709bb164758b99f31eedc01863ef03f"
     },
     {
-      "path": "chatgpt/contracts/v22/NEW_PROJECT.md",
-      "sha256": "812bdd1e18d81c09a99e3f33ac826bb5dce147d68945c677353e0343a4783082"
+      "path": "chatgpt/contracts/v23/NEW_PROJECT.md",
+      "sha256": "a71900d56d838db41e656f5d8906ca215830161e4e0797da359789add3f15483"
     },
     {
-      "path": "chatgpt/contracts/v22/ONBOARDING.md",
+      "path": "chatgpt/contracts/v23/ONBOARDING.md",
       "sha256": "647a1abd74722b5a884261b38de96991fe4c4989aaabec497d6853879622cb00"
     },
     {
-      "path": "chatgpt/contracts/v22/PROJECT_INSTRUCTIONS.md",
+      "path": "chatgpt/contracts/v23/PROJECT_INSTRUCTIONS.md",
       "sha256": "97ac0dee452fd8efd15eaf6319c77c35525dba5b620f5ec90bf5a4035dd7eed9"
     },
     {
-      "path": "chatgpt/contracts/v22/PROJECT_RULES.md",
+      "path": "chatgpt/contracts/v23/PROJECT_RULES.md",
       "sha256": "0b838fefd5d1c4271fc3de3cc40bc454e303ad7cf8789c9632eb65b39afd46d0"
     },
     {
-      "path": "chatgpt/contracts/v22/USER_PROFILE.schema.json",
-      "sha256": "c56529ff48cb4cd5318fbf31aef99d969a3cef2278c476618b80c53b3a9ef062"
+      "path": "chatgpt/contracts/v23/USER_PROFILE.schema.json",
+      "sha256": "c22ce844392e3d882b73d67323c43cb16687eb4ecced26813da7a35ce309f632"
     }
   ],
   "controlPlane": {
@@ -48,11 +48,11 @@
   "generation": {
     "manifestFilename": "PROJECT_BOOTSTRAP.json",
     "bootstrap": {
-      "revision": "40999197ec4e9cbf5b550d4045014bb4aea9cd85",
+      "revision": "649a5dbbd170b4f1261521e62dda14f7238684ef",
       "protocolVersion": 12,
-      "catalogVersion": 13,
+      "catalogVersion": 14,
       "portableRequirements": {
-        "bootstrapRevision": "40999197ec4e9cbf5b550d4045014bb4aea9cd85",
+        "bootstrapRevision": "649a5dbbd170b4f1261521e62dda14f7238684ef",
         "schema": {
           "path": "schemas/project-requirements.schema.json",
           "url": "https://raw.githubusercontent.com/mriekki/project-forge-platform/e76b6bd488448a76ae5f4cd5195d11e75fdb45b8/chatgpt/bootstrap-contracts/project-requirements.schema.json",
@@ -66,7 +66,7 @@
       }
     },
     "package": "@mriekki/project-forge",
-    "packageVersion": "4.56.0",
+    "packageVersion": "4.57.0",
     "profile": "greenfield-project",
     "bootstrapProtocolVersion": 12,
     "optionalProfiles": [
