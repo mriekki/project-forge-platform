@@ -165,12 +165,88 @@
       "destination": "tools/project-forge-vscode/work-item-status/extension/console.js"
     },
     {
+      "source": "tools/vscode_work_item_status/extension/operational_cockpit.cjs",
+      "destination": "tools/project-forge-vscode/work-item-status/extension/operational_cockpit.cjs"
+    },
+    {
+      "source": "tools/vscode_work_item_status/extension/update_cockpit.cjs",
+      "destination": "tools/project-forge-vscode/work-item-status/extension/update_cockpit.cjs"
+    },
+    {
+      "source": "tools/vscode_work_item_status/extension/publish_cockpit.cjs",
+      "destination": "tools/project-forge-vscode/work-item-status/extension/publish_cockpit.cjs"
+    },
+    {
       "source": "tools/vscode_work_item_status/extension/console.svg",
       "destination": "tools/project-forge-vscode/work-item-status/extension/console.svg"
     },
     {
       "source": "tools/vscode_work_item_status/extension/README.md",
       "destination": "tools/project-forge-vscode/work-item-status/extension/README.md"
+    },
+    {
+      "source": "tools/vscode_work_item_status/extension/cockpit/analytics.js",
+      "destination": "tools/project-forge-vscode/work-item-status/extension/cockpit/analytics.js"
+    },
+    {
+      "source": "tools/vscode_work_item_status/extension/cockpit/metadata.cjs",
+      "destination": "tools/project-forge-vscode/work-item-status/extension/cockpit/metadata.cjs"
+    },
+    {
+      "source": "tools/vscode_work_item_status/extension/cockpit/asset-manifest.json",
+      "destination": "tools/project-forge-vscode/work-item-status/extension/cockpit/asset-manifest.json"
+    },
+    {
+      "source": "tools/vscode_work_item_status/extension/cockpit/cockpit.css",
+      "destination": "tools/project-forge-vscode/work-item-status/extension/cockpit/cockpit.css"
+    },
+    {
+      "source": "tools/vscode_work_item_status/extension/cockpit/cockpit.js",
+      "destination": "tools/project-forge-vscode/work-item-status/extension/cockpit/cockpit.js"
+    },
+    {
+      "source": "tools/vscode_work_item_status/extension/cockpit/contract.cjs",
+      "destination": "tools/project-forge-vscode/work-item-status/extension/cockpit/contract.cjs"
+    },
+    {
+      "source": "tools/vscode_work_item_status/extension/cockpit/analyst-sdk.cjs",
+      "destination": "tools/project-forge-vscode/work-item-status/extension/cockpit/analyst-sdk.cjs"
+    },
+    {
+      "source": "tools/vscode_work_item_status/extension/cockpit/recovery-sdk.cjs",
+      "destination": "tools/project-forge-vscode/work-item-status/extension/cockpit/recovery-sdk.cjs"
+    },
+    {
+      "source": "tools/vscode_work_item_status/extension/cockpit/host.cjs",
+      "destination": "tools/project-forge-vscode/work-item-status/extension/cockpit/host.cjs"
+    },
+    {
+      "source": "tools/vscode_work_item_status/extension/cockpit/index.html",
+      "destination": "tools/project-forge-vscode/work-item-status/extension/cockpit/index.html"
+    },
+    {
+      "source": "tools/vscode_work_item_status/extension/cockpit/vendor/LICENSE-echarts.txt",
+      "destination": "tools/project-forge-vscode/work-item-status/extension/cockpit/vendor/LICENSE-echarts.txt"
+    },
+    {
+      "source": "tools/vscode_work_item_status/extension/cockpit/vendor/LICENSE-tabulator.txt",
+      "destination": "tools/project-forge-vscode/work-item-status/extension/cockpit/vendor/LICENSE-tabulator.txt"
+    },
+    {
+      "source": "tools/vscode_work_item_status/extension/cockpit/vendor/NOTICE-echarts.txt",
+      "destination": "tools/project-forge-vscode/work-item-status/extension/cockpit/vendor/NOTICE-echarts.txt"
+    },
+    {
+      "source": "tools/vscode_work_item_status/extension/cockpit/vendor/echarts.min.js",
+      "destination": "tools/project-forge-vscode/work-item-status/extension/cockpit/vendor/echarts.min.js"
+    },
+    {
+      "source": "tools/vscode_work_item_status/extension/cockpit/vendor/tabulator.min.css",
+      "destination": "tools/project-forge-vscode/work-item-status/extension/cockpit/vendor/tabulator.min.css"
+    },
+    {
+      "source": "tools/vscode_work_item_status/extension/cockpit/vendor/tabulator.min.js",
+      "destination": "tools/project-forge-vscode/work-item-status/extension/cockpit/vendor/tabulator.min.js"
     },
     {
       "source": "tools/package/check_baseline.py",

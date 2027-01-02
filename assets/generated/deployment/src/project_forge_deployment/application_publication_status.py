@@ -156,6 +156,7 @@ def publication_status(repository, run_id, *, get=github_get, download=download_
         "schemaVersion": 1, "projectRepository": repository, "projectRepositoryId": repo_id, "appSlug": slug,
         "sourceCommit": commit, "defaultBranch": branch, "registryImage": receipt["image"],
         "recordedLocalImageId": receipt["localImageId"], "releaseVersion": receipt["releaseVersion"],
+        "platform": receipt["platform"],
         "publicationRunId": run_id, "publicationAttempt": run["run_attempt"], "projectCiRunId": ci_id,
         "artifactId": artifact_id, "archiveDigest": digest, "manifestGitBlob": manifest_blob,
         "evidenceAuthority": "github-run-and-artifact-record-consistency",

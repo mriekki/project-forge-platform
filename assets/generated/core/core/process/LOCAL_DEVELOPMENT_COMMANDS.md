@@ -6,7 +6,7 @@ Each executable Project owns its build, run, stop, restart, status, debug, setup
 
 ## VS Code runtime paths
 
-Use **F5 (`dev-loopback`)** for the fast local development loop. It is local-only and is not evidence of real OAuth. Use the shared HTTPS gateway at **`:18443`** when validating the shared HTTPS route or real OAuth. Do not treat either path as interchangeable or expose local debug listeners.
+Use **F5 (`dev-loopback`)** for fast local development with disposable data. It is local-only and is not evidence of real OAuth. Where the Project supports app-owned Compose, follow its runbook for persistent Local HTTPS; it is separate from F5 and Production. Do not expose local debug listeners.
 
 ## Work-item sources
 

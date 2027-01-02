@@ -1,23 +1,65 @@
-# Developer Environments — Workflow v2
+# Developer Environments
 
-`/setup` prepares this workstation or one exact named environment. It uses project-owned setup scripts and reports verified readiness; it does not silently provision Production or replace project configuration.
+Generated Projects use the application's ordinary local development workflow.
+Open the Project in VS Code and press **F5** to start its documented debug
+profile. The application owns that profile and its local dependencies; the
+Deployment Kit does not insert a Forge-managed runtime.
 
-## Local development
+## Application-owned Compose
 
-Use the Project's declared commands and isolated test resources. The `F5` `dev-loopback` path is for fast local Preview / Debug without Docker. Where a Project is enrolled on dedicated protected local HTTPS at `https://localhost`, `Deploy Local` and `Stop Local` use `LOCAL_ROLLOUT.json` and the Deployment Kit rollout commands with one confirmation. The shared HTTPS gateway on `:18443` exercises the shared route when configured; these paths are distinct from remote deployment readiness.
+The application owns its Compose files, services, proxy, local data, and
+configuration. Use the application's documented commands to start, inspect,
+and stop those services. Compose remains the application's deployment
+contract on a target as well; the Kit does not take ownership of application
+containers or data.
 
-## Readiness and work-item flow
+## Exact private image Publish
 
-Use `/progress` to summarize observed state and identify the next action. Use `/deployment-readiness <environment>` only for a deployment/recovery enabler or a selected deployment outcome. It resolves the exact environment and placement before reporting readiness; unknown facts remain unknown.
+Private image publication is a separate, explicit workflow. From a clean
+checkout of the Project's default branch:
 
-`LOCAL WORKSPACE READY` means local development prerequisites passed, not that remote deployment or Production is authorized. `ENVIRONMENT READY TO DEPLOY` is a separate pre-deploy state. After deployment, report `POST-DEPLOY VALIDATION PENDING` until live checks actually pass.
+```text
+project-forge-deploy publish publish-preview --root .
+project-forge-deploy publish publish-apply --root . --expected-preview <preview-digest>
+```
 
-## Credentials and artifacts
+Review the preview's exact repository, default-branch commit, successful
+Project CI run, private package identity, platform, and confirmation phrase.
+Apply only that unchanged preview and type the exact phrase it displays. The
+command dispatches the Project's publication workflow; it does not deploy the
+result. Use its immutable publication receipt for a later deployment preview.
 
-GitHub/GHCR credentials stay local and are used only by the operation that needs them. Never paste secrets into chat or tracked files. A workstation may acquire an artifact and transfer it through the **workstation-mediated artifact path** without exposing registry credentials to a remote host.
+## Independent SSH access
 
-Managed placements without a supported adapter remain `CATALOG GAP / PLANNED`; deferred environments remain `DEPLOYMENT INTENTIONALLY DEFERRED`. Remote inspection is `[REMOTE READ ONLY]` unless an exact authorized write is separately approved.
+Target Access describes a user-scoped SSH profile and strict host-key
+verification. For example:
 
-## Migration for existing developers
+```text
+project-forge-deploy workstation doctor
+project-forge-deploy target doctor <target>
+project-forge-deploy target verify <target>
+```
 
-Existing workstations keep their project-owned commands, data, and accepted environment bindings. Inspect current state before changing it; preserve custom setup and isolate tests. Review the exact proposed changes before applying any migration. No setup, merge, or readiness result grants Production deployment authority.
+`target agent-session` can prepare the local key agent for one normal Kit
+command. SSH readiness is not deployment approval; the wrapped command keeps
+its own checks and write gates. See [Target Access](TARGET_ACCESS.md),
+[Workstation Onboarding](WORKSTATION_ONBOARDING.md), and
+[SSH Agent Sessions](SSH_AGENT_SESSIONS.md).
+
+## Compose deployment and Production gate
+
+Inspect the exact publication and environment state, then preview the selected
+immutable release:
+
+```text
+project-forge-deploy publish status --root .
+project-forge-deploy publish environment-status --root . --environment staging --json
+project-forge-deploy publish deploy-preview --root . --environment staging --run-id <publication-run>
+```
+
+Apply only after reviewing a fresh preview and supplying its exact confirmation
+for the immutable image. Production requires the separate
+`DEPLOY PRODUCTION <immutable-image>` confirmation shown by the Production
+preview. A changed receipt, target, or preview requires a new review; SSH
+verification, local F5, and private image publication do not authorize a
+Production deployment.

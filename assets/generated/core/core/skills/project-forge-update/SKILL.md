@@ -12,12 +12,14 @@ For a package-managed consumer, run:
 python3 -B tools/project-forge-core/forge_cli.py update-workflow --status --json
 ```
 
-Review the exact version, integrity and path operations. With explicit consent,
-apply the same version and integrity:
+Review the version, integrity, base, preview digest and path operations (the
+Update Cockpit shows them). With explicit consent, apply that target:
 
 ```sh
-python3 -B tools/project-forge-core/forge_cli.py update-workflow --apply --version <version> --expected-integrity <integrity> --json
+python3 -B tools/project-forge-core/forge_cli.py update-workflow --apply --version <version> --expected-integrity <integrity> --expected-preview <previewDigest> --json
 ```
+
+Older helpers omit `--expected-preview`.
 
 The workflow verifies and commits the update on its dedicated branch, then
 hands its receipt to Delivery Cockpit. Standalone schema-2 npm installations

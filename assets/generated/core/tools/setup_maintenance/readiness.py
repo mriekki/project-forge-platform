@@ -22,7 +22,14 @@ EXT_ID = "project-forge.project-forge-work-item-status"
 SELF = "tools/project-forge-setup/readiness.py"
 INSTALLER = "tools/project-forge-vscode/work-item-status/install.py"
 EXT = "tools/project-forge-vscode/work-item-status/extension/"
-EXT_FILES = ("package.json", "extension.js", "console.js", "console.svg", "README.md")
+EXT_FILES = ("package.json", "extension.js", "console.js", "operational_cockpit.cjs", "update_cockpit.cjs",
+             "publish_cockpit.cjs", "console.svg", "README.md",
+             *("cockpit/" + name for name in (
+                 "host.cjs", "analyst-sdk.cjs", "recovery-sdk.cjs", "contract.cjs", "index.html", "cockpit.js", "cockpit.css",
+                 "asset-manifest.json", "analytics.js", "metadata.cjs",
+                 "vendor/echarts.min.js", "vendor/tabulator.min.js",
+                 "vendor/tabulator.min.css", "vendor/LICENSE-echarts.txt",
+                 "vendor/NOTICE-echarts.txt", "vendor/LICENSE-tabulator.txt")))
 USAGE = "tools/project-forge-copilot-usage/"
 USAGE_FILES = ("usage.py", "native.py", "reporting.py", "store.py", "billing.py", "session_store.py")
 VERSION = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+")

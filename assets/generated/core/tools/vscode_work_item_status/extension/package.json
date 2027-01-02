@@ -2,7 +2,7 @@
   "name": "project-forge-work-item-status",
   "displayName": "Project Forge",
   "description": "Native Project Forge Developer Console, work-item status, review artifacts and optional offline visualization.",
-  "version": "0.11.0",
+  "version": "0.19.0",
   "publisher": "project-forge",
   "license": "UNLICENSED",
   "engines": {
@@ -32,8 +32,7 @@
     "onCommand:projectForge.console.stop",
     "onCommand:projectForge.console.restart",
     "onCommand:projectForge.console.debug",
-    "onCommand:projectForge.console.deployLocal",
-    "onCommand:projectForge.console.stopLocal",
+    "onCommand:projectForge.console.publish",
     "onCommand:projectForge.console.test",
     "onCommand:projectForge.console.status",
     "onCommand:projectForge.console.setup",
@@ -51,7 +50,7 @@
     "onCommand:projectForge.console.restoreGroups",
     "onCommand:projectForge.console.update",
     "onCommand:projectForge.console.usageFlags",
-    "onCommand:projectForge.console.issueUsage",
+    "onCommand:projectForge.console.usageText",
     "onCommand:projectForge.console.toggleUsageStatus",
     "onCommand:projectForge.console.testAll",
     "onCommand:projectForge.console.testUnit",
@@ -111,14 +110,9 @@
         "icon": "$(debug-alt)"
       },
       {
-        "command": "projectForge.console.deployLocal",
-        "title": "Project Forge: Deploy Local",
+        "command": "projectForge.console.publish",
+        "title": "Project Forge: Publish",
         "icon": "$(cloud-upload)"
-      },
-      {
-        "command": "projectForge.console.stopLocal",
-        "title": "Project Forge: Stop Local",
-        "icon": "$(debug-stop)"
       },
       {
         "command": "projectForge.console.test",
@@ -204,9 +198,9 @@
         "icon": "$(warning)"
       },
       {
-        "command": "projectForge.console.issueUsage",
-        "title": "Project Forge: Issue Usage & Cost",
-        "icon": "$(graph)"
+        "command": "projectForge.console.usageText",
+        "title": "Project Forge: Usage & Cost Text Report",
+        "icon": "$(list-unordered)"
       },
       {
         "command": "projectForge.console.toggleUsageStatus",
@@ -297,6 +291,25 @@
           "default": true,
           "scope": "resource",
           "description": "Automatically preview new or changed ticket specs and blockers in trusted workspaces."
+        },
+        "projectForge.recovery.enabled": {
+          "type": "boolean",
+          "default": false,
+          "scope": "machine",
+          "description": "Allow explicit, advisory Diagnose with AI on unknown Delivery or Platform Release blockers. Off by default."
+        },
+        "projectForge.recovery.model": {
+          "type": ["string", "null"],
+          "default": null,
+          "scope": "machine",
+          "description": "Exact supported SDK model ID for Intelligent Recovery diagnosis. No fallback model."
+        },
+        "projectForge.recovery.effort": {
+          "type": ["string", "null"],
+          "enum": [null, "minimal", "low", "medium", "high", "xhigh", "max"],
+          "default": null,
+          "scope": "machine",
+          "description": "Optional model-supported reasoning effort for Intelligent Recovery. Prefer low when available."
         }
       }
     },

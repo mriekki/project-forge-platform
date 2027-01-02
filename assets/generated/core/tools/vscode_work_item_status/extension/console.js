@@ -8,6 +8,7 @@ const path = require('path');
 const {execFile, execFileSync, spawn} = require('child_process');
 const {promisify} = require('util');
 const {createHash, randomBytes} = require('crypto');
+const operationalCockpit = require('./operational_cockpit.cjs');
 
 const execFileAsync = promisify(execFile);
 const MAX_OUTPUT = 8 * 1024 * 1024;
@@ -21,9 +22,9 @@ const ACTIONS = [
   ['testBrowser', 'Run Browser Tests', 'globe'],
   ['testCoverage', 'Generate Coverage Report', 'graph'],
   ['testAccessibility', 'Run Accessibility Tests', 'accessibility'],
-  ['build', 'Build', 'tools'], ['run', 'Run (:18443 HTTPS)', 'play'], ['stop', 'Stop (:18443 HTTPS)', 'debug-stop'],
+  ['build', 'Build', 'tools'], ['run', 'Run', 'play'], ['stop', 'Stop', 'debug-stop'],
   ['restart', 'Restart', 'debug-restart'], ['debug', 'Preview / Debug (F5)', 'debug-alt'],
-  ['deployLocal', 'Deploy Local', 'cloud-upload'], ['stopLocal', 'Stop Local', 'debug-stop'],
+  ['publish', 'Publish', 'cloud-upload'],
   ['test', 'Test', 'beaker'], ['status', 'Status', 'pulse'], ['setup', 'Setup', 'gear'],
   ['pullLatest', 'Pull Latest', 'cloud-download'], ['gitStatus', 'Git Status', 'git-branch'],
   ['ciStatus', 'PR / CI Status', 'checklist'], ['backlog', 'Open Backlog', 'list-tree'],
@@ -37,58 +38,22 @@ const ACTIONS = [
   ['learning','Learning & Coaching','mortar-board'],
   ['update','Update Project Forge','cloud-download'],
   ['usageFlags','Usage & Cost Flags','warning'],
-  ['issueUsage','Issue Usage & Cost','graph'],
+  ['usageText','Usage & Cost Text Report','list-unordered'],
   ['toggleUsageStatus','Toggle Copilot Usage Status Bar','graph'],
 ];
 const prefix = 'projectForge.console.';
 const taskActions = new Set(['build', 'run', 'stop', 'restart', 'test', 'status', 'setup', 'debug preparation', ...TEST_ACTIONS.keys()]);
 const GROUPS = [
   {name:'Development', actions:['debug','test']},
-  {name:'Deployment', actions:['deployLocal','stopLocal']},
   {name:'Testing', actions:[...TEST_ACTIONS.keys()]},
   {name:'Workspace', actions:['status','gitStatus','pullLatest','ciStatus','backlog','deliver']},
+  {name:'Deployment', actions:['publish']},
   {name:'Project Forge', actions:['doctor','setup','update','platformRelease','docs']},
-  {name:'Usage', actions:['usageFlags','issueUsage','toggleUsageStatus']},
+  {name:'Usage', actions:['usageFlags','toggleUsageStatus']},
   {name:'Learning & Coaching', actions:['learning']},
 ];
 const GROUP_STATE = 'projectForge.console.hiddenGroups';
 const DEFAULT_HIDDEN = ['Learning & Coaching'];
-const LOCAL_DEPLOY_ACTIONS = new Set(['deployLocal','stopLocal']);
-function rolloutConfirmation(plan,stop) {
-  const image=/^sha256:[0-9a-f]{64}$/;
-  const scope=plan?.identity;
-  if(plan?.publicOrigin!=='https://localhost'||!/^[0-9a-f]{64}$/.test(plan?.expectedState||'')||
-     !scope||!/^[-.\w]+\/[-.\w]+$/.test(scope.ownerRepo)||!/^[-\w]+$/.test(scope.appSlug)||
-     !/^[-\w]+$/.test(scope.environment)||!image.test(plan.priorImage||'')||
-     !['active','enrolled-stopped'].includes(plan.lifecycle)||!/^[0-9a-f]{64}$/.test(plan.appContainerId||''))
-    throw Error('Unsupported or incomplete dedicated enrollment evidence');
-  const detail=[`${scope.ownerRepo} / ${scope.appSlug} / ${scope.environment}`,
-    plan.publicOrigin, `Current custody: ${plan.lifecycle} (${plan.appContainerId})`,
-    `Current image: ${plan.priorImage}`];
-  if(stop) {
-    if(plan.operation!=='stop-custody'||plan.lifecycle!=='active') throw Error('Unsupported local stop subject');
-    return [...detail,'Stop only the exact enrolled app. Keep its volumes and Caddy route.'].join('\n');
-  }
-  const schema=value=>Number.isSafeInteger(value?.schemaVersion)&&/^[0-9a-f]{64}$/.test(value?.currentSchema||'');
-  const effects=new Map([
-    ['stop-enrolled-app','Stop the exact enrolled app.'],
-    ['create-and-verify-backup','Create and verify a backup.'],
-    ['migrate-schema','Apply the confirmed schema migration.'],
-    ['remove-exact-stopped-container','Remove the exact stopped predecessor container, leaving its data and image.'],
-    ['create-exact-successor','Create the exact successor container.'],
-    ['start-enrolled-app','Start the enrolled app.'],
-    ['verify-exact-https-health','Verify the exact enrolled app returns HTTPS 200.'],
-  ]);
-  if(!image.test(plan.successorImage||'')||!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(plan.sourceCommit||'')||
-      !schema(plan.sourceSchema)||!schema(plan.targetSchema)||typeof plan.backupRequired!=='boolean'||
-      plan.operation!==(plan.backupRequired?'migrate-schema':'preserve-schema')||
-      !Array.isArray(plan.effects)||!plan.effects.length||plan.effects.some(effect=>!effects.has(effect)))
-    throw Error('Unsupported or incomplete local deploy subject');
-  return [...detail,`Source: ${plan.sourceCommit}`,`Successor image: ${plan.successorImage}`,
-    `Schema: ${plan.sourceSchema.schemaVersion} (${plan.sourceSchema.currentSchema}) → ${plan.targetSchema.schemaVersion} (${plan.targetSchema.currentSchema})`,
-    ...plan.effects.map(effect=>effects.get(effect)),
-    ...(plan.backupRequired?[]:['Preserve the current schema; no backup or migration.'])].join('\n');
-}
 function observedConsoleActivation(vscode,row) {
   if(!row || !['already-complete','completed'].includes(row.state) || !row.installedPath) return false;
   const extension=vscode.extensions?.getExtension('project-forge.project-forge-work-item-status');
@@ -105,8 +70,27 @@ function safeFile(root,relative) {
   try {return !fs.lstatSync(target).isSymbolicLink() && contained(root,target) && fs.statSync(target).isFile() ? target : undefined;}
   catch {return undefined;}
 }
-function rolloutAvailable(root) {
-  return Boolean(safeFile(root,'LOCAL_ROLLOUT.json')&&safeFile(root,'tools/project-forge-core/forge_cli.py'));
+function publishOptIn(root) {
+  if(isSource(root)||installedVersion(root)==='Installed package unknown'||!safeFile(root,'tools/project-forge-core/forge_cli.py'))return null;
+  const file=safeFile(root,'PUBLISH_COCKPIT.json');
+  if(!file)return null;
+  try{
+    if(fs.statSync(file).size>65536 || fs.realpathSync(file)!==file)return null;
+    const declaration=JSON.parse(fs.readFileSync(file,'utf8'));
+    const bootstrap=readObject(root,'PROJECT_BOOTSTRAP.json');
+    if(declaration.schemaVersion!==1||bootstrap?.schemaVersion!==2||bootstrap?.state!=='generated'||
+       declaration.ownerRepo!==bootstrap.project?.repository||declaration.appSlug!==bootstrap.project?.slug||
+       !/^[A-Za-z0-9][A-Za-z0-9_.-]*\/[A-Za-z0-9][A-Za-z0-9_.-]*$/.test(declaration.ownerRepo||'')||
+       !/^[a-z0-9][a-z0-9-]{0,62}$/.test(declaration.appSlug||'')||
+       !/^[a-f0-9]{64}$/.test(declaration.schemaFingerprint||'')||
+       declaration.publisher?.kind!=='private-ghcr-v1'||declaration.publisher.workflow!=='publish-image.yml'||
+       declaration.publisher.ciWorkflow!=='ci.yml'||declaration.publisher.platform!=='linux/amd64'||
+       !Array.isArray(declaration.environments)||declaration.environments.length>3||
+       declaration.environments.some(e=>!['local','staging','production'].includes(e?.name)||e.role!==e.name||
+           !['compose-local-v1','compose-ssh-v1'].includes(e.adapter)||!/^[a-z0-9][a-z0-9-]{0,62}$/.test(e.target||''))||
+       new Set(declaration.environments.map(e=>e.name)).size!==declaration.environments.length)return null;
+    return declaration;
+  }catch{return null;}
 }
 function artifactDirectory(root) {
   const directory=path.join(root,'.project-forge');
@@ -447,6 +431,7 @@ function sanitizeDeliveryViewReport(report) {
 
 function deliveryWebviewClientScript() {
   const vscode = acquireVsCodeApi();
+  const operational = createOperationalClient(vscode);
   const $ = id => document.getElementById(id);
   let startTime = Date.now();
   let timerId = null;
@@ -459,15 +444,7 @@ function deliveryWebviewClientScript() {
     $('elapsed').textContent = mins > 0 ? `${mins}m ${secs}s` : `${secs}s`;
   }
 
-  function appendLog(text, kind) {
-    const row = document.createElement('div');
-    row.className = 'log-row ' + (kind || '');
-    const ts = new Date().toLocaleTimeString();
-    row.textContent = `[${ts}] ${text}`;
-    const box = $('log');
-    box.appendChild(row);
-    box.scrollTop = box.scrollHeight;
-  }
+  function appendLog(text, kind) { operational.activity(text, kind); }
 
   function setBusy(isBusy, bannerText) {
     running = isBusy;
@@ -533,19 +510,11 @@ function deliveryWebviewClientScript() {
       appendLog(data.message || 'Started operation', 'info');
       return;
     }
+    if(data.type === 'workflowSnapshot') { operational.render(data.snapshot); return; }
+    if(data.type === 'recovery') { operational.renderRecovery(data.view); return; }
     if(data.type === 'activity') {
       $('liveBanner').textContent = data.message;
-      if(data.checkLabel && data.checkState) {
-        const checksBox = $('checks');
-        let pill = Array.from(checksBox.children).find(el => el.dataset.checkLabel === data.checkLabel);
-        if(!pill) {
-          pill = document.createElement('span');
-          pill.dataset.checkLabel = data.checkLabel;
-          checksBox.appendChild(pill);
-        }
-        pill.className = 'pill check-' + String(data.checkState).toLowerCase();
-        pill.textContent = `${data.checkLabel}: ${data.checkState}`;
-      }
+      if(data.kind === 'ci') { $('liveBanner').textContent = 'Watching required CI checks'; return; }
       appendLog(data.message, data.kind || 'step');
       return;
     }
@@ -656,14 +625,9 @@ function deliveryWebviewClientScript() {
       }
 
       const checksBox = $('checks');
-      checksBox.replaceChildren();
-      for(const c of v.checks) {
-        const pill = document.createElement('span');
-        pill.dataset.checkLabel = c.label;
-        pill.className = 'pill check-' + c.state.toLowerCase();
-        pill.textContent = `${c.label}: ${c.state}`;
-        checksBox.appendChild(pill);
-      }
+      checksBox.textContent = v.checks.length ? 'Required CI gate: ' +
+        (v.cockpitState === 'PR_READY_TO_MERGE' ? 'Passed' :
+          v.cockpitState === 'PR_CHECKS_FAILED' ? 'Failed' : 'See delivery status') : '';
 
       const linksBox = $('links');
       linksBox.replaceChildren();
@@ -735,6 +699,7 @@ function renderDeliveryCockpitHtml() {
   .log-row { padding: 2px 0; white-space: pre-wrap; word-break: break-word; }
   .log-row.err { color: #ff7b72; }
   .log-row.ok { color: #3fb950; }
+${operationalCockpit.styles}
 </style>
 </head>
 <body>
@@ -778,18 +743,19 @@ function renderDeliveryCockpitHtml() {
     <div id="checks" class="pills"></div>
     <div id="links" class="pills"></div>
   </div>
+  ${operationalCockpit.markup}
   <details open>
     <summary style="cursor:pointer;font-size:12px;font-weight:600;margin-bottom:6px;">Live Activity Stream</summary>
     <div id="log" class="log-box"></div>
   </details>
-  <script nonce="${nonce}">(${deliveryWebviewClientScript.toString()})();</script>
+  <script nonce="${nonce}">const createOperationalClient = ${operationalCockpit.createOperationalClient.toString()}; (${deliveryWebviewClientScript.toString()})();</script>
 </body>
 </html>`;
 }
 
 async function openDeliveryCockpit({
   vscode, root, helper, channel, verifyRoot, panels, deps,
-  launchCopilotTerminal, finalizeUpdate, initialWorkItem, autoRunReview,
+  launchCopilotTerminal, finalizeUpdate, initialWorkItem, autoRunReview, recoveryHost,
 }) {
   const validSlug = safeDeliverySlug;
   const existing = panels.get(root);
@@ -820,6 +786,45 @@ async function openDeliveryCockpit({
   const post = msg => {
     if(!disposed) void panel.webview.postMessage(msg);
   };
+  const recovery = recoveryHost && operationalCockpit.createRecoveryController({
+    ...recoveryHost, post,
+    inspect:async (report,signal)=>{
+      await verifyRoot();
+      const slug=validSlug(report.deliverySubject?.workItem);
+      if(!slug)throw Error('Delivery recovery subject unavailable');
+      const executable=process.platform==='win32'?'python':'python3';
+      const fresh=await (deps?.observeRecovery || operationalCockpit.observeRecovery)(
+        execFile,root,executable,['-B',helper,'deliver','--cockpit-status','--work-item',slug],signal);
+      await verifyRoot();
+      return fresh;
+    },
+  });
+  const recoverySettings = recoveryHost?.watch?.(()=>recovery?.update(currentReport));
+
+  let observer = null, observationRepo = null;
+  function updateObservation(payload, report = currentReport) {
+    const repo = report?.repo;
+    if(typeof repo !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9-]*\/[A-Za-z0-9_.-]+$/.test(repo)) return;
+    if(observationRepo !== repo) {
+      observer?.dispose();
+      observationRepo = repo;
+      const reader = deps?.workflowRead || operationalCockpit.ghReader(root);
+      observer = operationalCockpit.createWorkflowObserver({
+        allowedRepos:[repo], post, read:async endpoint=>{ await verifyRoot(); return reader(endpoint); },
+      });
+      observer.setVisible(panel.visible !== false);
+    }
+    const subject = report?.deliverySubject;
+    const workItem = validSlug(payload?.workItem);
+    if(payload?.schemaVersion !== 1 || !workItem || (selectedWorkItem && workItem !== selectedWorkItem)) {
+      observer.setContexts(String(subject?.workItem || '') + ':' + String(subject?.head || ''), []);
+      return;
+    }
+    const contexts = operationalCockpit.normalizeContexts(payload.contexts, [repo]);
+    const head = contexts[0]?.head;
+    observer.setContexts(workItem + ':' + String(head || ''), contexts.filter(c=>c.head===head));
+  }
+  panel.onDidChangeViewState?.(event=>observer?.setVisible(event.webviewPanel.visible));
 
   const stopActive = () => {
     const prev = activeRun;
@@ -829,6 +834,7 @@ async function openDeliveryCockpit({
 
   function runStream(subcommandArgs, startMessage, onCompleteReport, onCleanup) {
     stopActive();
+    recovery?.update(null);
     let child = null;
     let timer = null;
     const cleanupOnce = () => {
@@ -853,6 +859,7 @@ async function openDeliveryCockpit({
       if(activeRun !== token) return;
       stopActive();
       currentReport = null;
+      observer?.clear();
       allowedLinks = [];
       allowedArtifacts = [];
       channel.appendLine(`Deliver: ${msg}`);
@@ -869,7 +876,9 @@ async function openDeliveryCockpit({
             const text = DELIVERY_PHASE_LABELS[ev.phase] || `Stage: ${ev.phase}`;
             post({type:'activity', message:text, kind:'step'});
           } else if(ev.event === 'substep' || ev.event === 'heartbeat') {
-            post({type:'activity', message:String(ev.message || ''), kind:'step'});
+            post({type:'activity', message:String(ev.message || ''), kind:ev.event === 'heartbeat' ? 'heartbeat' : 'step'});
+          } else if(ev.event === 'workflow_context') {
+            updateObservation(ev);
           } else if(ev.event === 'ci_poll') {
             const label = `${ev.target}: ${ev.state}${ev.pr ? ` (PR #${ev.pr})` : ''}`;
             post({
@@ -924,9 +933,11 @@ async function openDeliveryCockpit({
             } else if(view.workItem) {
               selectedWorkItem = view.workItem;
             }
+            updateObservation(finalEvent.report.workflowContext, finalEvent.report);
             allowedLinks = links;
             allowedArtifacts = localArtifacts;
             post({type:'report', view});
+            recovery?.update(currentReport);
             if(onCompleteReport && code === 0) {
               void onCompleteReport(finalEvent.report);
             }
@@ -942,6 +953,7 @@ async function openDeliveryCockpit({
 
   function loadStatus(workItemOverride, afterLoad) {
     const targetItem = validSlug(workItemOverride) || selectedWorkItem;
+    if(targetItem && targetItem !== currentReport?.deliverySubject?.workItem) observer?.clear();
     const args = ['deliver', '--cockpit-status'];
     if(targetItem) args.push('--work-item', targetItem);
     runStream(args, 'Inspecting local Git, receipts & GitHub state…', afterLoad);
@@ -959,6 +971,7 @@ async function openDeliveryCockpit({
   async function handleAction(actionId, closureValue) {
     if(!currentReport || activeRun) return;
     const report = currentReport;
+    recovery?.cancel();
     await verifyRoot();
     const slug = validSlug(report.deliverySubject?.workItem) || selectedWorkItem;
 
@@ -1123,7 +1136,9 @@ async function openDeliveryCockpit({
     }
     if(msg.type === 'cancel') {
       stopActive();
+      recovery?.update(null);
       currentReport = null;
+      observer?.clear();
       allowedLinks = [];
       allowedArtifacts = [];
       post({type:'error', message:'Operation cancelled locally. Click Refresh Status to inspect live state.'});
@@ -1133,6 +1148,8 @@ async function openDeliveryCockpit({
       loadStatus(msg.workItem);
       return;
     }
+    if(msg.type === 'diagnoseRecovery' && !activeRun) { await recovery?.diagnose(msg.id); return; }
+    if(msg.type === 'cancelRecovery') { recovery?.cancel(); return; }
     if(msg.type === 'selectTicket') {
       const next = validSlug(msg.workItem);
       if(next) {
@@ -1149,6 +1166,12 @@ async function openDeliveryCockpit({
       } catch(err) {
         post({type:'error', message:err instanceof Error ? err.message : 'Action failed.'});
       }
+      return;
+    }
+    if(msg.type === 'openWorkflowLink' && typeof msg.key === 'string') {
+      const url = observer?.link(msg.key);
+      if(!url) return;
+      try { await verifyRoot(); if(!disposed && observer?.link(msg.key)===url) await vscode.env.openExternal(vscode.Uri.parse(url)); } catch { post({type:'error', message:'Unable to open verified workflow link.'}); }
       return;
     }
     if(msg.type === 'openLink' && typeof msg.key === 'string') {
@@ -1236,6 +1259,9 @@ async function openDeliveryCockpit({
   panels.set(root, entry);
   panel.onDidDispose(() => {
     disposed = true;
+    recovery?.cancel();
+    recoverySettings?.dispose();
+    observer?.dispose();
     stopActive();
     listener.dispose();
     panels.delete(root);
@@ -1838,180 +1864,6 @@ function usageStatusPresentation(summary,state,scopeName) {
   return finish('$(graph) '+prefix+': '+subtitle);
 }
 
-// Independent of the minute-based status bar. The user explicitly selects
-// one Issue in one verified repository; no native chat/branch guessing.
-function issueUsageNumber(value) {
-  return Number.isSafeInteger(value)&&value>0&&value<=2147483647;
-}
-function validAttributionTotals(value) {
-  if(!validUsageTotals(value,1_000_000)||!Number.isSafeInteger(value.sessions)||
-     value.sessions<0||value.sessions>value.calls||Boolean(value.calls)!==Boolean(value.sessions)) return false;
-  if(!value.calls) return value.firstObserved===null&&value.lastObserved===null;
-  return Boolean(usageDisplayTime(value.firstObserved)&&usageDisplayTime(value.lastObserved))&&
-    Date.parse(value.firstObserved)<=Date.parse(value.lastObserved);
-}
-function parseIssueUsage(raw,repository,issue=null) {
-  const invalid=()=>{throw Error('Unsupported or out-of-scope Issue usage report');};
-  if(typeof raw!=='string'||raw.length>512_000) invalid();
-  let value;
-  try {value=JSON.parse(raw);} catch {invalid();}
-  if(!value||value.repository!==repository) invalid();
-  if(value.status==='disabled') return {status:'disabled'};
-  if(value.schemaVersion!==1||value.scope!==(issue===null?'repository':'issue')||value.issue!==issue||
-     !['ok','partial'].includes(value.status)||!validAttributionTotals(value.totals)||
-     value.retentionDays!==180||value.eventCapacity!==1_000_000||
-     !value.refresh||!['ok','partial','disabled','native-unavailable','retry','capacity','unavailable-or-busy',
-       'hook-ready','hook-conflict','hook-missing','hook-unavailable','hook-disabled'].includes(value.refresh.status)) invalid();
-  const c=value.coverage;
-  if(!c||c.scope!=='repository'||c.completeProviderCoverage!==false||
-     !['observedCalls','attributedCalls','unattributedCalls','conflictingCalls'].every(k=>
-       Number.isSafeInteger(c[k])&&c[k]>=0&&c[k]<=value.eventCapacity)||
-     c.attributedCalls+c.unattributedCalls!==c.observedCalls||c.conflictingCalls>c.unattributedCalls||
-     (issue===null?value.totals.calls!==c.observedCalls:value.totals.calls>c.attributedCalls)) invalid();
-  if(!Array.isArray(value.workspaceCoverage)||value.workspaceCoverage.length!==1) invalid();
-  const w=value.workspaceCoverage[0];
-  if(w?.repository!==repository||
-     !['enrolledWorkspaces','refreshedWorkspaces','pendingWorkspaces'].every(k=>Number.isSafeInteger(w[k])&&w[k]>=0)||
-     w.enrolledWorkspaces<1||w.refreshedWorkspaces>w.enrolledWorkspaces||w.pendingWorkspaces>w.enrolledWorkspaces||
-     (w.oldestRefresh!==null&&!usageDisplayTime(w.oldestRefresh))) invalid();
-  const labels={
-    models:r=>typeof r.model==='string'&&/^[a-z0-9.\-]{1,48}$/.test(r.model),
-    phases:r=>r.phase===null||['analyze','plan','implement','review','unblock','deliver','work','mixed','unknown'].includes(r.phase),
-    sessions:r=>typeof r.session==='string'&&/^session-[0-9a-f]{16}$/.test(r.session),
-    issues:r=>r.repo===repository&&(r.issue===null||issueUsageNumber(r.issue))&&(issue===null||r.issue===issue),
-  };
-  for(const [name,validLabel] of Object.entries(labels)) {
-    const rows=value[name];
-    if(!Array.isArray(rows)||rows.length>50||typeof value[name+'Truncated']!=='boolean'||
-       !rows.every(r=>validAttributionTotals(r)&&r.calls>0&&r.calls<=value.totals.calls&&validLabel(r))||
-       rows.reduce((sum,r)=>sum+r.calls,0)>value.totals.calls) invalid();
-  }
-  const numbers=value.issues.map(r=>r.issue);
-  if(new Set(numbers).size!==numbers.length) invalid();
-  return value;
-}
-function issueUsageDetail(report) {
-  const total=report.totals,c=report.coverage,w=report.workspaceCoverage[0];
-  const lines=[
-    report.repository+'#'+report.issue+' — observed Copilot cost so far',
-    total.calls?usageSubtotal(total):'No attributed observations in the retained data; cost unknown.',
-    total.sessions+' observed associated sessions · '+total.calls+' attributed calls',
-    'Observation period (UTC): '+(total.calls?total.firstObserved+' – '+total.lastObserved:'unavailable'),
-    'Retained history: '+report.retentionDays+' days; '+report.eventCapacity.toLocaleString('en-US')+' event capacity.',
-    'Refresh: '+report.status+' ('+report.refresh.status+'); only the selected workspace was reconciled.',
-    'Repository coverage: '+c.attributedCalls+' attributed / '+c.observedCalls+' observed calls; '+
-      c.unattributedCalls+' unattributed ('+c.conflictingCalls+' conflicting). These are repository-wide, not Issue totals.',
-    'Workspaces: '+w.refreshedWorkspaces+'/'+w.enrolledWorkspaces+' previously refreshed; '+w.pendingWorkspaces+' pending.',
-    'Other opted-in workspaces may be stale. Oldest recorded refresh: '+(w.oldestRefresh||'unavailable'),
-    ...usageCoverage(total),
-    'Observed Copilot only, approximate USD—not billed charges or total engineering cost. ChatGPT, Codex and unobserved usage are excluded.',
-  ];
-  for(const [name,key] of [['models','model'],['phases','phase'],['sessions','session']]) {
-    lines.push('',name[0].toUpperCase()+name.slice(1)+':');
-    for(const row of report[name]) lines.push('  '+(row[key]||'unknown')+' — '+usageSubtotal(row)+' · '+row.calls+' calls');
-    if(report[name+'Truncated']) lines.push('  Additional breakdown rows omitted; totals include them.');
-    if(!report[name].length) lines.push('  No observations.');
-  }
-  return lines;
-}
-
-const ISSUE_USAGE_MARKER = '<!-- project-forge-issue-cost-summary:v1 -->';
-const ISSUE_USAGE_COMMENT_HEADING = '### Observed Copilot Issue cost';
-function issueUsageComment(report) {
-  const total=report.totals;
-  if(!total?.calls) return null;
-  const usd=total.usdEquivalent;
-  const cost=usd===null?'unknown':usd>0&&usd<0.0001?'< $0.0001':'~$'+usd.toFixed(4);
-  const tokens=total.tokens===null?'unknown':total.tokens.toLocaleString('en-US');
-  const incomplete=report.status!=='ok'||report.refresh.status!=='ok'||
-    report.workspaceCoverage[0].pendingWorkspaces>0;
-  return [
-    ISSUE_USAGE_MARKER, ISSUE_USAGE_COMMENT_HEADING, '',
-    `- Approximate USD: ${cost}${usd!==null&&total.nano_aiu.missing?' (partial)':''}`,
-    `- Tokens: ${tokens}${total.tokens!==null&&!total.tokensComplete?' (partial)':''}`,
-    `- Observed associated sessions: ${total.sessions}; attributed calls: ${total.calls}`,
-    `- Observed dates (UTC): ${new Date(total.firstObserved).toISOString().slice(0,10)} to ${new Date(total.lastObserved).toISOString().slice(0,10)}`,
-    '',
-    ...(incomplete?['Local reconciliation is incomplete; the subtotal may be stale or partial.']:[]),
-    'The subtotal may not include the latest observations.',
-    'Retained, attributed Copilot observations only. Unobserved or unattributed usage and other providers are excluded, not zero. This is not billed cost or total engineering cost.',
-  ].join('\n');
-}
-
-async function issueUsageGitHub(root, execute, method, endpoint, extra=[], body) {
-  const result=await execute('gh',['api','--hostname','github.com','--method',method,endpoint,...extra],root,15000,body);
-  const failure=method==='GET'?'GitHub Issue summary verification failed':
-    'Comment write could not be verified; inspect the Issue before trying again';
-  if(!result.ok) throw Error(failure);
-  try {return JSON.parse(result.value);} catch {throw Error(failure);}
-}
-
-async function issueUsageTarget(root, execute, repository, issue) {
-  const get=endpoint=>issueUsageGitHub(root,execute,'GET',endpoint);
-  const repo=await get('repos/'+repository), owner=await get('user');
-  if(!repo||repo.private!==true||repo.visibility!=='private'||repo.owner?.type!=='User'||
-     !Number.isSafeInteger(repo.id)||repo.id<=0||!Number.isSafeInteger(owner?.id)||owner.id<=0||
-     owner.id!==repo.owner.id||typeof owner.login!=='string'||
-     owner.login.toLowerCase()!==repository.split('/')[0]||
-     typeof repo.full_name!=='string'||repo.full_name.toLowerCase()!==repository)
-    throw Error('Publishing requires the authenticated personal owner of this private GitHub repository');
-  const endpoint=`repos/${repo.full_name}/issues/${issue}`;
-  const url=`https://github.com/${repo.full_name}/issues/${issue}`;
-  const apiUrl=`https://api.github.com/${endpoint}`;
-  const item=await get(endpoint);
-  if(!item||item.pull_request!==undefined||item.number!==issue||
-     !Number.isSafeInteger(item.id)||item.id<=0||item.html_url!==url||
-     item.repository_url!==`https://api.github.com/repos/${repo.full_name}`)
-    throw Error('A genuine Issue in the verified private repository is required');
-  if(!Number.isSafeInteger(item.comments)||item.comments<0||item.comments>2000)
-    throw Error('Managed comment discovery is incomplete; nothing was written');
-  const pages=await issueUsageGitHub(root,execute,'GET',endpoint+'/comments?per_page=100',['--paginate','--slurp']);
-  if(!Array.isArray(pages)||!pages.length||pages.length>20||pages.some(page=>!Array.isArray(page)||page.length>100))
-    throw Error('Managed comment discovery is incomplete; nothing was written');
-  const comments=pages.flat();
-  if(comments.length!==item.comments||comments.some(comment=>typeof comment?.body!=='string'||
-     !Number.isSafeInteger(comment.id)||comment.id<=0)||new Set(comments.map(comment=>comment.id)).size!==comments.length)
-    throw Error('Managed comment discovery is incomplete; nothing was written');
-  const matches=comments.filter(comment=>comment.body.includes(ISSUE_USAGE_MARKER));
-  const existing=matches[0];
-  if(matches.length>1||(existing&&(!existing.body.startsWith(ISSUE_USAGE_MARKER+'\n'+ISSUE_USAGE_COMMENT_HEADING+'\n')||
-     !verifiedIssueUsageComment(existing,owner.id,apiUrl,url))))
-    throw Error('An ambiguous or foreign managed comment exists; nothing was written');
-  return {repoId:repo.id,ownerId:owner.id,ownerLogin:owner.login,issueId:item.id,endpoint,apiUrl,url,
-    comment:existing?{id:existing.id,body:existing.body,updated:existing.updated_at}:null};
-}
-
-function verifiedIssueUsageComment(comment, ownerId, apiUrl, issueUrl) {
-  return Number.isSafeInteger(comment?.id)&&comment.id>0&&comment.user?.id===ownerId&&
-    comment.issue_url===apiUrl&&comment.html_url===`${issueUrl}#issuecomment-${comment.id}`&&
-    typeof comment.updated_at==='string'&&Number.isFinite(Date.parse(comment.updated_at));
-}
-
-async function withIssueUsagePublishGuard(target, publish) {
-  const parent=path.join(os.homedir(),'.project-forge');
-  if(typeof process.getuid!=='function'||!path.isAbsolute(parent))
-    throw Error('Local Issue summary publish guard unavailable');
-  fs.mkdirSync(parent,{recursive:true,mode:0o700});
-  if(fs.realpathSync(parent)!==parent) throw Error('Local Issue summary publish guard unavailable');
-  const root=path.join(parent,'issue-cost-publish');
-  fs.mkdirSync(root,{recursive:true,mode:0o700});
-  const directory=fs.lstatSync(root);
-  if(!directory.isDirectory()||directory.uid!==process.getuid()||(directory.mode&0o077)!==0)
-    throw Error('Local Issue summary publish guard unavailable');
-  const lock=path.join(root,`issue-cost-${target.repoId}-${target.issueId}.lock`);
-  let fd;
-  try {fd=fs.openSync(lock,'wx',0o600);}
-  catch(error) {
-    if(error.code!=='EEXIST') throw error;
-    throw Error(`Issue summary publication is active. If no window is publishing, inspect the Issue and then remove the stale lock ${lock}`);
-  }
-  try {return await publish();}
-  finally {
-    try {fs.closeSync(fd);}
-    finally {fs.unlinkSync(lock);}
-  }
-}
-
 function activateUsageStatusBar(context,vscode,{getScope,readSummary,clock=Date.now,schedule=setTimeout,cancel=clearTimeout}) {
   if(!context.workspaceState||!context.globalState||!vscode.window.createStatusBarItem||!vscode.window.onDidChangeWindowState)
     return null;
@@ -2327,12 +2179,11 @@ function activateConsole(context, vscode, deps) {
       const verified=await Promise.all(roots.map(releaseSource));
       roots=roots.filter((_folder,index)=>verified[index]);
     }
-    if (LOCAL_DEPLOY_ACTIONS.has(action)) roots = roots.filter(f=>rolloutAvailable(f.uri.fsPath));
+    if(action==='publish') roots=roots.filter(f=>Boolean(publishOptIn(f.uri.fsPath)));
     if (action === 'openSpec') roots = roots.filter(f => workspaceSpecs(f.uri.fsPath).length>0);
     if (action === 'copyUnblock') roots = roots.filter(f => workspaceBlockers(f.uri.fsPath).length>0);
     if (action === 'workflowCheatSheet') roots = roots.filter(f => Boolean(safeFile(f.uri.fsPath, 'WORKFLOW.md')));
-    if (!roots.length) throw Error(LOCAL_DEPLOY_ACTIONS.has(action) ? 'Dedicated rollout declaration or Core helper unavailable' :
-      action === 'deliver' ? 'Delivery helper unavailable' :
+    if (!roots.length) throw Error(action === 'deliver' ? 'Delivery helper unavailable' :
       action === 'openSpec' ? 'No workspace spec is available' : action === 'workflowCheatSheet' ?
         'WORKFLOW.md is unavailable in this workspace' : 'Open a supported Project Forge workspace');
     if (TEST_ACTIONS.has(action)) {
@@ -2495,56 +2346,6 @@ function activateConsole(context, vscode, deps) {
     if(!target) return {ok:false,error:'Supported helper not present'};
     const executable=process.platform==='win32'?'python':'python3';
     return command(executable,['-B',target,...args],root,timeout);
-  }
-  async function updateWorkflow(root,args) {
-    const target=safeFile(root,'tools/project-forge-core/forge_cli.py');
-    if(!target) throw Error('Update helper unavailable');
-    const executable=process.platform==='win32'?'python':'python3';
-    let output;
-    try {
-      const result=await (deps.updateExec||execFileAsync)(executable,['-B',target,'update-workflow',...args],{
-        cwd:root,encoding:'utf8',timeout:1800000,maxBuffer:MAX_OUTPUT,windowsHide:true,
-        env:{...process.env,GH_PROMPT_DISABLED:'1',GIT_TERMINAL_PROMPT:'0',GH_NO_UPDATE_NOTIFIER:'1'},
-      });
-      output=result.stdout;
-    } catch(error) {
-      let failure;
-      try {failure=JSON.parse(error.stdout);} catch {}
-      const steps=['observe','prepare_branch','apply_package','migrate_consumer','apply_readiness','verify_update','commit_and_receipt'];
-      if(failure?.status==='FAILED'&&steps.includes(failure.failedStep)) {
-        const completed=Array.isArray(failure.completedSteps)
-          ? failure.completedSteps.filter(step=>steps.includes(step)) : [];
-        channel.appendLine(`Update interrupted at ${failure.failedStep}; completed: ${completed.join(', ')||'none'}.`);
-        channel.show(true);
-        throw Error(`Update interrupted at ${failure.failedStep}; inspect status and retry the same version and integrity.`);
-      }
-      throw Error('Update failed or was interrupted; inspect update-workflow --status --json before retrying.');
-    }
-    try {return JSON.parse(output);} catch {throw Error('Update response is invalid');}
-  }
-  async function localDeploy(folder,stop) {
-    const root=folder.uri.fsPath, helper='tools/project-forge-core/forge_cli.py';
-    const common=['deploy','local','--json',...(stop?['--stop']:[])];
-    if(!stop) {
-      channel.appendLine('Preparing one declared local build and read-only inspections. The enrolled runtime and data will not change before confirmation.');
-      channel.show(true);
-    }
-    const prepared=await python(root,helper,[...common,'--prepare'],1800000);
-    ensureSelected(folder);
-    if(!prepared.ok) throw Error('Local rollout preparation refused; verify the installed kit and LOCAL_ROLLOUT.json');
-    const plan=JSON.parse(prepared.value);
-    const detail=rolloutConfirmation(plan,stop);
-    const action=stop?'Stop Local':'Deploy Local';
-    if(await vscode.window.showWarningMessage(detail,{modal:true},action)!==action) return;
-    ensureSelected(folder);
-    const result=await python(root,helper,[...common,'--apply','--expected-state',plan.expectedState,
-      ...(stop?[]:['--no-build','--image',plan.successorImage])],1800000);
-    ensureSelected(folder);
-    if(!result.ok) throw Error(action+' failed or was refused; run the local CLI for structured step evidence');
-    const evidence=JSON.parse(result.value);
-    if(evidence.failedStep||evidence.state!==(stop?'enrolled-stopped':'ready'))
-      throw Error(action+' did not verify completion');
-    await notify(stop?'Exact enrolled app stopped':'Exact enrolled successor returned HTTPS 200');
   }
   function routingDetails(report) {
     const targets=[];
@@ -2899,6 +2700,16 @@ function activateConsole(context, vscode, deps) {
     const slug=blockerName.exec(path.posix.basename(relative))[1].toLowerCase();
     await launchCopilotForFolder(folder,'unblock',slug);
   }
+  const recoveryHost={
+    settings:()=>{
+      const settings=vscode.workspace.getConfiguration('projectForge.recovery');
+      return {enabled:settings.get('enabled',false),model:settings.get('model',null),effort:settings.get('effort',null)};
+    },
+    createAdapter:host=>require('./cockpit/recovery-sdk.cjs').nativeRecovery(context.globalStorageUri?.fsPath,host),
+    watch:notify=>vscode.workspace.onDidChangeConfiguration?.(event=>{
+      if(event.affectsConfiguration('projectForge.recovery'))notify();
+    }),
+  };
   async function deliver(folder,workItem,autoRunReview=false) {
     const root=folder.uri.fsPath;
     const relative=isSource(root)?'tools/dev/forge.py':'tools/project-forge-core/forge_cli.py';
@@ -2923,6 +2734,7 @@ function activateConsole(context, vscode, deps) {
       finalizeUpdate:version=>updateForge(folder,version),
       initialWorkItem:workItem,
       autoRunReview,
+      recoveryHost,
     });
   }
   const releasePanels=new Map();
@@ -2960,6 +2772,8 @@ function activateConsole(context, vscode, deps) {
       createEventParser,
       resolveCopilotCommand,
       openDeliveryCockpitForWorkItem:workItem=>deliver(folder,workItem,false),
+      operationalCockpit,
+      recoveryHost,
     });
   }
   const stableByRoot=new Map();
@@ -3097,6 +2911,58 @@ function activateConsole(context, vscode, deps) {
     if(unverified)await refuse(outcomes.join(' '));
     else await notify(outcomes.join(' '));
   }
+  // One native Cockpit, bound to the exact trusted invoking workspace.
+  let usageCockpit;
+  context.subscriptions.push({dispose(){usageCockpit?.dispose();}});
+  async function cockpitScope(folder) {
+    const get=()=>{
+      const scope=usageScope();
+      if(!nativeRemoteWsl(vscode)||!scope||scope.root!==folder.uri.fsPath||
+         !sameFolder(vscode.workspace.workspaceFolders?.[0],folder))return null;
+      if(!isSource(scope.root)&&installedVersion(scope.root)==='Installed package unknown')return null;
+      const target=safeFile(scope.root,scope.helper);
+      if(!target||fs.realpathSync(target)!==target||fs.statSync(target).size>2*1024*1024)return null;
+      // The extension is shared by every window; older project helpers keep the text report.
+      const source=fs.readFileSync(target);
+      if(!source.includes('--cockpit-report'))return null;
+      return {...scope,target,helperHash:createHash('sha256').update(source).digest('hex')};
+    };
+    try {
+      const before=get();
+      if(!before)return null;
+      await rootGit(before.root,command);
+      const [raw,effective]=await Promise.all([
+        command('git',['config','--get-all','remote.origin.url'],before.root,3000),
+        command('git',['remote','get-url','origin'],before.root,3000)
+      ]);
+      const repo=raw.ok&&repositoryFromOrigin(raw.value)?.toLowerCase();
+      const actual=effective.ok&&repositoryFromOrigin(effective.value)?.toLowerCase();
+      const after=get();
+      if(!repo||repo!==actual||!after||after.key!==before.key||
+         after.target!==before.target||after.helperHash!==before.helperHash||
+         (isSource(before.root)&&(!isSourceOrigin(raw.value)||!isSourceOrigin(effective.value))))return null;
+      return {...after,repo};
+    } catch {return null;}
+  }
+  async function openUsageCockpit(folder) {
+    if(!nativeRemoteWsl(vscode)||!context.extensionUri||
+       typeof vscode.window.createWebviewPanel!=='function')return false;
+    const scope=await cockpitScope(folder);
+    if(!scope){usageCockpit?.dispose();return false;}
+    try {
+      const {sameScope,openCockpit}=require('./cockpit/host.cjs');
+      if(usageCockpit&&sameScope(usageCockpit.scope,scope)){
+        usageCockpit.reveal();return true;
+      }
+      usageCockpit?.dispose();
+      let opened;
+      opened=openCockpit({vscode,context,scope,verify:()=>cockpitScope(folder),
+        fetchMetadata:selected=>require('./cockpit/metadata.cjs').fetchMetadata(command,scope.root,selected),
+        fallback:()=>usageFlags(folder),onDispose:()=>{if(usageCockpit===opened)usageCockpit=undefined;}});
+      usageCockpit=opened;
+      return true;
+    } catch {return false;}
+  }
   async function usageFlags(folder) {
     ensureSelected(folder);
     const root=folder.uri.fsPath, helper=usageHelper(root);
@@ -3110,158 +2976,93 @@ function activateConsole(context, vscode, deps) {
     channel.show(true);
   }
 
-  async function issueUsage(folder) {
-    const root=folder.uri.fsPath,helper=usageHelper(root);
-    const verify=async()=>{
-      ensureSelected(folder);
-      await rootGit(root,command);
-      const origin=await command('git',['remote','get-url','origin'],root,3000);
-      const repo=origin.ok&&repositoryFromOrigin(origin.value)?.toLowerCase();
-      ensureSelected(folder);
-      if(!repo||!safeFile(root,helper))throw Error('Verified local Forge GitHub workspace required');
-      return repo;
-    };
-    const repo=await verify();
-    const read=async(issue=null)=>{
-      if(await verify()!==repo)throw Error('Workspace repository changed');
-      const args=['usage','--attribution-report','--json'];
-      if(issue!==null)args.push('--issue',String(issue));
-      const result=await python(root,helper,args,60000);
-      if(!result.ok)throw Error('Issue attribution unavailable; check forge usage --attribution status');
-      if(await verify()!==repo)throw Error('Workspace repository changed');
-      return parseIssueUsage(result.value,repo,issue);
-    };
-    const report=await read();
-    if(report.status==='disabled'){
-      await notify('Issue attribution is disabled for this workspace. Enable explicitly with forge usage --attribution enable.');
-      return;
-    }
-    const items=[{label:'$(search) Enter an Issue number…',manual:true}];
-    // A verified local receipt is evidence of the delivery subject, not of an
-    // active Copilot chat. No branch-name/spec filename fallback.
-    let receipt;
-    try {receipt=await localDeliveryReceipt(root,command);}
-    catch {channel.appendLine('Current delivery shortcut unavailable; select or enter an Issue number.');}
-    const current=receipt&&receipt.repo.toLowerCase()===repo&&workItemFromBranch(receipt.branch)===receipt.subject&&
-      /^[1-9]\d{0,9}$/.test(receipt.subject)?Number(receipt.subject):null;
-    if(issueUsageNumber(current))items.push({label:'$(target) Issue #'+current+' — cost so far',
-      description:'Verified current delivery subject',issue:current});
-    for(const row of report.issues)if(row.issue!==null&&row.issue!==current)items.push({
-      label:'Issue #'+row.issue,description:usageSubtotal(row),detail:row.sessions+' associated sessions',issue:row.issue});
-    if(await verify()!==repo)throw Error('Workspace repository changed');
-    const selected=await vscode.window.showQuickPick(items,{placeHolder:
-      repo+' — '+(report.issuesTruncated?'bounded retained list; enter any Issue number':'select an Issue or enter its number')});
-    if(!selected)return;
-    let issue=selected.issue;
-    if(selected.manual){
-      const input=await vscode.window.showInputBox({prompt:'Issue number in '+repo,
-        validateInput:value=>/^[1-9]\d{0,9}$/.test(value)&&issueUsageNumber(Number(value))?undefined:'Enter a positive Issue number'});
-      if(input===undefined)return;
-      if(!/^[1-9]\d{0,9}$/.test(input)||!issueUsageNumber(Number(input))) throw Error('Invalid Issue number');
-      issue=Number(input);
-    }
-    if(!issueUsageNumber(issue))throw Error('Invalid Issue number');
-    const detail=await read(issue);
-    if(detail.status==='disabled'){await notify('Issue attribution is now disabled');return;}
-    if(await verify()!==repo)throw Error('Workspace repository changed');
-    for(const line of issueUsageDetail(detail))channel.appendLine(line);
-    channel.show(true);
-    const body=issueUsageComment(detail);
-    if(body) void offerIssueUsagePublish(folder,repo,issue,body,read,verify).catch(error=>
-      refuse(error instanceof Error&&!error.code?error.message:'Issue summary publication unavailable; inspect the Issue before retrying'));
-  }
-
-  async function offerIssueUsagePublish(folder,repo,issue,body,read,verify) {
-    const action='Publish Issue Cost Summary';
-    if(await vscode.window.showInformationMessage('Project Forge: Issue cost detail is in Output.',action)!==action) return;
-    const root=folder.uri.fsPath;
-    const verifyOrigin=async()=>{
-      const origin=await command('git',['config','--get-all','remote.origin.url'],root,3000);
-      if(!origin.ok||repositoryFromOrigin(origin.value)?.toLowerCase()!==repo||await verify()!==repo)
-        throw Error('Workspace repository changed; nothing was written');
-    };
-    await verifyOrigin();
-    const target=await issueUsageTarget(root,command,repo,issue);
-    if(target.comment?.body===body) {
-      await notify('The managed Issue cost summary is already up to date.');
-      return;
-    }
-    const verb=target.comment?'Update':'Create';
-    const confirmation=`${verb} GitHub Comment`;
-    const preview=target.comment?`${target.url}#issuecomment-${target.comment.id}`:target.url;
-    if(await vscode.window.showWarningMessage(`${confirmation} for ${repo}#${issue}?`,{
-      modal:true,detail:`${preview}\nAuthenticated owner: ${target.ownerLogin}\nVisible to everyone with access to this private Issue.\n\n${body}`,
-    },confirmation)!==confirmation) return;
-    await withIssueUsagePublishGuard(target,async()=>{
-      if(issueUsageComment(await read(issue))!==body)
-        throw Error('Observed Issue data changed; reopen the report before publishing');
-      await verifyOrigin();
-      const current=await issueUsageTarget(root,command,repo,issue);
-      if(JSON.stringify(current)!==JSON.stringify(target))
-        throw Error('GitHub Issue, owner or managed comment changed; nothing was written');
-      await verifyOrigin();
-      const endpoint=current.comment?`repos/${repo}/issues/comments/${current.comment.id}`:current.endpoint+'/comments';
-      const saved=await issueUsageGitHub(root,command,current.comment?'PATCH':'POST',endpoint,
-        ['--input','-'],JSON.stringify({body}));
-      if(!verifiedIssueUsageComment(saved,current.ownerId,current.apiUrl,current.url)||
-         (current.comment&&saved.id!==current.comment.id)||saved.body!==body)
-        throw Error('Comment write could not be verified; inspect the Issue before trying again');
-      ensureSelected(folder);
-      channel.appendLine('Verified managed Issue cost comment: '+saved.html_url);
-      channel.show(true);
-      await notify('Managed Issue cost summary '+(current.comment?'updated.':'published.'));
-    });
-  }
-
+  const updatePanels=new Map(), updateEntries=new Map();
+  context.subscriptions.push({dispose(){
+    for(const panel of updatePanels.values()) panel.dispose();
+    updatePanels.clear();
+    // Closing the UI must not cancel a native update already executing.
+  }});
   async function updateForge(folder,requestedVersion) {
     const root=folder.uri.fsPath;
     if(isSource(root)) {
       await notify('Source is the platform implementation workspace; use its existing Git and release workflow, not a consumer package update.');
       return;
     }
+    if(requestedVersion!==undefined&&!/^\d+\.\d+\.\d+$/.test(requestedVersion))throw Error('Invalid verified update target');
     if(installedVersion(root)==='Installed package unknown') throw Error('Package-managed Project baseline unavailable; use existing setup/update guidance');
+    const helper=safeFile(root,'tools/project-forge-core/forge_cli.py');
+    if(!helper)throw Error('Update helper unavailable');
+    async function verifyRoot(){
+      ensureSelected(folder);
+      if(isSource(root)||safeFile(root,'tools/project-forge-core/forge_cli.py')!==helper)
+        throw Error('Update workspace or helper changed');
+      await rootGit(root,command);
+      ensureSelected(folder);
+    }
+    await verifyRoot();
+    let operational;
+    try{operational=require('./operational_cockpit.cjs');}catch{
+      throw Error('Shared operational Cockpit unavailable; use existing Project Forge update CLI guidance.');
+    }
+    const {createUpdateCockpit,createUpdateTransport}=require('./update_cockpit.cjs');
+    const existing=updateEntries.get(root);
+    if(requestedVersion&&existing&&(existing.busy||existing.pending||existing.view?.resumable)&&
+        requestedVersion!==existing.target)throw Error('Another update target is active or resumable; reconcile it first');
+    const previous=updatePanels.get(root);
+    if(previous&&(!requestedVersion||requestedVersion===existing?.target||existing?.busy)){
+      previous.reveal();return;
+    }
+    if(previous)previous.dispose();
+    const entry=existing&&(!requestedVersion||requestedVersion===existing.target)?existing:undefined;
     stableByRoot.delete(folder.uri.toString());
-    const versionArgs=requestedVersion?['--version',requestedVersion]:[];
-    const preview=await updateWorkflow(root,['--status','--json',...versionArgs]);
-    ensureSelected(folder);
-    if(!preview||!['PREVIEW','NOOP','READY'].includes(preview.status)||
-       !/^\d+\.\d+\.\d+$/.test(preview.version||'')||
-       !/^sha512-[A-Za-z0-9+/]{86}==$/.test(preview.integrity||'')||
-       preview.branch!=='work/project-forge-update-'+preview.version||
-       preview.subject!=='pf-update-'+preview.version||!Array.isArray(preview.operations))
-      throw Error('Update preview response is invalid');
-    if(/^\d+\.\d+\.\d+$/.test(preview.stableVersion||'')) stableByRoot.set(folder.uri.toString(),preview.stableVersion);
-    channel.appendLine('Verified Project Forge update preview:');
-    channel.appendLine(JSON.stringify({version:preview.version,integrity:preview.integrity,branch:preview.branch,
-      publicCommit:preview.publicCommit,resumable:preview.resumable,operations:preview.operations,
-      baselineDeltas:preview.baselineDeltas},null,2));
-    channel.show(true);
-    if(preview.status==='NOOP') {
-      await notify('Project Forge is already current; no update is pending.');
-      return;
+    const controller=createUpdateCockpit({vscode,operational,
+      transport: createUpdateTransport(root,helper,deps), verifyRoot,
+      deliver:subject=>deliver(folder,subject),
+      workspace:folder.name, requestedVersion, entry,
+      onStable:version=>stableByRoot.set(folder.uri.toString(),version),
+      onDiagnostics:diagnostic=>{channel.appendLine('Project Forge update status: '+JSON.stringify(diagnostic,null,2));channel.show(true);},
+    });
+    const panel=vscode.window.createWebviewPanel('projectForgeUpdate','Update Project Forge · '+folder.name,
+      vscode.ViewColumn.Active,{enableScripts:true,retainContextWhenHidden:true,localResourceRoots:[]});
+    updateEntries.set(root,controller.state);
+    updatePanels.set(root,panel);
+    panel.onDidDispose(()=>{if(updatePanels.get(root)===panel)updatePanels.delete(root);});
+    controller.attach(panel);
+  }
+  const publishPanels=new Map(),publishEntries=new Map();
+  context.subscriptions.push({dispose(){for(const panel of publishPanels.values())panel.dispose();publishPanels.clear();}});
+  async function openPublish(folder){
+    const root=folder.uri.fsPath, declaration=publishOptIn(root);
+    if(!declaration)throw Error('Valid explicit consumer Publish Cockpit opt-in required');
+    const helper=safeFile(root,'tools/project-forge-core/forge_cli.py');
+    async function verifyRoot(){
+      ensureSelected(folder);
+      if(publishOptIn(root)?.ownerRepo!==declaration.ownerRepo||safeFile(root,'tools/project-forge-core/forge_cli.py')!==helper)
+        throw Error('Publish workspace or opt-in changed');
+      await rootGit(root,command);
+      const [raw,effective]=await Promise.all([command('git',['config','--get-all','remote.origin.url'],root),
+        command('git',['remote','get-url','origin'],root)]);
+      if(!raw.ok||!effective.ok||repositoryFromOrigin(raw.value)!==declaration.ownerRepo||
+          repositoryFromOrigin(effective.value)!==declaration.ownerRepo)throw Error('Exact publisher repository unavailable');
+      ensureSelected(folder);
     }
-    if(preview.status==='READY') {
-      await deliver(folder,preview.subject);
-      return;
-    }
-    const action=`Apply Update ${preview.version} & Open in Delivery Cockpit`;
-    const choice=await vscode.window.showInformationMessage(
-      `Apply Project Forge ${preview.version}?`,
-      {modal:true,detail:`Exact integrity: ${preview.integrity}\nReview the verified path preview in Output.`},
-      action,'Cancel',
-    );
-    if(choice!==action) return;
-    ensureSelected(folder);
-    const result=await updateWorkflow(root,['--apply','--json','--version',preview.version,
-      '--expected-integrity',preview.integrity]);
-    ensureSelected(folder);
-    if(!result||result.status!=='READY'||result.subject!==preview.subject||result.integrity!==preview.integrity)
-      throw Error('Update completion was not verified; inspect status before retrying');
-    channel.appendLine('Update branch and delivery receipt verified: '+result.subject);
-    await deliver(folder,result.subject);
-    if((result.readiness?.reloadRequired===true||result.readiness?.reloadSuggested===true) &&
-       await vscode.window.showInformationMessage('The Project Forge extension may need a reload. Reload VS Code to verify activation.','Reload Window')==='Reload Window')
-      await vscode.commands.executeCommand('workbench.action.reloadWindow');
+    await verifyRoot();
+    const previous=publishPanels.get(root);
+    if(previous){previous.reveal();return;}
+    let operational;
+    try{operational=require('./operational_cockpit.cjs');}catch{throw Error('Shared operational Cockpit unavailable; use existing native publication guidance');}
+    const {createTransport,createController}=require('./publish_cockpit.cjs');
+    const entry=publishEntries.get(root);
+    if(entry&&entry.repository!==declaration.ownerRepo&&entry.busy)throw Error('Previous workspace operation is still active');
+    const controller=createController({vscode,operational,repo:declaration.ownerRepo,verifyRoot,
+      transport:createTransport(root,helper,deps),read:operational.ghReader(root,deps.publishGhExec||execFileAsync),
+      entry:entry?.repository===declaration.ownerRepo?entry:undefined});
+    const panel=vscode.window.createWebviewPanel('projectForgePublish','Publish · '+folder.name,
+      vscode.ViewColumn.Active,{enableScripts:true,localResourceRoots:[],retainContextWhenHidden:true});
+    controller.state.repository=declaration.ownerRepo;publishEntries.set(root,controller.state);
+    publishPanels.set(root,panel);
+    panel.onDidDispose(()=>{if(publishPanels.get(root)===panel)publishPanels.delete(root);});
+    controller.attach(panel);
   }
   async function configureGroups(reset=false) {
     if(!context.globalState) return;
@@ -3286,7 +3087,7 @@ function activateConsole(context, vscode, deps) {
       const root = folder.uri.fsPath;
       await rootGit(root,command);
       ensureSelected(folder);
-      key = folder.uri.toString()+'|'+(LOCAL_DEPLOY_ACTIONS.has(action)?'local-deployment':action);
+      key = folder.uri.toString()+'|'+action;
       if (busy.has(key)) {key=undefined; throw Error('This operation is already running');}
       busy.add(key);
       if(action==='copyReview') {
@@ -3304,8 +3105,8 @@ function activateConsole(context, vscode, deps) {
           throw Error('Review subject changed; refresh the Console');
         }
         await deliver(folder,targetSubject,true);
-      } else if (LOCAL_DEPLOY_ACTIONS.has(action)) {
-        await localDeploy(folder,action==='stopLocal');
+      } else if(action==='publish') {
+        await openPublish(folder);
       } else if (taskActions.has(action)) {
         const task = await chooseTask(folder,action);
         if (!task) return;
@@ -3340,9 +3141,9 @@ function activateConsole(context, vscode, deps) {
       } else if (action==='docs' || action==='learning') {
         await openDocs(folder,action==='learning');
       } else if(action==='usageFlags') {
+        if(!await openUsageCockpit(folder))await usageFlags(folder);
+      } else if(action==='usageText') {
         await usageFlags(folder);
-      } else if(action==='issueUsage') {
-        await issueUsage(folder);
       } else if(action==='toggleUsageStatus') {
         if(!usageStatus)throw Error('Copilot usage status unavailable');
         const enabled=await usageStatus.toggle();
@@ -3424,7 +3225,7 @@ function activateConsole(context, vscode, deps) {
         }
         const groups=GROUPS.filter(g=>!hidden.includes(g.name) &&
           (g.name!=='Testing'||g.actions.some(hasTesting)) &&
-          (g.name!=='Deployment'||roots.some(f=>rolloutAvailable(f.uri.fsPath)))).map(g=>({group:g.name,
+          (g.name!=='Deployment'||roots.some(f=>publishOptIn(f.uri.fsPath)))).map(g=>({group:g.name,
           description:g.name==='Project Forge'&&single?installedVersion(single.uri.fsPath)+(stableByRoot.has(single.uri.toString())?' · stable observed '+stableByRoot.get(single.uri.toString()):''):undefined}));
         if(deliveryShortcuts.length) groups.push({group:'Delivery',deliveryShortcuts});
         return groups;
@@ -3456,13 +3257,13 @@ function activateConsole(context, vscode, deps) {
       let tasks=[],configs=[];
       if(single) {try {tasks=await getTasks();configs=launchConfigs(single);} catch {}}
       function available(id) {
-        if(LOCAL_DEPLOY_ACTIONS.has(id)) return roots.some(f=>rolloutAvailable(f.uri.fsPath));
+        if(id==='publish')return roots.some(f=>Boolean(publishOptIn(f.uri.fsPath)));
         if(id==='deliver') return roots.some(folder=>Boolean(safeFile(folder.uri.fsPath,
           isSource(folder.uri.fsPath)?'tools/dev/forge.py':'tools/project-forge-core/forge_cli.py')));
         if(id==='toggleUsageStatus')return Boolean(usageStatus&&single&&(vscode.workspace.workspaceFolders||[]).length===1&&safeFile(single.uri.fsPath,usageHelper(single.uri.fsPath)));
         if(!single) return true;
         const root=single.uri.fsPath;
-        if(id==='usageFlags'||id==='issueUsage') return Boolean(safeFile(root,usageHelper(root)));
+        if(id==='usageFlags') return Boolean(safeFile(root,usageHelper(root)));
         if(id==='docs'||id==='learning') return documentationChoices(root,id==='learning').length>0;
         if(id==='update') return isSource(root)||installedVersion(root)!=='Installed package unknown';
         if(id==='debug') return configs.length>0;
@@ -3470,7 +3271,7 @@ function activateConsole(context, vscode, deps) {
         return true;
       }
       const hasRelease=group.name==='Project Forge'&&(await Promise.all(roots.map(releaseSource))).some(Boolean);
-      return group.actions.filter(id=>id!=='platformRelease'||hasRelease)
+      return group.actions.filter(id=>(id!=='platformRelease'||hasRelease)&&(id!=='publish'||available(id)))
         .map(id=>ACTIONS.find(a=>a[0]===id)).filter(Boolean).map(a=>({
         action:a, available:available(a[0]),
       }));
@@ -3495,6 +3296,10 @@ function activateConsole(context, vscode, deps) {
   };
   context.subscriptions.push(channel,emitter,vscode.window.registerTreeDataProvider('projectForge.console',tree),
     vscode.workspace.onDidChangeWorkspaceFolders(()=>{
+      const roots=new Set(folders().map(folder=>folder.uri.fsPath));
+      for(const [root,panel] of updatePanels)if(!roots.has(root))panel.dispose();
+      for(const [root,entry] of updateEntries)if(!roots.has(root)&&!entry.busy)updateEntries.delete(root);
+      for(const [root,panel] of publishPanels)if(!roots.has(root))panel.dispose();
       updateSpecWatchers();
       void updateReceiptWatchers();
       refresh();
@@ -3549,7 +3354,7 @@ module.exports={
   installedVersion,toolCompatibility,stableEvidence,compareVersions,observedConsoleActivation,
   coreBaselineStatus,chooseSpecPath,workItemFromSpec,workItemFromBranch,workItemLabel,
   repositoryFromOrigin,validDeliveryReceipt,localDeliveryReceipt,localReviewState,
-  workspaceSpecs,rolloutConfirmation,releaseGateUrl,isSourceOrigin,
+  workspaceSpecs,releaseGateUrl,isSourceOrigin,publishOptIn,
   resolveCopilotCommand,createEventParser,computeDeliverySteps,
-  sanitizeDeliveryViewReport,openDeliveryCockpit,activateUsageStatusBar,parseUsageSummary,usageStatusPresentation,parseIssueUsage,issueUsageDetail,
+  sanitizeDeliveryViewReport,openDeliveryCockpit,activateUsageStatusBar,parseUsageSummary,usageStatusPresentation,
 };

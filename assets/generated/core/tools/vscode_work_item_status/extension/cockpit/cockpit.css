@@ -1,0 +1,109 @@
+:root {
+  color-scheme: light dark;
+  --fg:var(--vscode-foreground,#dce3ed);
+  --muted:var(--vscode-descriptionForeground,#9baabd);
+  --bg:var(--vscode-editor-background,#151b24);
+  --card:var(--vscode-sideBar-background,#1e2734);
+  --line:var(--vscode-panel-border,#38485a);
+  --accent:var(--vscode-focusBorder,#68afff);
+  --control-bg:var(--vscode-input-background,#222d3b);
+  --control-fg:var(--vscode-input-foreground,var(--fg));
+  --button-bg:var(--vscode-button-background,#1f65a9);
+  --button-fg:var(--vscode-button-foreground,#fff);
+  --font:var(--vscode-font-family,system-ui,sans-serif);
+}
+body.vscode-light,body.vscode-high-contrast-light {color-scheme:light}
+body.vscode-dark,body.vscode-high-contrast {color-scheme:dark}
+* {box-sizing:border-box}
+[hidden]{display:none!important}
+body {margin:0;background:var(--bg);color:var(--fg);font:var(--vscode-font-size,13px)/1.5 var(--font)}
+main {max-width:1440px;margin:auto;padding:18px clamp(12px,3vw,36px)}
+header,.title,.actions,.table-controls {display:flex;align-items:center;gap:10px;justify-content:space-between;flex-wrap:wrap}
+header {margin-bottom:15px}
+h1 {font-size:clamp(22px,3vw,32px);line-height:1.15;margin:0 0 5px}
+h2 {font-size:16px;font-weight:650;margin:0 0 8px}
+p {margin:4px 0 10px;overflow-wrap:anywhere}
+.eyebrow {font-size:11px;font-weight:650;letter-spacing:.09em;color:var(--muted)}
+header p:not(.eyebrow),small,footer,.title span {color:var(--muted)}
+button,select,input {font:inherit;color:var(--control-fg);background:var(--control-bg);border:1px solid var(--vscode-input-border,var(--line));border-radius:4px;padding:7px 10px;min-height:33px;max-width:100%}
+button {cursor:pointer;color:var(--button-fg);background:var(--button-bg);border-color:var(--vscode-contrastBorder,var(--button-bg));font-weight:600}
+button.secondary,nav button {color:var(--fg);background:var(--card);border-color:var(--line)}
+button:hover {filter:brightness(1.12)}
+button:disabled {opacity:.5;cursor:default}
+:focus-visible {outline:2px solid var(--accent);outline-offset:2px}
+.filters {position:sticky;top:0;z-index:5;display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,155px),1fr));align-items:end;gap:9px;padding:12px;background:var(--card);border:1px solid var(--line);border-radius:8px}
+label {display:flex;flex-direction:column;gap:4px;font-size:12px;font-weight:600;min-width:0}
+select,input {width:100%}
+nav {display:flex;flex-wrap:wrap;gap:7px;align-items:center;margin:14px 0 6px}
+nav button[aria-pressed=true]{border-color:var(--accent);box-shadow:inset 0 -2px var(--accent)}
+#state {color:var(--muted);min-height:20px;overflow-wrap:anywhere}
+.kpis {display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,184px),1fr));gap:10px;margin:12px 0}
+.kpis article,.card {min-width:0;padding:14px;border:1px solid var(--line);border-radius:9px;background:var(--card)}
+.kpis article {display:flex;flex-direction:column;gap:4px}
+.kpis article strong {font-size:clamp(20px,2.5vw,29px);line-height:1.2;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+.kpis article span {font-size:12px;color:var(--muted)}
+.card {margin-bottom:12px}
+#chart {width:100%;height:clamp(240px,40vw,360px);overflow:hidden}
+#grid {width:100%;min-width:0;overflow-x:auto}
+.table-scroll {width:100%;overflow:auto;max-height:330px}
+table {border-collapse:collapse;width:100%;font-variant-numeric:tabular-nums;text-align:left}
+th,td {padding:7px 8px;border-bottom:1px solid var(--line);overflow-wrap:anywhere}
+th {color:var(--muted);position:sticky;top:0;background:var(--card)}
+td button {font-weight:400;text-align:left;min-height:27px;padding:4px 6px;background:var(--card);color:var(--fg);border:1px solid var(--line)}
+details {margin-top:9px} summary {cursor:pointer;font-weight:600}
+.table-controls {justify-content:flex-start;margin:8px 0}
+.table-controls label {flex:1;min-width:min(100%,170px)}
+.table-controls span {color:var(--muted)}
+.tabulator {background:var(--card);color:var(--fg);border-color:var(--line);font-size:12px}
+.tabulator .tabulator-header,.tabulator .tabulator-header .tabulator-col {background:var(--control-bg);color:var(--fg);border-color:var(--line)}
+.tabulator .tabulator-tableholder,.tabulator .tabulator-tableholder .tabulator-table,.tabulator-row,.tabulator-row.tabulator-row-even {background:var(--card);color:var(--fg)}
+.tabulator-row .tabulator-cell {border-color:var(--line);color:var(--fg);white-space:normal;overflow-wrap:anywhere}
+.tabulator-row.tabulator-selectable:hover,.tabulator-row:hover {background:var(--vscode-list-hoverBackground,var(--control-bg))}
+.tabulator-row .tabulator-cell:focus-visible {outline:2px solid var(--accent);outline-offset:-2px}
+footer {font-size:11px;margin:12px 0}
+@media (max-width:500px){main{padding:12px}.filters{position:static}.actions{justify-content:flex-start}.kpis{grid-template-columns:1fr 1fr}.kpis article{padding:9px}.card{padding:10px}}
+@media (max-width:300px){.kpis{grid-template-columns:1fr}}
+body.vscode-high-contrast .card,body.vscode-high-contrast-light .card {border-color:var(--vscode-contrastBorder,var(--accent))}
+
+/* Detailed views retain the surrounding responsive cards; wide analytical
+   columns and accessible tables scroll within their own containers. */
+#grid {max-width:100%; overflow-x:auto;}
+#metadataCard .table-scroll {max-height:28rem; overflow:auto;}
+#metadataRows td:nth-child(2) {min-width:12rem; overflow-wrap:anywhere;}
+#sessionFilter {overflow-wrap:anywhere;}
+#qualityCard h3 {margin-top:1.25rem;}
+
+/* Stage 6: native keyboard-modal drawers; local-only content. */
+.metric-help{font:inherit;font-size:.75rem;border-radius:50%;width:1.3rem;height:1.3rem;min-height:0;padding:0;vertical-align:middle}
+.drawer{box-sizing:border-box;position:fixed;inset:0 0 0 auto;margin:0;height:100%;max-height:100%;width:min(34rem,100%);max-width:100%;padding:0;border:1px solid var(--line);background:var(--vscode-editor-background,#1e1e1e);color:var(--vscode-editor-foreground,#e6e6e6);overflow:auto}
+.drawer::backdrop{background:rgba(0,0,0,.35)}
+.drawer-header{display:flex;align-items:flex-start;justify-content:space-between;gap:1rem;position:sticky;top:0;padding:1rem;z-index:1;background:var(--vscode-editor-background,#1e1e1e);border-bottom:1px solid var(--line)}
+.drawer-header h2,.drawer-header p{margin:0}.drawer-content{padding:1rem;display:grid;gap:.8rem}
+.drawer-content article{border-bottom:1px solid var(--line);padding:0 0 .8rem}.drawer-content article h3{margin:0 0 .4rem}.drawer-content p{margin:0 0 .4rem}
+.drawer-content textarea{background:var(--vscode-input-background,#252526);color:var(--vscode-input-foreground,#fff);border:1px solid var(--vscode-input-border,#777);width:100%;box-sizing:border-box;padding:.6rem;font:inherit;resize:vertical}
+.drawer-content pre,.analyst-answer{white-space:pre-wrap;overflow-wrap:anywhere;font:inherit;max-height:20rem;overflow:auto;padding:.7rem;border:1px solid var(--line)}
+.analyst-model{display:grid;gap:.5rem}.analyst-actions{display:flex;flex-wrap:wrap;gap:.5rem}
+#analystPreview[hidden],#analystAnswers[hidden]{display:none}
+.drawer :focus-visible,.metric-help:focus-visible{outline:2px solid var(--vscode-focusBorder,#007acc);outline-offset:2px}
+
+/* Stage 7: full-scope period targets and exact export preview. */
+.budget-controls{display:flex;flex-wrap:wrap;align-items:end;gap:.5rem;margin:.8rem 0}
+.budget-controls label{flex:1;min-width:min(100%,12rem)}
+.export-checkbox{display:flex;flex-direction:row;align-items:start;gap:.55rem}
+.export-checkbox input{width:auto;min-height:initial;flex:none}
+#exportPreview[hidden],#budgetCard[hidden]{display:none}
+#exportContent{max-height:24rem;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere}
+@media(max-width:400px){.budget-controls button{flex:1}.drawer-header{padding:.75rem}.drawer-content{padding:.75rem}}
+
+/* The optional advisor follows existing VS Code theme tokens and reflows with the webview. */
+.routing-advisor{margin-block:12px}
+.routing-controls{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,140px),1fr));gap:10px;margin-block:12px}
+.routing-controls label{display:flex;flex-direction:column;gap:4px;min-width:0}
+.routing-controls select{width:100%;min-width:0}
+.routing-advisor .actions{flex-wrap:wrap;justify-content:flex-start}
+.routing-advisor #routingResult{margin-block:12px;padding:12px;border:1px solid var(--vscode-panel-border);border-radius:5px}
+.routing-advisor #routingReasons{padding-inline-start:20px}
+.routing-advisor .routing-evidence{color:var(--vscode-descriptionForeground)}
+.routing-advisor [hidden]{display:none!important}
+
+.metric-ai{border:1px solid var(--vscode-button-border,transparent);background:var(--vscode-button-secondaryBackground);color:var(--vscode-button-secondaryForeground);border-radius:50%;padding:1px 5px;margin-inline-start:4px;font-size:12px;line-height:1.5;vertical-align:middle} .metric-ai:focus-visible{outline:2px solid var(--vscode-focusBorder)} #analystStream{white-space:pre-wrap;overflow-wrap:anywhere} #analystSettings{margin-block:8px} #analystUsage{overflow-wrap:anywhere}

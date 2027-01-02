@@ -1,0 +1,111 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'nonce-{{NONCE}}'; style-src {{CSP_SOURCE}} 'unsafe-inline'; img-src {{CSP_SOURCE}} data:; connect-src 'none'; font-src 'none'; base-uri 'none'; form-action 'none'">
+<title>Project Forge · Usage &amp; Cost Cockpit</title>
+<link rel="stylesheet" href="{{vendor/tabulator.min.css}}"><link rel="stylesheet" href="{{cockpit.css}}">
+</head><body><main>
+<header><div><p class="eyebrow">PROJECT FORGE</p><h1>Usage &amp; Cost Cockpit</h1><p>Observed Copilot usage and approximate cost</p></div>
+<div class="actions"><button id="learn" class="secondary">Learn &amp; Explain</button><button id="exports" class="secondary" disabled>Exports</button><button id="analyst" disabled>AI Analyst</button><button id="textReport" class="secondary">Text report</button><button id="refresh">Refresh</button><button id="cancel" class="secondary" disabled>Cancel</button></div></header>
+<section class="filters" aria-label="Report filters">
+<label>Project<select id="scope"><option value="repository">Current repository</option><option value="portfolio">Workstation portfolio</option></select></label>
+<label>Period<select id="period"><option value="today">Today</option><option value="7d">Last 7 days</option><option value="30d" selected>Last 30 days</option><option value="90d">Last 90 days</option><option value="180d">Last 180 days</option><option value="12m">Last 12 months</option><option value="24m">Last 24 months</option><option value="custom">Custom</option></select></label>
+<label id="startLabel" hidden>Start date<input type="date" id="start"></label><label id="endLabel" hidden>End date (inclusive)<input type="date" id="end"></label>
+<label>Model<select id="model"><option value="">All models</option></select></label>
+<label>Workflow phase<select id="phase"><option value="">All phases</option><option value="analyze">Analyze</option><option value="plan">Plan</option><option value="implement">Implement</option><option value="review">Review</option><option value="unblock">Unblock</option><option value="deliver">Deliver</option><option value="work">Work</option><option value="mixed">Mixed</option><option value="unknown">Unknown phase</option><option value="null">Unattributed phase</option></select></label>
+<button id="reset" class="secondary">Reset filters</button>
+</section>
+<nav aria-label="Reports"><button data-view="overview" aria-pressed="true">Executive overview</button><button data-view="issue" aria-pressed="false">Work items</button><button data-view="repository" aria-pressed="false">Projects</button><button data-view="model" aria-pressed="false">Models</button><button data-view="session" aria-pressed="false">Sessions</button><button data-view="phase" aria-pressed="false">Workflow</button><button data-view="trends" aria-pressed="false">Trends &amp; budgets</button><button data-view="quality" aria-pressed="false">Data quality</button><span id="issueFilter" hidden>Issue <strong id="issueNumber"></strong> <button id="clearIssue" class="secondary">Clear</button></span><span id="sessionFilter" hidden>Session <strong id="sessionName"></strong> <button id="clearSession" class="secondary">Clear</button></span></nav>
+<p id="analystSelection" class="subtle">AI Analyst: no workspace model selected</p>
+<p role="status" aria-live="polite" id="state">Connecting to trusted workspace…</p>
+<section class="card routing-advisor" id="routingCard" hidden aria-labelledby="routingHeading">
+  <h2 id="routingHeading">Model Routing Advisor</h2>
+  <p>Current workspace policy only. Historical report evidence is separate and never establishes model availability or effectiveness.</p>
+  <div class="routing-controls">
+    <label>Workflow activity<select id="routingPhase"><option value="unknown">Unknown</option><option value="analyze">Analyze</option><option value="plan">Plan</option><option value="implement">Implement</option><option value="review">Independent review</option><option value="unblock">Unblock</option><option value="deliver">Deliver</option><option value="work">Other work</option></select></label>
+    <label>Work type<select id="routingKind"><option value="unknown">Unknown</option><option value="deterministic">Deterministic tool action</option><option value="mechanical">Mechanical</option><option value="substantive">Substantive</option></select></label>
+    <label>Complexity<select id="routingComplexity"><option value="unknown">Unknown</option><option value="low">Low</option><option value="medium">Medium</option><option value="high">High</option></select></label>
+    <label>Provisional risk<select id="routingRisk"><option value="unknown">Unknown</option><option value="LIGHT">LIGHT</option><option value="STANDARD">STANDARD</option><option value="ELEVATED">ELEVATED</option></select></label>
+    <label>Intended execution host<select id="routingHost"><option value="unknown">Unknown</option><option value="native">Native / WSL</option><option value="github-first">GitHub-first</option></select></label>
+  </div>
+  <div class="actions"><button id="routingGet" disabled>Get policy advice</button><button id="routingCancel" class="secondary" disabled>Cancel advice</button><button id="routingCopy" class="secondary" disabled>Copy recommendation</button></div>
+  <p id="routingStatus" role="status" aria-live="polite"></p>
+  <section id="routingResult" hidden aria-label="Policy recommendation">
+    <h3 id="routingModel"></h3><p id="routingEffort"></p><p id="routingAvailability"></p><p id="routingAlternatives"></p>
+    <ul id="routingReasons"></ul><small id="routingPolicy"></small>
+  </section>
+  <p id="routingEvidence" class="routing-evidence">Adaptive evidence: insufficient. No historical evidence used for routing.</p>
+</section>
+<section id="content" hidden>
+<div class="kpis" aria-label="Selected period">
+<article><span>Observed estimated cost <button type="button" class="metric-help" data-education="cost" aria-label="Explain observed estimated cost">?</button><button type="button" class="metric-ai" data-ai="cost" aria-label="Explain observed estimated cost with AI" title="Explain observed estimated cost with AI">✦</button></span><strong id="cost"></strong><small id="costQuality"></small></article>
+<article><span>Observed tokens <button type="button" class="metric-help" data-education="tokens" aria-label="Explain observed tokens">?</button><button type="button" class="metric-ai" data-ai="tokens" aria-label="Explain observed tokens with AI" title="Explain observed tokens with AI">✦</button></span><strong id="tokens"></strong><small id="tokenQuality"></small></article>
+<article><span>Observed calls <button type="button" class="metric-help" data-education="calls" aria-label="Explain observed calls">?</button><button type="button" class="metric-ai" data-ai="calls" aria-label="Explain observed calls with AI" title="Explain observed calls with AI">✦</button></span><strong id="calls"></strong><small id="comparison"></small></article>
+<article><span>Issue attribution <button type="button" class="metric-help" data-education="coverage" aria-label="Explain issue attribution">?</button><button type="button" class="metric-ai" data-ai="coverage" aria-label="Explain issue attribution with AI" title="Explain issue attribution with AI">✦</button></span><strong id="coverage"></strong><small id="coverageText"></small></article>
+</div>
+<section class="card" id="cumulativeCard" hidden><h2>Retained cumulative Issue cost <button type="button" class="metric-ai" data-ai="cumulative" aria-label="Explain cumulative Issue cost with AI" title="Explain cumulative Issue cost with AI">✦</button></h2><p id="cumulative"></p><small>All retained observations for this Issue, irrespective of the selected filters.</small></section>
+<section class="card" id="trendCard"><div class="title"><h2>Observed cost by model over time <button type="button" class="metric-ai" data-ai="trends" aria-label="Explain cost trends with AI" title="Explain cost trends with AI">✦</button></h2><span>Choose a model in the chart or filter above</span></div>
+<div id="chart" role="img" aria-label="Observed estimated Copilot cost by model over time; data table follows"></div>
+<details><summary>Accessible trend table</summary><div class="table-scroll"><table><thead><tr><th scope="col">Period</th><th scope="col">Model</th><th scope="col">Observed estimate</th><th scope="col">Calls</th><th scope="col">Missing costs</th></tr></thead><tbody id="trendTable"></tbody></table></div></details></section>
+<section class="card" id="budgetCard" hidden><h2>Trends &amp; budgets <button type="button" class="metric-ai" data-ai="budget" aria-label="Explain advisory budget with AI" title="Explain advisory budget with AI">✦</button></h2>
+<p>Use the project, model and workflow phase filters for selected-scope trends over the chosen calendar period. Targets apply to the whole unfiltered selected scope and exact period, not a provider account.</p>
+<p id="budgetRange"></p><p id="budgetSummary"></p>
+<div class="budget-controls"><label>Advisory target (USD equivalent)<input id="budgetTarget" type="number" min="0.01" max="1000000" step="0.01" placeholder="50.00" disabled></label><button id="budgetSave" disabled>Save target</button><button id="budgetClear" class="secondary" disabled>Clear</button><button id="budgetReload" class="secondary">Reload target</button></div>
+<p id="budgetStatus" role="status" aria-live="polite"></p>
+<h3>Observed trend totals</h3><div class="table-scroll" tabindex="0" role="region" aria-label="Observed trend totals"><table><thead><tr><th scope="col">Period</th><th scope="col">Observed estimate</th><th scope="col">Tokens</th><th scope="col">Calls</th><th scope="col">Missing costs</th></tr></thead><tbody id="budgetBuckets"></tbody></table></div>
+</section><section class="card" id="mixCard"><h2>Model mix <button type="button" class="metric-help" data-education="model" aria-label="Explain model choice">?</button><button type="button" class="metric-ai" data-ai="model" aria-label="Explain model choice with AI" title="Explain model choice with AI">✦</button></h2><p id="mixNote">Share of observed calls, not total provider usage.</p><div class="table-scroll"><table><thead><tr><th scope="col">Model</th><th scope="col">Observed calls / share</th><th scope="col">Observed estimate</th><th scope="col">Known costs</th></tr></thead><tbody id="modelMix"></tbody></table></div></section>
+<section class="card" id="rowsCard"><div class="title"><h2 id="rowsTitle">Work items by observed cost</h2><span id="tableAnalyst" hidden><button type="button" class="metric-ai" data-ai="table" aria-label="Explain this table with AI" title="Explain this table with AI">✦</button></span></div><p id="rowsNote"></p>
+<div class="table-controls"><label>Search this page<input type="search" id="search" placeholder="Filter visible rows"></label><span id="pageInfo"></span><button id="prev" class="secondary">Previous</button><button id="next" class="secondary">Next</button></div>
+<div id="grid" aria-label="Report rows"></div>
+<details><summary>Accessible report table</summary><div class="table-scroll"><table><thead id="accessibleHead"></thead><tbody id="accessibleRows"></tbody></table></div></details>
+<p id="observation"></p></section>
+<section class="card" id="metadataCard" hidden><div class="title"><h2>GitHub Issue evidence</h2><button id="metadata">Read metadata</button></div>
+<p id="metadataNote">Optional: read titles, status and closure evidence for up to 20 Issues currently shown in this table, in one repository. No upload or background calls.</p>
+<p id="metadataStatus" role="status" aria-live="polite"></p><div class="table-scroll"><table><thead><tr><th scope="col">Issue</th><th scope="col">Title</th><th scope="col">Status</th><th scope="col">Delivery evidence</th></tr></thead><tbody id="metadataRows"></tbody></table></div><p id="cohort"></p></section>
+<section class="card" id="qualityCard"><h2>Coverage and freshness <button type="button" class="metric-help" data-education="history" aria-label="Explain coverage and retention">?</button><button type="button" class="metric-ai" data-ai="history" aria-label="Explain coverage and retention with AI" title="Explain coverage and retention with AI">✦</button></h2><p id="quality"></p><p id="window"></p><ul id="freshness"></ul><h3>Observed counters <button type="button" class="metric-help" data-education="cache" aria-label="Explain cache counters">?</button><button type="button" class="metric-ai" data-ai="cache" aria-label="Explain cache counters with AI" title="Explain cache counters with AI">✦</button></h3><div class="table-scroll"><table><thead><tr><th scope="col">Counter</th><th scope="col">Observed value</th><th scope="col">Known calls</th><th scope="col">Missing calls</th></tr></thead><tbody id="counterRows"></tbody></table></div>
+<p>Cache counters may overlap input; never add them to input + output. Reasoning, compaction, retries, subagents and effort are unavailable from the verified contract. Workflow phases reflect observed attribution, not elapsed time or success.</p></section>
+</section>
+<footer>Local, observed estimates—not billed charges, complete provider coverage, or a measure of productivity. No automatic enrollment, network or AI calls.</footer>
+</main>
+<dialog id="learnDialog" class="drawer" aria-labelledby="learnTitle">
+  <header class="drawer-header"><div><h2 id="learnTitle">Learn &amp; Explain</h2><p>Local explanations · no AI calls</p></div><button id="closeLearn" class="secondary">Close</button></header>
+  <div id="learnEntries" class="drawer-content"></div>
+</dialog>
+<dialog id="analystDialog" class="drawer" aria-labelledby="analystTitle">
+  <header class="drawer-header"><div><h2 id="analystTitle">AI Analyst</h2><p id="analystScopeDetail">Optional advice based only on the selected scope</p></div><button id="closeAnalyst" class="secondary">Close</button></header>
+  <div class="drawer-content">
+    <p>AI requests may consume quota or cost. Capture of analyst usage is not verified. Local education and reports do not invoke AI.</p>
+    <p id="savedAnalystModel" role="status">No workspace model selected.</p>
+    <details id="analystSettings"><summary>Change model or provider</summary>
+    <div class="analyst-model"><label>Provider<select id="analystProvider"><option value="sdk">Copilot SDK v2</option><option value="vscode">VS Code Copilot API (fallback)</option><option value="copy">Copy to chat (fallback)</option></select></label><button id="discoverModels" class="secondary">Find available models</button><label>Model<select id="analystModel"><option value="">Choose a model</option></select></label><label>Reasoning effort<select id="analystEffort"><option value="">Provider default</option></select></label><button id="saveAnalystModel">Save selection</button></div>
+    <p id="sdkSetup">SDK v2.0.16 requires optional native setup on Linux x64 Remote WSL. See the extension README. Forge checks the installed package before loading it; ordinary Forge installation stays offline.</p></details>
+    <p id="modelHint">Choose an available economical model when appropriate. Actual prices and quota depend on your provider.</p>
+    <div class="actions analyst-actions"><button id="explainAI">Explain with AI</button><button id="analyzeAI">Analyze selected scope</button></div>
+    <div id="analystShortcuts" class="actions" aria-label="Suggested analyses"></div>
+    <label for="analystQuestion">Ask about my usage or ask a follow-up</label>
+    <textarea id="analystQuestion" rows="3" maxlength="600" placeholder="What stands out in this report?"></textarea>
+    <small>Type only the question you intend to share. Do not paste source, credentials or private chat transcripts. A follow-up may include the last bounded advisory exchange for the same selected scope and model.</small>
+    <div class="actions"><button id="askAI">Ask AI</button></div>
+    <div class="actions analyst-actions">
+      <label>Analysis to preview <select id="previewAnalystMode"></select></label>
+      <button id="previewAnalyst" class="secondary">Preview exact outgoing context</button>
+    </div>
+    <details id="analystPreview" hidden><summary>Exact outgoing context</summary><p id="previewDestination"></p><pre id="previewText" tabindex="0"></pre></details>
+    <p id="analystUsage" aria-live="polite"></p><div id="analystDrilldowns" class="actions"></div><pre id="analystStream" hidden aria-label="Streaming advisory response"></pre>
+    <p id="analystStatus" role="status" aria-live="polite"></p><button id="cancelAnalyst" class="secondary" disabled>Cancel request</button>
+    <section id="analystAnswers" hidden aria-labelledby="answersTitle"><h3 id="answersTitle">AI advice · not verified</h3><div id="answerList"></div><p>Use another explicit question for a follow-up. Nothing is saved when you close this panel or change the report.</p></section>
+  </div>
+</dialog>
+<dialog id="exportDialog" class="drawer" aria-labelledby="exportTitle">
+<header class="drawer-header"><div><h2 id="exportTitle">Export selected report</h2><p>Local file · no AI or network request</p></div><button id="closeExport" class="secondary">Close</button></header>
+<div class="drawer-content"><p>Export the selected totals, coverage, trends and returned detail page. Table search and other pages are not included. Estimates are not billed charges.</p>
+<label>File format<select id="exportFormat"><option value="csv">CSV spreadsheet</option><option value="json">JSON data</option><option value="html">Standalone HTML report</option></select></label>
+<label class="export-checkbox"><input id="exportLabels" type="checkbox">Include selected repository and Issue labels (otherwise anonymous); sessions always export-local.</label>
+<button id="prepareExport">Preview exact file</button>
+<section id="exportPreview" hidden aria-labelledby="exportPreviewTitle"><h3 id="exportPreviewTitle">Exact file text</h3><p id="exportDetails"></p><pre id="exportContent" tabindex="0"></pre><button id="saveExport">Choose new local file and save</button></section>
+<p id="exportStatus" role="status" aria-live="polite"></p><button id="cancelExport" class="secondary" disabled>Cancel request</button>
+</div></dialog>
+<script nonce="{{NONCE}}" src="{{vendor/echarts.min.js}}"></script>
+<script nonce="{{NONCE}}" src="{{vendor/tabulator.min.js}}"></script>
+<script nonce="{{NONCE}}" src="{{analytics.js}}"></script>
+<script nonce="{{NONCE}}" src="{{cockpit.js}}"></script>
+</body></html>

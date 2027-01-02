@@ -6,29 +6,15 @@ namespace ProjectForge.Auth.Runtime;
 
 public sealed partial class ProjectAuthStore
 {
-    /// <summary>
-    /// Separate, additive versioned Google step-up evidence. No existing session
-    /// record changes, and the feature-off Google-only reader remains compatible.
-    /// The recent record is created ONLY after a server-verified Google OIDC sign-in.
-    /// </summary>
-    public void InitializePasskeyStepUpSchema()
-    {
-        if (_localStoreId is not null)
-            throw new InvalidOperationException("Local existing-store mode requires explicit schema migration.");
-        using var db = Open();
-        using var tx = db.BeginTransaction(deferred: false);
-        using var cmd = Sql(db, tx, """
-            CREATE TABLE IF NOT EXISTS passkey_recent_google (
-                token_hash TEXT PRIMARY KEY NOT NULL REFERENCES sessions(token_hash),
-                account_id TEXT NOT NULL REFERENCES accounts(id),
-                verified_utc TEXT NOT NULL
-            );
-            CREATE INDEX IF NOT EXISTS ix_passkey_recent_google_time
-                ON passkey_recent_google(verified_utc);
-            """);
-        cmd.ExecuteNonQuery();
-        tx.Commit();
-    }
+    private const string PasskeyStepUpSchema = """
+        CREATE TABLE IF NOT EXISTS passkey_recent_google (
+            token_hash TEXT PRIMARY KEY NOT NULL REFERENCES sessions(token_hash),
+            account_id TEXT NOT NULL REFERENCES accounts(id),
+            verified_utc TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS ix_passkey_recent_google_time
+            ON passkey_recent_google(verified_utc);
+        """;
 
     /// <summary>Called by the trusted OIDC success callback only, never from a
     /// public API. Does not accept email, account ID or a client-supplied claim.</summary>
@@ -36,8 +22,9 @@ public sealed partial class ProjectAuthStore
     {
         var account = GetSession(sessionToken, now)
             ?? throw new UnauthorizedAccessException("Verified, approved session required.");
-        using var db = Open();
+        using var db = OpenPasskeyStore();
         using var tx = db.BeginTransaction(deferred: false);
+        RequireApplicationPolicy(db, tx);
         using (var cleanup = Sql(db, tx,
             "DELETE FROM passkey_recent_google WHERE verified_utc<$limit",
             ("$limit", Utc(now.AddDays(-1)))))
@@ -55,7 +42,7 @@ public sealed partial class ProjectAuthStore
     /// created by successful Google OIDC within the last five minutes.</summary>
     internal bool HasRecentGoogleSignIn(string accountId, string? sessionToken, DateTimeOffset now)
     {
-        using var db = Open();
+        using var db = OpenPasskeyStore();
         return HasRecentGoogleSignInInTransaction(db, null, accountId, sessionToken, now);
     }
 
@@ -86,7 +73,7 @@ public sealed partial class ProjectAuthStore
     internal bool AnyPasskeyCredentialId(byte[] credentialId)
     {
         if (credentialId is null || credentialId.Length is < 16 or > 1024) return true;
-        using var db = Open();
+        using var db = OpenPasskeyStore();
         using var query = Sql(db, null,
             "SELECT COUNT(*) FROM passkey_credentials WHERE credential_id=$id",
             ("$id", credentialId));
@@ -98,8 +85,9 @@ public sealed partial class ProjectAuthStore
     {
         if (credentialId is null || credentialId.Length is < 16 or > 1024)
             return false;
-        using var db = Open();
+        using var db = OpenPasskeyStore();
         using var tx = db.BeginTransaction(deferred: false);
+        RequireApplicationPolicy(db, tx);
         if (!HasRecentGoogleSignInInTransaction(db, tx, accountId, sessionToken, now))
             return false;
         using (var cmd = Sql(db, tx, """

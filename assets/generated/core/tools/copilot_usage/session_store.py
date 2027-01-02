@@ -794,6 +794,8 @@ def format_usage_report(report: dict[str, Any]) -> str:
 # Issue attribution is deliberately separate from the legacy Agent Host store.
 # All hook/native identities are transient until keyed by the local store.
 ATTRIBUTION_RETENTION_DAYS = 180
+ATTRIBUTION_RETENTION_MONTHS = 24
+_RETENTION_FLOOR = "retention_v2_floor"
 ATTRIBUTION_MAX_EVENTS = 1_000_000
 ATTRIBUTION_PAGE = 8_000
 ATTRIBUTION_REPLAY_PAGE = 2_000
@@ -838,6 +840,36 @@ def _attribution_stamp(value: datetime | None = None) -> str:
 def _attribution_require(condition: bool, message: str) -> None:
     if not condition:
         raise AttributionError(message)
+
+
+def _retention_state(db):
+    version = db.execute("PRAGMA user_version").fetchone()[0]
+    _attribution_require(version in (1, 2), "Attribution schema unsupported")
+    if version == 1:
+        return version, None
+    row = db.execute("SELECT value FROM meta WHERE key=?", (_RETENTION_FLOOR,)).fetchone()
+    value = row[0] if row else None
+    try:
+        parsed = datetime.fromisoformat(value)
+        valid = parsed.tzinfo is not None and _attribution_stamp(parsed) == value
+    except (TypeError, ValueError, OverflowError):
+        valid = False
+    _attribution_require(valid, "Attribution retention transition unavailable")
+    return version, value
+
+
+def _retention_policy(db, now):
+    version, floor = _retention_state(db)
+    if version == 1:
+        cutoff = _attribution_stamp(now - timedelta(days=ATTRIBUTION_RETENTION_DAYS))
+        return {"schemaVersion": 1, "retentionDays": ATTRIBUTION_RETENTION_DAYS}, cutoff, cutoff
+    day = _cockpit_months(now.astimezone().date() + timedelta(days=1), ATTRIBUTION_RETENTION_MONTHS)
+    cutoff = _attribution_stamp(datetime.combine(day, datetime.min.time()).astimezone())
+    effective = max(cutoff, floor)
+    return {"schemaVersion": 2, "retentionPolicy": {
+        "unit": "calendar-months", "months": ATTRIBUTION_RETENTION_MONTHS,
+        "cutoff": cutoff, "historyStart": effective, "transitionFloor": floor,
+    }}, cutoff, effective
 
 
 def _attribution_repo(value: Any, *, allow_slug: bool = False) -> str | None:
@@ -1043,8 +1075,7 @@ def _attribution_store(home: Path, *, create: bool = False, write: bool = False)
                         db.execute(statement)
                     db.execute("INSERT INTO meta VALUES ('key', ?)", (secrets.token_bytes(32),))
                     db.execute("PRAGMA user_version=1")
-        _attribution_require(db.execute("PRAGMA user_version").fetchone()[0] == 1,
-                             "Attribution schema unsupported")
+        _retention_state(db)
         if mode == "ro":
             db.execute("PRAGMA query_only=ON")
         yield db
@@ -1269,6 +1300,33 @@ def _attribution_prompt(value: Any, repo: str) -> tuple[str, int | None, str | N
     if not isinstance(value, str):
         return "invalid", None, None
     stripped = value.strip()
+    # VS Code can replace a literal slash command with its expanded skill
+    # context. Admit only the known invocation header and terminal arguments;
+    # never search the expanded instructions for an Issue or retain them.
+    prefix = 'The user explicitly invoked the "/'
+    if stripped.startswith(prefix):
+        expanded = stripped.replace("\r\n", "\n")
+        header, separator, body = expanded.partition("\n")
+        skill, quote, suffix = header[len(prefix):].partition('"')
+        if skill not in _ATTRIBUTION_PHASES:
+            return "ordinary", None, None
+        if (not separator or not quote
+                or suffix not in (" skill.", " skill. Follow its instructions now.")
+                or "\r" in expanded
+                or len(expanded) > ATTRIBUTION_HOOK_LIMIT):
+            return "invalid", None, None
+        # The host separates the invocation header from the context by a newline
+        # (optionally a blank line). Context framing and arguments are line-bound.
+        lines = body.removeprefix("\n").split("\n")
+        if (len(lines) < 3 or lines[0] != f'<skill-context name="{skill}">'
+                or lines[-1] != "</skill-context>"
+                or not lines[-2].startswith("ARGUMENTS: ")
+                or any(line.strip().startswith("<skill-context")
+                       or line.strip() == "</skill-context>"
+                       or line.lstrip().startswith("ARGUMENTS:") for line in lines[1:-2])):
+            return "invalid", None, None
+        # Reuse the literal-command selector, repository and range checks.
+        stripped = f"/{skill} {lines[-2][len('ARGUMENTS: '):]}"
     command = _ATTRIBUTION_COMMAND.match(stripped)
     if not command:
         if any(stripped.lower().startswith(prefix) for prefix in
@@ -1437,14 +1495,15 @@ def _attribution_limit_time() -> float:
 
 def _attribution_reconcile(root: Path, repo: str, home: Path, now: datetime) -> dict:
     stamp = _attribution_stamp(now)
-    cutoff = _attribution_stamp(now - timedelta(days=ATTRIBUTION_RETENTION_DAYS))
     with _attribution_store(home, write=True) as store:
         if store is None:
             return {"status": "disabled"}
         workspace_key, current = _attribution_workspace_row(store, root, repo)
         if current is None or not current["active"]:
             return {"status": "disabled"}
-        lower = max(cutoff, current["since"])
+        state = _retention_state(store)
+        _, cutoff, history_start = _retention_policy(store, now)
+        lower = max(history_start, current["since"])
         key = _attribution_key(store)
         # Attribution does not use the existing cross-Windows-profile fallback.
         native = home / ".copilot" / "session-store.db"
@@ -1504,6 +1563,8 @@ def _attribution_reconcile(root: Path, repo: str, home: Path, now: datetime) -> 
         # Avoid long-running writes while processing provider data. Cursor
         # compare makes concurrent reconciliations retry without lost progress.
         with _attribution_transaction(store):
+            if _retention_state(store) != state:
+                return {"status": "retry"}
             _, live = _attribution_workspace_row(store, root, repo)
             if live is None or not live["active"] or any(
                 live[field] != current[field] for field in
@@ -1582,21 +1643,31 @@ def _attribution_aggregate(row) -> dict:
             "firstObserved": row[2], "lastObserved": row[3]}
 
 
-def _attribution_report_store(db: sqlite3.Connection, repo: str, issue: int | None,
-                              workstation: bool, cutoff: str) -> dict[str, Any]:
+def _attribution_observed(repo: str | None, cutoff: str, *, scan_all: bool = False):
     attributed = """e.eligible=1 AND e.conflict=0 AND a.state='bound'
         AND a.workspace_key=e.workspace_key"""
+    # Large all-repository windows can be cheaper as one sequential event scan
+    # rather than random lookups through the time index. Never affect the legacy
+    # report or narrow/repository-scoped indexed queries.
+    event_join = ("events e NOT INDEXED CROSS JOIN workspaces w" if scan_all
+                  else "events e JOIN workspaces w")
     cte = f"""WITH observed AS (
         SELECT w.repo,e.session_key,e.created_at,e.model,
         CASE WHEN {attributed} THEN a.issue END AS issue,
         CASE WHEN {attributed} THEN a.phase END AS phase,
         CASE WHEN e.conflict=1 OR a.state='conflict' THEN 1 ELSE 0 END AS conflicted,
         {','.join(f'CASE WHEN e.conflict=0 THEN e.{field} END AS {field}' for field in SUMMARY_FIELDS)}
-        FROM events e JOIN workspaces w ON w.workspace_key=e.workspace_key
+        FROM {event_join} ON w.workspace_key=e.workspace_key
         LEFT JOIN associations a ON a.session_key=e.session_key
-        WHERE w.active=1 AND e.created_at>=? {' ' if workstation else 'AND w.repo=?'}
+        WHERE w.active=1 AND e.created_at>=? {' ' if repo is None else 'AND w.repo=?'}
     ) """
-    params: tuple = (cutoff,) if workstation else (cutoff, repo)
+    params: tuple = (cutoff,) if repo is None else (cutoff, repo)
+    return cte, params
+
+
+def _attribution_report_store(db: sqlite3.Connection, repo: str, issue: int | None,
+                              workstation: bool, cutoff: str) -> dict[str, Any]:
+    cte, params = _attribution_observed(None if workstation else repo, cutoff)
     where = " WHERE issue=?" if issue is not None else ""
     selected_params = params + ((issue,) if issue is not None else ())
     deadline = time.monotonic() + ATTRIBUTION_REPORT_SECONDS
@@ -1680,23 +1751,506 @@ def attribution_report(root: Path, *, issue: int | None = None, workstation: boo
             _, current = _attribution_workspace_row(db, root, repo)
             if current is None or not current["active"]:
                 return {"status": "disabled", "repository": repo}
-            result = _attribution_report_store(
-                db, repo, issue, workstation, _attribution_stamp(now - timedelta(days=ATTRIBUTION_RETENTION_DAYS)))
+            policy, _, history_start = _retention_policy(db, now)
+            result = _attribution_report_store(db, repo, issue, workstation, history_start)
             stale = any(row["refreshedWorkspaces"] != row["enrolledWorkspaces"] or row["pendingWorkspaces"]
                         for row in result["workspaceCoverage"])
-            return {"schemaVersion": 1, "status": "ok" if refresh["status"] == "ok" and not stale else "partial",
+            return {**policy, "status": "ok" if refresh["status"] == "ok" and not stale else "partial",
                     "scope": "workstation" if workstation else "issue" if issue else "repository",
                     "repository": None if workstation else repo, "issue": issue,
                     "costSemantics": "observed Copilot only; not billed charges or complete usage",
-                    "retentionDays": ATTRIBUTION_RETENTION_DAYS, "eventCapacity": ATTRIBUTION_MAX_EVENTS,
+                    "eventCapacity": ATTRIBUTION_MAX_EVENTS,
                     "refresh": refresh, "refreshScope": "invoking workspace only; other roots may be stale",
                     **result}
     except (sqlite3.Error, OSError, AttributionError):
         return {"status": "unavailable", "repository": repo, "coverage": "unknown"}
 
 
+# Versioned, read-mostly reporting interface for the cockpit. No schema changes.
+_COCKPIT_PERIODS = {"today": 1, "7d": 7, "30d": 30, "90d": 90, "180d": 180,
+                    "12m": 12, "24m": 24, "custom": None}
+_COCKPIT_GROUPS = {"repository": ("repo",), "issue": ("repo", "issue"),
+                   "model": ("model",), "phase": ("phase",), "session": ("session_key",)}
+_COCKPIT_PHASES = {*_ATTRIBUTION_PHASES.values(), "work", "mixed", "unknown"}
+_COCKPIT_MAX_REQUEST = 8192
+_COCKPIT_MAX_PAGE = 100
+_COCKPIT_SERIES_MODELS = 12
+_COCKPIT_REFRESH_TOLERANCE = timedelta(hours=1)
+
+
+def _cockpit_request(raw: str) -> dict:
+    _attribution_require(isinstance(raw, str) and len(raw.encode("utf-8")) <= _COCKPIT_MAX_REQUEST,
+                         "Invalid cockpit request size")
+
+    def unique(pairs):
+        obj = dict(pairs)
+        _attribution_require(len(obj) == len(pairs), "Duplicate cockpit request field")
+        return obj
+
+    try:
+        value = json.loads(raw, object_pairs_hook=unique)
+    except (ValueError, RecursionError):
+        raise AttributionError("Invalid cockpit request JSON") from None
+    return _cockpit_validate(value)
+
+
+def _cockpit_validate(value: Any) -> dict:
+    allowed = {"version", "action", "scope", "repository", "period", "start", "end",
+               "model", "phase", "issue", "session", "group", "page", "pageSize", "trendByModel"}
+    _attribution_require(type(value) is dict and set(value) <= allowed
+                         and type(value.get("version")) is int and value["version"] == 1,
+                         "Unsupported cockpit request")
+    r = {"action": "query", "scope": "repository", "period": "30d",
+         "group": "issue", "page": 1, "pageSize": 50, "trendByModel": False, **value}
+    def choice(key, choices):
+        _attribution_require(isinstance(r[key], str) and r[key] in choices,
+                             "Invalid cockpit " + key)
+    choice("action", ("query", "refresh"))
+    choice("scope", ("repository", "portfolio"))
+    choice("period", _COCKPIT_PERIODS)
+    choice("group", _COCKPIT_GROUPS)
+    _attribution_require(type(r["page"]) is int and 1 <= r["page"] <= ATTRIBUTION_MAX_EVENTS
+                         and type(r["pageSize"]) is int and 1 <= r["pageSize"] <= _COCKPIT_MAX_PAGE
+                         and (r["page"] - 1) * r["pageSize"] < ATTRIBUTION_MAX_EVENTS
+                         and type(r["trendByModel"]) is bool, "Invalid cockpit page or series")
+    if "repository" in r:
+        _attribution_require(r["scope"] == "portfolio"
+                             and isinstance(r["repository"], str)
+                             and _attribution_repo(r["repository"], allow_slug=True) == r["repository"],
+                             "Invalid cockpit repository selection")
+    if "issue" in r:
+        _attribution_require(type(r["issue"]) is int and 1 <= r["issue"] <= 2_147_483_647
+                             and (r["scope"] == "repository" or "repository" in r),
+                             "Select one repository for an Issue")
+    if "model" in r:
+        _attribution_require(isinstance(r["model"], str)
+                             and _summary_model(r["model"]) == r["model"], "Invalid cockpit model")
+    if "phase" in r:
+        _attribution_require(r["phase"] is None or (
+            isinstance(r["phase"], str) and r["phase"] in _COCKPIT_PHASES), "Invalid cockpit phase")
+    if "session" in r:
+        _attribution_require(isinstance(r["session"], str)
+                             and re.fullmatch(r"session-[0-9a-f]{16}", r["session"]) is not None,
+                             "Invalid cockpit session")
+    _attribution_require(("start" in r and "end" in r) if r["period"] == "custom"
+                         else ("start" not in r and "end" not in r), "Custom dates require start and end")
+    return r
+
+
+def _cockpit_date(value):
+    _attribution_require(isinstance(value, str) and re.fullmatch(r"\d{4}-\d{2}-\d{2}", value)
+                         is not None, "Invalid cockpit calendar date")
+    try:
+        return datetime.strptime(value, "%Y-%m-%d").date()
+    except ValueError:
+        raise AttributionError("Invalid cockpit calendar date") from None
+
+
+def _cockpit_months(day, months):
+    from calendar import monthrange
+    year, month = divmod(day.year * 12 + day.month - 1 - months, 12)
+    return day.replace(year=year, month=month + 1,
+                       day=min(day.day, monthrange(year, month + 1)[1]))
+
+
+def _cockpit_windows(r: dict, now: datetime, policy=None):
+    _attribution_require(now.tzinfo is not None, "Expected aware cockpit observation time")
+    local = now.astimezone()
+    today = local.date()
+    period = r["period"]
+    tomorrow = today + timedelta(days=1)
+    if period == "custom":
+        start, last = _cockpit_date(r["start"]), _cockpit_date(r["end"])
+        _attribution_require(today >= last >= start >= _cockpit_months(tomorrow, 24),
+                             "Invalid or excessive cockpit date range")
+    else:
+        last = today
+        start = (_cockpit_months(tomorrow, _COCKPIT_PERIODS[period]) if period.endswith("m")
+                 else tomorrow - timedelta(days=_COCKPIT_PERIODS[period]))
+    # Resolve each boundary in the host's timezone at that date (including DST).
+    midnight = lambda day: datetime.combine(day, datetime.min.time()).astimezone()
+    end = local if last == today else midnight(last + timedelta(days=1))
+    days = (last - start).days + 1
+    previous_end = (datetime.combine(start - timedelta(days=1), local.time()).astimezone()
+                    if last == today else midnight(start))
+    windows = ((midnight(start), end), (midnight(start - timedelta(days=days)), previous_end))
+    history_start = policy[2] if policy else _attribution_stamp(now - timedelta(days=ATTRIBUTION_RETENTION_DAYS))
+    def describe(pair):
+        lo, hi = pair
+        a, b = _attribution_stamp(lo), _attribution_stamp(hi)
+        effective = max(a, history_start)
+        return {"start": a, "endExclusive": b, "effectiveStart": min(effective, b),
+                "retentionLimited": effective > a, "startLocal": lo.isoformat(),
+                "endLocalExclusive": hi.isoformat()}
+    return describe(windows[0]), describe(windows[1]), ("day" if days <= 90 else "week" if days <= 180 else "month")
+
+
+def _cockpit_cte(repo, r, window, *, cumulative=False):
+    # Same authoritative observed/linked/conflict projection as the legacy report.
+    duration = datetime.fromisoformat(window["endExclusive"]) - datetime.fromisoformat(window["effectiveStart"])
+    cte, params = _attribution_observed(repo, window["effectiveStart"],
+                                        scan_all=repo is None and duration.days >= 90)
+    conditions = ["created_at<?"]
+    values = [window["endExclusive"]]
+    if "issue" in r:
+        conditions.append("issue=?")
+        values.append(r["issue"])
+    if not cumulative:
+        for field in ("model", "phase"):
+            if field in r:
+                conditions.append(field + " IS ?")
+                values.append(r[field])
+        if "session" in r:
+            conditions.append("substr(session_key,1,16)=?")
+            values.append(r["session"][8:])
+    return cte.rstrip() + ", selected AS (SELECT * FROM observed WHERE " + " AND ".join(conditions) + ") ", params + tuple(values)
+
+
+def _cockpit_unique_alias(db, repo, prefix, history_start):
+    """Check all authorized retained events, not just selected period/page/Issue."""
+    # The existing events_session index bounds each lookup to a 16-hex prefix.
+    # Full keys stay in SQLite; no new identifiers, schema or persistent cache.
+    matches = db.execute("""SELECT DISTINCT e.session_key
+        FROM events e INDEXED BY events_session JOIN workspaces w ON w.workspace_key=e.workspace_key
+        WHERE e.session_key>=? AND e.session_key<? AND w.active=1 AND e.created_at>=?
+        """ + ("" if repo is None else " AND w.repo=?") + " LIMIT 2",
+        (prefix, prefix + "g", history_start)
+        + (() if repo is None else (repo,))).fetchall()
+    _attribution_require(len(matches) <= 1, "Ambiguous cockpit session")
+
+
+def _cockpit_query_store(db, repo, r, now, policy=None):
+    policy = policy or _retention_policy(db, now)
+    window, prior, grain = _cockpit_windows(r, now, policy)
+    cte, params = _cockpit_cte(repo, r, window)
+    prev, prev_params = _cockpit_cte(repo, r, prior)
+    deadline = time.monotonic() + ATTRIBUTION_REPORT_SECONDS
+    db.set_progress_handler(lambda: int(time.monotonic() > deadline), 2000)
+    try:
+        def aggregate(prefix, bindings):
+            return _attribution_aggregate(db.execute(
+                prefix + "SELECT " + _ATTRIBUTION_AGG + " FROM selected", bindings).fetchone())
+
+        if "session" in r:
+            _cockpit_unique_alias(db, repo, r["session"][8:], policy[2])
+        previous = aggregate(prev, prev_params)
+        dimensions = _COCKPIT_GROUPS[r["group"]]
+        fields = ",".join(dimensions)
+        second_key = dimensions[1] if len(dimensions) > 1 else "NULL"
+        offset = (r["page"] - 1) * r["pageSize"]
+        bucket = {"day": "date(created_at,'localtime')",
+                  "week": "date(created_at,'localtime','weekday 0','-6 days')",
+                  "month": "strftime('%Y-%m-01',created_at,'localtime')"}[grain]
+        # One statement shares the selected projection across several aggregates;
+        # avoid repeated indexed joins for every chart/table on large histories.
+        # This is SQLite's statement-local CTE, not a persisted table or cache.
+        shared = cte + f""", detail_page AS (
+            SELECT 2,{dimensions[0]},{second_key},{_ATTRIBUTION_AGG},NULL FROM selected
+            GROUP BY {fields} ORDER BY SUM(nano_aiu) IS NULL,SUM(nano_aiu) DESC,{fields}
+            LIMIT ? OFFSET ?) """
+        bindings = params + (r["pageSize"] + 1, offset)
+        if r["trendByModel"]:
+            shared += """, top_models AS (
+                SELECT model FROM selected WHERE model<>'unknown' GROUP BY model
+                ORDER BY SUM(nano_aiu) IS NULL,SUM(nano_aiu) DESC,model LIMIT ?) """
+            bindings += (_COCKPIT_SERIES_MODELS,)
+        query = shared + f"""
+            SELECT 0,NULL,NULL,{_ATTRIBUTION_AGG},NULL FROM selected
+            UNION ALL SELECT 1,issue IS NOT NULL,NULL,{_ATTRIBUTION_AGG},SUM(conflicted)
+                FROM selected GROUP BY 2
+            UNION ALL SELECT * FROM detail_page
+            UNION ALL SELECT 3,{bucket},NULL,{_ATTRIBUTION_AGG},NULL
+                FROM selected GROUP BY 2 """
+        if r["trendByModel"]:
+            query += f""" UNION ALL SELECT 4,{bucket},
+                CASE WHEN model='unknown' OR model IN (SELECT model FROM top_models)
+                     THEN model ELSE '#remaining' END,{_ATTRIBUTION_AGG},NULL
+                FROM selected GROUP BY 2,3 """
+        totals = None
+        grouped, details, trends, model_trends = {}, [], [], []
+        conflicts = 0
+        for row in db.execute(query, bindings):
+            kind, key, second = row[:3]
+            value = _attribution_aggregate(row[3:-1])
+            if kind == 0:
+                totals = value
+            elif kind == 1:
+                grouped[key] = value
+                conflicts += row[-1]
+            elif kind == 2:
+                labels = dict(zip(dimensions, (key, second)))
+                if "session_key" in labels:
+                    labels["session"] = "session-" + labels.pop("session_key")[:16]
+                details.append({**labels, **value})
+            elif kind == 3:
+                trends.append({"bucket": key, **value})
+            elif kind == 4:
+                model_trends.append({"bucket": key, "model": None if second == "#remaining" else second,
+                                     "remainingModels": second == "#remaining", **value})
+        _attribution_require(totals is not None, "Cockpit total unavailable")
+        linked, unlinked = grouped.get(1), grouped.get(0)
+        coverage = {"observedCalls": totals["calls"], "attributedCalls": linked["calls"] if linked else 0,
+                    "unattributedCalls": unlinked["calls"] if unlinked else 0,
+                    "conflictingCalls": conflicts, "completeProviderCoverage": False,
+                    "attributedSubtotal": linked, "unattributedSubtotal": unlinked}
+        # The detail CTE chooses the precise page before the compound statement.
+        # Explicitly sort its output without relying on compound SELECT ordering.
+        label_fields = tuple("session" if f == "session_key" else f for f in dimensions)
+        def page_order(row):
+            cost = row["nano_aiu"]["value"]
+            return (cost is None, -(cost or 0),
+                    tuple((row[f] is not None, row[f] if row[f] is not None else "") for f in label_fields))
+        details.sort(key=page_order)
+        if r["group"] == "session":
+            for detail in details:
+                _cockpit_unique_alias(db, repo, detail["session"][8:], policy[2])
+        trends.sort(key=lambda row: row["bucket"])
+        model_trends.sort(key=lambda row: (row["bucket"], row["model"] or ""))
+        remaining_models = any(row["remainingModels"] for row in model_trends)
+        freshness = db.execute("""SELECT repo,COUNT(*),COUNT(last_refresh),MIN(last_refresh),
+                                 SUM(pending),MIN(since),MAX(since) FROM workspaces WHERE active=1"""
+                               + ("" if repo is None else " AND repo=?") + " GROUP BY repo ORDER BY repo",
+                               () if repo is None else (repo,)).fetchall()
+        workspace_coverage = [{"repository": row[0], "enrolledWorkspaces": row[1],
+                               "refreshedWorkspaces": row[2], "oldestRefresh": row[3],
+                               "pendingWorkspaces": row[4], "earliestCurrentEnrollment": row[5],
+                               "latestCurrentEnrollment": row[6]} for row in freshness]
+        cumulative = None
+        if "issue" in r:
+            retained = {"effectiveStart": policy[2],
+                        "endExclusive": _attribution_stamp(now)}
+            all_issue, all_params = _cockpit_cte(repo, r, retained, cumulative=True)
+            cumulative = aggregate(all_issue, all_params)
+        # Explicitly qualify prior period; absence of rows is not proof of zero spend.
+        partial = any(w["pendingWorkspaces"] or w["refreshedWorkspaces"] != w["enrolledWorkspaces"]
+                      for w in workspace_coverage)
+        for selected_window in (window, prior):
+            selected_window["currentEnrollmentLimited"] = any(
+                w["latestCurrentEnrollment"] > selected_window["start"] for w in workspace_coverage)
+        # Compare only when every root was refreshed through the window (recently,
+        # for a window ending now) and the prior local cutoff names one instant.
+        open_window = window["endExclusive"] == _attribution_stamp(now)
+        tolerance = _COCKPIT_REFRESH_TOLERANCE if open_window else timedelta()
+        covered = _attribution_stamp(datetime.fromisoformat(window["endExclusive"]) - tolerance)
+        fresh = all(w["oldestRefresh"] and w["oldestRefresh"] >= covered for w in workspace_coverage)
+        exact_cutoff = True
+        if open_window:
+            day = datetime.fromisoformat(window["startLocal"]).date() - timedelta(days=1)
+            cutoff = datetime.combine(day, now.astimezone().time())
+            exact_cutoff = cutoff.replace(fold=0).astimezone() == cutoff.replace(fold=1).astimezone()
+        return {"window": window, "priorWindow": prior, "totals": totals,
+                "priorTotals": previous, "coverage": coverage, "workspaceCoverage": workspace_coverage,
+                "group": r["group"], "rows": details[:r["pageSize"]], "page": r["page"], "pageSize": r["pageSize"],
+                "hasMore": len(details) > r["pageSize"], "bucketGrain": grain, "trends": trends,
+                "modelTrends": model_trends, "remainingModelSeries": remaining_models,
+                "cumulativeIssueTotals": cumulative, "partial": bool(partial or window["retentionLimited"] or window["currentEnrollmentLimited"]),
+                "priorComparable": bool(not partial and fresh and exact_cutoff
+                                        and not window["retentionLimited"]
+                                        and not prior["retentionLimited"] and not window["currentEnrollmentLimited"]
+                                        and not prior["currentEnrollmentLimited"]
+                                        and totals["calls"] and previous["calls"]
+                                        and totals["nano_aiu"]["known"] == totals["calls"]
+                                        and previous["nano_aiu"]["known"] == previous["calls"])}
+    finally:
+        db.set_progress_handler(None, 0)
+
+
+def cockpit_report(root: Path, request: dict, *, home: Path | None = None,
+                   now: datetime | None = None) -> dict:
+    r = _cockpit_validate(request)
+    root, current_repo, relative = _attribution_workspace(root)
+    home = home if home is not None else Path.home()
+    now = now or datetime.now(timezone.utc)
+    _cockpit_windows(r, now)  # reject invalid dates before any refresh
+    repo = current_repo if r["scope"] == "repository" else r.get("repository")
+    envelope = {"schemaVersion": 1, "scope": r["scope"], "repository": repo,
+                "costSemantics": "observed Copilot only; not billed charges or complete usage",
+                "retentionDays": ATTRIBUTION_RETENTION_DAYS, "eventCapacity": ATTRIBUTION_MAX_EVENTS}
+    def admit(db):
+        if db is None:
+            return False
+        _, current = _attribution_workspace_row(db, root, current_repo)
+        return bool(current is not None and current["active"])
+    try:
+        refresh = {"status": "not-requested"}
+        if r["action"] == "refresh":
+            with _attribution_store(home) as db:
+                if not admit(db):
+                    return {**envelope, "status": "disabled"}
+                if repo is not None and not db.execute(
+                    "SELECT 1 FROM workspaces WHERE active=1 AND repo=? LIMIT 1", (repo,)).fetchone():
+                    return {"schemaVersion": 1, "status": "unavailable"}
+            ready = _attribution_hook_state(root, _attribution_hook_bytes(relative))
+            if ready == "ready":
+                try:
+                    refresh = _attribution_reconcile(root, current_repo, home, now)
+                except AttributionCapacityError:
+                    refresh = {"status": "capacity", "historyPreserved": True}
+                except (OSError, sqlite3.Error, AttributionError):
+                    refresh = {"status": "unavailable-or-busy", "historyPreserved": True}
+            else:
+                refresh = {"status": "hook-" + ready}
+        with _attribution_store(home) as db:
+            if db is None:
+                return {**envelope, "status": "disabled"}
+            db.execute("BEGIN")
+            if not admit(db):
+                return {**envelope, "status": "disabled"}
+            if repo is not None and not db.execute(
+                "SELECT 1 FROM workspaces WHERE active=1 AND repo=? LIMIT 1", (repo,)).fetchone():
+                return {"schemaVersion": 1, "status": "unavailable"}
+            policy = _retention_policy(db, now)
+            result = _cockpit_query_store(db, repo, r, now, policy)
+            envelope.pop("retentionDays", None)
+            envelope.update(policy[0])
+            partial = result.pop("partial") or refresh["status"] not in ("ok", "not-requested")
+            if partial:
+                result["priorComparable"] = False
+            return {**envelope, "status": "partial" if partial else "ok",
+                    "refresh": refresh, "refreshScope": "invoking workspace only; other roots may be stale",
+                    **result}
+    except (sqlite3.Error, OSError, AttributionError):
+        return {"schemaVersion": 1, "status": "unavailable", "coverage": "unknown"}
+
+
+def _retention_volume(db, now, home):
+    policy, _, _ = _retention_policy(db, now)
+    deadline = time.monotonic() + ATTRIBUTION_REPORT_SECONDS
+    db.set_progress_handler(lambda: int(time.monotonic() > deadline), 2000)
+    try:
+        count, oldest, newest = db.execute(
+            "SELECT COUNT(*),MIN(created_at),MAX(created_at) FROM events").fetchone()
+        active, enrolled, repositories = db.execute(
+            "SELECT COALESCE(SUM(active),0),COUNT(*),COUNT(DISTINCT repo) FROM workspaces").fetchone()
+        associations = db.execute("SELECT COUNT(*) FROM associations").fetchone()[0]
+        since = _attribution_stamp(now - timedelta(days=30))
+        daily = db.execute("""SELECT COALESCE(MAX(n),0) FROM (
+            SELECT COUNT(*) n FROM events WHERE created_at>=? GROUP BY date(created_at,'localtime'))""",
+            (since,)).fetchone()[0]
+        weekly = db.execute("""SELECT COALESCE(MAX(n),0) FROM (
+            SELECT COUNT(*) n FROM events WHERE created_at>=? GROUP BY date(created_at,'localtime','weekday 0','-6 days'))""",
+            (since,)).fetchone()[0]
+        pages = db.execute("PRAGMA page_count").fetchone()[0]
+        page_size = db.execute("PRAGMA page_size").fetchone()[0]
+        free_pages = db.execute("PRAGMA freelist_count").fetchone()[0]
+        disk = os.statvfs(home / ".project-forge" / "usage-attribution")
+        return {**policy, "status": "ok", "eventCapacity": ATTRIBUTION_MAX_EVENTS,
+                "events": count, "associations": associations, "enrolledWorkspaces": enrolled,
+                "activeWorkspaces": active, "repositories": repositories,
+                "oldestMonth": oldest[:7] if oldest else None, "newestMonth": newest[:7] if newest else None,
+                "recentPeakDailyEvents": daily, "recentPeakWeeklyEvents": weekly, "allocatedBytes": pages * page_size,
+                "freePageBytes": free_pages * page_size, "availableBytes": disk.f_bavail * disk.f_frsize}
+    finally:
+        db.set_progress_handler(None, 0)
+
+
+def _retention_backup(home, db, volume):
+    path = home / ".project-forge" / "usage-attribution" / "attribution.sqlite3"
+    backup = path.with_name(path.name + ".pre-retention-v2")
+    _attribution_no_symlinks(backup)
+    _attribution_require(volume["availableBytes"] >= 2 * volume["allocatedBytes"] + 16 * 1024 * 1024,
+                         "Insufficient local storage for retention recovery")
+    for suffix in ("", "-journal", "-wal", "-shm"):
+        sibling = backup.with_name(backup.name + suffix)
+        _attribution_no_symlinks(sibling)
+        _attribution_require(not sibling.exists(), "Retention recovery copy already exists")
+    fd = os.open(backup, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    os.close(fd)
+    verified = False
+    try:
+        _attribution_private_file(backup)
+        deadline = time.monotonic() + ATTRIBUTION_REPORT_SECONDS
+        def progress(*_):
+            if time.monotonic() > deadline:
+                raise AttributionError("Retention recovery copy exceeded its bounded budget")
+        # The writer holds a RESERVED lock; a separate read-only connection
+        # copies the committed v1 snapshot before any migration write.
+        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True,
+                                     timeout=ATTRIBUTION_BUSY_SECONDS)) as source, closing(
+            sqlite3.connect(backup.as_uri() + "?mode=rw", uri=True,
+                            timeout=ATTRIBUTION_BUSY_SECONDS)) as target:
+            source.execute("PRAGMA query_only=ON")
+            source.backup(target, pages=128, progress=progress, sleep=0.01)
+            target.set_progress_handler(lambda: int(time.monotonic() > deadline), 2000)
+            _attribution_require(target.execute("PRAGMA quick_check").fetchall() == [("ok",)]
+                                 and _retention_state(target) == (1, None)
+                                 and _attribution_key(target) == _attribution_key(db),
+                                 "Retention recovery copy verification failed")
+            for table in ("workspaces", "associations", "events"):
+                _attribution_require(target.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0] ==
+                                     db.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0],
+                                     "Retention recovery copy verification failed")
+        with backup.open("rb") as recovery:
+            os.fsync(recovery.fileno())
+        directory = os.open(backup.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+        verified = True
+    finally:
+        if not verified:
+            # Remove only the new incomplete copy we own, never an existing backup.
+            backup.unlink(missing_ok=True)
+
+
+def attribution_retention(root, action, *, home=None, now=None):
+    """Native owner-only activation; no implicit migration from readers or hooks."""
+    root, repo, _ = _attribution_workspace(root)
+    home = Path(home if home is not None else Path.home()).absolute()
+    now = now or datetime.now(timezone.utc)
+    _attribution_require(now.tzinfo is not None and action in ("retention-status", "retention-upgrade"),
+                         "Invalid retention request")
+    upgrade = action == "retention-upgrade"
+    try:
+        with _attribution_store(home, write=upgrade) as db:
+            if db is None:
+                return {"status": "disabled"}
+            if not upgrade:
+                db.execute("BEGIN")
+                _, current = _attribution_workspace_row(db, root, repo)
+                if current is None or not current["active"]:
+                    return {"status": "disabled"}
+                return _retention_volume(db, now, home)
+            with _attribution_transaction(db):
+                _, current = _attribution_workspace_row(db, root, repo)
+                if current is None or not current["active"]:
+                    return {"status": "disabled"}
+                volume = _retention_volume(db, now, home)
+                if volume["schemaVersion"] == 2:
+                    return volume
+                _attribution_require(volume["events"] <= ATTRIBUTION_MAX_EVENTS
+                                     and volume["associations"] <= ATTRIBUTION_MAX_EVENTS,
+                                     "Retention capacity exceeded; history preserved")
+                actual = {row[0] for row in db.execute(
+                    "SELECT sql FROM sqlite_master WHERE sql IS NOT NULL")}
+                _attribution_require(actual == set(_ATTRIBUTION_DDL)
+                                     and db.execute("SELECT COUNT(*) FROM meta").fetchone()[0] == 1,
+                                     "Unexpected version-1 attribution schema")
+                _attribution_key(db)
+                _retention_backup(home, db, volume)
+                floor = _attribution_stamp(now - timedelta(days=ATTRIBUTION_RETENTION_DAYS))
+                db.execute("INSERT INTO meta VALUES (?,?)", (_RETENTION_FLOOR, floor))
+                db.execute("PRAGMA user_version=2")
+                policy, _, _ = _retention_policy(db, now)
+                volume.pop("retentionDays", None)
+                return {**volume, **policy, "status": "ok", "recoveryCopy": "verified"}
+    except AttributionError as error:
+        return {"status": "unavailable", "historyPreserved": True, "reason": str(error)}
+    except (OSError, sqlite3.Error):
+        return {"status": "unavailable", "historyPreserved": True}
+
+
 def attribution_cli(root: Path, args: Any) -> int | None:
     """Shared routing; None preserves the existing legacy usage path."""
+    cockpit = getattr(args, "cockpit_report", None)
+    if cockpit is not None:
+        _attribution_require(args.json and not (args.summary or args.all_workspaces or
+                             args.db is not None or args.days is not None or args.issue is not None
+                             or args.workstation or args.attribution or args.attribution_report),
+                             "Cockpit report requires --json and no legacy usage switches")
+        print(json.dumps(cockpit_report(root, _cockpit_request(cockpit)), sort_keys=True))
+        return 0
     action = getattr(args, "attribution", None)
     setup_status = getattr(args, "attribution_setup_status", False)
     setup_repository = getattr(args, "attribution_setup_enable", None)
@@ -1715,7 +2269,9 @@ def attribution_cli(root: Path, args: Any) -> int | None:
     ), "Attribution does not accept legacy usage switches")
     _attribution_require(not action or (issue is None and not workstation),
                          "Report scope requires --attribution-report")
-    if action:
+    if action in ("retention-status", "retention-upgrade"):
+        result = attribution_retention(root, action)
+    elif action:
         result = attribution_setup(root, action, setup_repository=setup_repository)
     else:
         result = attribution_report(root, issue=issue, workstation=workstation)
@@ -1744,8 +2300,14 @@ def attribution_cli(root: Path, args: Any) -> int | None:
                     print("  Additional breakdown rows omitted; totals include them.")
         elif "hook" in result:
             print("Hook: " + result["hook"])
-    return 2 if not setup_status and result["status"] in (
-        "unavailable", "hook-conflict", "hook-missing") else 0
+        elif "events" in result:
+            print(json.dumps(result, sort_keys=True))
+        if result.get("schemaVersion") == 2:
+            print("24-calendar-month retention; earliest eligible history: " +
+                  result["retentionPolicy"]["historyStart"])
+    return 2 if not setup_status and (result["status"] in (
+        "unavailable", "hook-conflict", "hook-missing")
+        or action == "retention-upgrade" and result["status"] != "ok") else 0
 
 
 def _attribution_unique_json(pairs: list[tuple]) -> dict:

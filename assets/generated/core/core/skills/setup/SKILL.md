@@ -16,7 +16,7 @@ Never use ordinary sync or overwrite to initialize; preserve existing open and c
 Verify the result and open the verified GitHub Issue list using the Developer Console Backlog action or GitHub directly. If incomplete, preview again before retrying.
 If the installed package does not support initialization, report action needed; do not claim the backlog is ready.
 Inspect before changing files; preserve unrelated configuration and managed baselines.
-For local https and OAuth setup, keep `/run/secrets/pf-google-client-secret` local.
+Use the Project's app-owned Compose runbook for persistent Local setup; F5 is disposable. Keep OAuth credentials in the Project's approved secret store.
 Never put credentials, passphrases, or private keys in chat.
 Setup readiness is not deployment or Production authorization.
 

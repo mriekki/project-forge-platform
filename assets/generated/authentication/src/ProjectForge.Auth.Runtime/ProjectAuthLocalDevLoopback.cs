@@ -614,10 +614,12 @@ public sealed class ProjectAuthLocalDevLoopback : IDisposable
                 $"A running or ambiguous pre-lease dev host exists ({detail}); stop it cleanly before schema reset.");
     }
 
-    internal static bool HasUnleasedDevHost(string root, string procRoot, int? currentPid = null) =>
-        FindUnleasedDevHost(root, procRoot, currentPid) is not null;
+    internal static bool HasUnleasedDevHost(
+        string root, string procRoot, int? currentPid = null, string? userProfile = null) =>
+        FindUnleasedDevHost(root, procRoot, currentPid, userProfile) is not null;
 
-    internal static string? FindUnleasedDevHost(string root, string procRoot, int? currentPid = null)
+    internal static string? FindUnleasedDevHost(
+        string root, string procRoot, int? currentPid = null, string? userProfile = null)
     {
         if (!Directory.Exists(procRoot))
             return "proc-unavailable";
@@ -653,8 +655,11 @@ public sealed class ProjectAuthLocalDevLoopback : IDisposable
                 var cmdlinePath = Path.Combine(processDirectory, "cmdline");
                 if (File.Exists(cmdlinePath))
                 {
-                    cmdline = System.Text.Encoding.UTF8.GetString(File.ReadAllBytes(cmdlinePath))
-                        .Split('\0', StringSplitOptions.RemoveEmptyEntries);
+                    var arguments = System.Text.Encoding.UTF8.GetString(
+                        File.ReadAllBytes(cmdlinePath)).Split('\0');
+                    cmdline = arguments is [.., ""]
+                        ? arguments[..^1]
+                        : arguments;
                 }
                 string? cwd;
                 try
@@ -703,6 +708,8 @@ public sealed class ProjectAuthLocalDevLoopback : IDisposable
                     return $"pid={processId},comm={command},exe-in-project";
                 if (!workingInProject && !cmdlineInProject)
                     continue;
+                if (IsStandaloneRoslynIdeToolProcess(executable, cmdline, userProfile))
+                    continue;
                 if (IsDotnetBuildOrIdeToolProcess(command, cmdline, fullRoot))
                     continue;
                 if (command.Equals("dotnet", StringComparison.OrdinalIgnoreCase))
@@ -738,6 +745,67 @@ public sealed class ProjectAuthLocalDevLoopback : IDisposable
             }
         }
         return null;
+    }
+
+    private static bool IsStandaloneRoslynIdeToolProcess(
+        string? executable, string[]? cmdline, string? userProfile)
+    {
+        const string serverName = "Microsoft.CodeAnalysis.LanguageServer";
+        if (string.IsNullOrWhiteSpace(executable) || cmdline is not { Length: >= 4 } ||
+            !Path.GetFileName(executable).Equals(serverName, StringComparison.Ordinal) ||
+            !File.Exists(executable))
+            return false;
+
+        var profile = userProfile ??
+            Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        if (string.IsNullOrWhiteSpace(profile))
+            return false;
+        string fullCommand;
+        string fullExecutable;
+        string fullProfile;
+        try
+        {
+            fullCommand = Path.GetFullPath(cmdline[0]);
+            fullExecutable = Path.GetFullPath(executable);
+            fullProfile = Path.GetFullPath(profile);
+        }
+        catch (Exception error) when (
+            error is ArgumentException or NotSupportedException or PathTooLongException)
+        {
+            return false;
+        }
+        if (!Path.IsPathFullyQualified(cmdline[0]) ||
+            !string.Equals(fullCommand, fullExecutable, StringComparison.Ordinal))
+            return false;
+
+        var roslynDirectory = Directory.GetParent(fullExecutable);
+        var extensionDirectory = roslynDirectory?.Parent;
+        var extensionsDirectory = extensionDirectory?.Parent;
+        var vscodeDirectory = extensionsDirectory?.Parent;
+        if (roslynDirectory?.Name != ".roslyn" ||
+            extensionDirectory is null ||
+            !extensionDirectory.Name.StartsWith(
+                "ms-dotnettools.csharp-", StringComparison.Ordinal) ||
+            !(extensionDirectory.Name.EndsWith("-linux-x64", StringComparison.Ordinal) ||
+              extensionDirectory.Name.EndsWith("-linux-arm64", StringComparison.Ordinal)) ||
+            extensionsDirectory?.Name != "extensions" ||
+            vscodeDirectory is null ||
+            vscodeDirectory.Name is not (
+                ".vscode" or ".vscode-insiders" or
+                ".vscode-server" or ".vscode-server-insiders") ||
+            !string.Equals(vscodeDirectory.Parent?.FullName, fullProfile, StringComparison.Ordinal))
+            return false;
+
+        var sessionIndex = Array.IndexOf(cmdline, "--sessionId");
+        if (sessionIndex < 0 || sessionIndex != Array.LastIndexOf(cmdline, "--sessionId") ||
+            sessionIndex + 1 >= cmdline.Length ||
+            string.IsNullOrWhiteSpace(cmdline[sessionIndex + 1]) ||
+            cmdline[sessionIndex + 1].StartsWith("-", StringComparison.Ordinal))
+            return false;
+        var pipeArguments = cmdline.Where(argument =>
+            argument.StartsWith("--pipe=", StringComparison.Ordinal)).ToArray();
+        return pipeArguments is [var pipeArgument] &&
+               pipeArgument.Length > "--pipe=".Length;
     }
 
     internal static HashSet<int> GetVerifiedLauncherAncestors(

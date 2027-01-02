@@ -55,48 +55,8 @@
       "destination": "tools/project-forge-auth-kit/src/ProjectForge.Auth.Runtime/ProjectForgeAuthRuntimeExtensions.cs"
     },
     {
-      "source": "src/ProjectForge.Auth.Runtime/ProjectAuthLocalAdministrator.cs",
-      "destination": "tools/project-forge-auth-kit/src/ProjectForge.Auth.Runtime/ProjectAuthLocalAdministrator.cs"
-    },
-    {
-      "source": "src/ProjectForge.Auth.Runtime/ProjectAuthLocalLifecycle.cs",
-      "destination": "tools/project-forge-auth-kit/src/ProjectForge.Auth.Runtime/ProjectAuthLocalLifecycle.cs"
-    },
-    {
-      "source": "src/ProjectForge.Auth.Runtime/ProjectAuthLocalKeyRing.cs",
-      "destination": "tools/project-forge-auth-kit/src/ProjectForge.Auth.Runtime/ProjectAuthLocalKeyRing.cs"
-    },
-    {
       "source": "src/ProjectForge.Auth.Runtime/ProjectAuthLocalDevLoopback.cs",
       "destination": "tools/project-forge-auth-kit/src/ProjectForge.Auth.Runtime/ProjectAuthLocalDevLoopback.cs"
-    },
-    {
-      "source": "src/ProjectForge.Auth.Runtime/ProjectAuthIsolatedRecoveryCommand.cs",
-      "destination": "tools/project-forge-auth-kit/src/ProjectForge.Auth.Runtime/ProjectAuthIsolatedRecoveryCommand.cs"
-    },
-    {
-      "source": "src/ProjectForge.Auth.Runtime/ProjectAuthRecoveredAdmission.cs",
-      "destination": "tools/project-forge-auth-kit/src/ProjectForge.Auth.Runtime/ProjectAuthRecoveredAdmission.cs"
-    },
-    {
-      "source": "src/ProjectForge.Auth.Runtime/ProjectAuthRecoveryAdmission.cs",
-      "destination": "tools/project-forge-auth-kit/src/ProjectForge.Auth.Runtime/ProjectAuthRecoveryAdmission.cs"
-    },
-    {
-      "source": "src/ProjectForge.Auth.Runtime/ProjectAuthRemoteAdministrator.cs",
-      "destination": "tools/project-forge-auth-kit/src/ProjectForge.Auth.Runtime/ProjectAuthRemoteAdministrator.cs"
-    },
-    {
-      "source": "src/ProjectForge.Auth.Runtime/ProjectAuthRemoteKeyRing.cs",
-      "destination": "tools/project-forge-auth-kit/src/ProjectForge.Auth.Runtime/ProjectAuthRemoteKeyRing.cs"
-    },
-    {
-      "source": "src/ProjectForge.Auth.Runtime/ProjectAuthRemoteLifecycle.cs",
-      "destination": "tools/project-forge-auth-kit/src/ProjectForge.Auth.Runtime/ProjectAuthRemoteLifecycle.cs"
-    },
-    {
-      "source": "src/ProjectForge.Auth.Runtime/ProjectAuthRemoteScope.cs",
-      "destination": "tools/project-forge-auth-kit/src/ProjectForge.Auth.Runtime/ProjectAuthRemoteScope.cs"
     },
     {
       "source": "tools/household_connect.py",
@@ -149,14 +109,6 @@
     {
       "source": "docs/PROJECT_AUTH_REFERENCE.md",
       "destination": "tools/project-forge-auth-kit/docs/PROJECT_AUTH_REFERENCE.md"
-    },
-    {
-      "source": "tools/project_auth_recovery.py",
-      "destination": "tools/project-forge-auth-kit/project_auth_recovery.py"
-    },
-    {
-      "source": "docs/AUTH_RECOVERY_RETENTION.md",
-      "destination": "tools/project-forge-auth-kit/docs/AUTH_RECOVERY_RETENTION.md"
     },
     {
       "source": "docs/PASSKEY_SUPPORT.json",
