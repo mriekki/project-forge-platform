@@ -7,26 +7,10 @@ import json
 import sys
 from typing import Any
 
-from .box_platform import (
-    HOST_PLATFORM_WRITE_PHRASE,
-    apply_platform_change,
-    plan_platform_change,
-    platform_doctor,
-    platform_proxy_peer,
-    platform_status,
-)
 from .doctor import target_doctor, workstation_doctor
 from .errors import DeploymentKitError
 from .keys import add_key_to_agent, agent_status, create_dedicated_key, public_key_info
 from .profiles import load_profile, save_profile, validate_profile
-from .route_registry import (
-    ROUTE_REMOVE_PHRASE,
-    ROUTE_WRITE_PHRASE,
-    apply_route_change,
-    plan_route_registration,
-    plan_route_removal,
-    route_inventory,
-)
 from .ssh import verify_access
 from .trust import (
     apply_trust_plan,
@@ -130,46 +114,6 @@ def _clear_address(args: argparse.Namespace) -> int:
     return 0
 
 
-def _platform_change(args: argparse.Namespace) -> int:
-    plan = plan_platform_change(args.name, args.command)
-    _print(plan, as_json=False)
-    _confirm(
-        args,
-        HOST_PLATFORM_WRITE_PHRASE,
-        f"{args.command} the shared host platform on target {args.name}",
-    )
-    _print(apply_platform_change(plan), as_json=args.json)
-    return 0
-
-
-def _route_change(args: argparse.Namespace) -> int:
-    if args.command == "register":
-        plan = plan_route_registration(
-            args.name,
-            owner_repo=args.owner_repo,
-            environment=args.environment,
-            app_slug=args.app_slug,
-            upstream_container=args.upstream_container,
-            upstream_port=args.upstream_port,
-            hostnames=args.hostname,
-        )
-        phrase = ROUTE_WRITE_PHRASE
-        action = f"register/update route {plan['route']['routeId']} on target {args.name}"
-    else:
-        plan = plan_route_removal(
-            args.name,
-            owner_repo=args.owner_repo,
-            environment=args.environment,
-            app_slug=args.app_slug,
-        )
-        phrase = ROUTE_REMOVE_PHRASE
-        action = f"remove route {plan['route']['routeId']} from target {args.name}"
-    _print(plan, as_json=False)
-    _confirm(args, phrase, action)
-    _print(apply_route_change(plan), as_json=args.json)
-    return 0
-
-
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="project-forge-deploy")
     subparsers = parser.add_subparsers(dest="group", required=True)
@@ -238,7 +182,7 @@ def build_parser() -> argparse.ArgumentParser:
     agent_session.add_argument("name", help="Exact configured SSH target identity to load")
     agent_session.add_argument(
         "session_args", nargs=argparse.REMAINDER,
-        help="After --, a normal Deployment Kit command (with its usual authorization gates)",
+        help="After --, a surviving Deployment Kit command (with its usual authorization gates)",
     )
 
     agent_run = target_sub.add_parser(
@@ -291,77 +235,6 @@ def build_parser() -> argparse.ArgumentParser:
     address_clear = target_sub.add_parser("address-clear", help="Clear a target's temporary address override")
     address_clear.add_argument("name")
     address_clear.add_argument("--yes", action="store_true")
-
-    route = subparsers.add_parser(
-        "route",
-        help="Owned application route operations on a ready shared host platform",
-    )
-    route_sub = route.add_subparsers(dest="command", required=True)
-    route_inventory_parser = route_sub.add_parser(
-        "inventory", help="Read managed route ownership plus legacy route filenames without writes"
-    )
-    route_inventory_parser.add_argument("name")
-    route_inventory_parser.add_argument("--json", action="store_true")
-
-    route_register = route_sub.add_parser(
-        "register", help="Create or update one Project/environment-owned Caddy + mDNS route"
-    )
-    route_register.add_argument("name")
-    route_register.add_argument("--owner-repo", required=True)
-    route_register.add_argument("--environment", required=True)
-    route_register.add_argument("--app-slug", required=True)
-    route_register.add_argument("--upstream-container", required=True)
-    route_register.add_argument("--upstream-port", type=int, required=True)
-    route_register.add_argument("--hostname", action="append", required=True)
-    route_register.add_argument("--json", action="store_true")
-    route_register.add_argument("--yes", action="store_true")
-
-    route_remove = route_sub.add_parser(
-        "remove", help="Remove only one owned route/alias registration, preserving app runtime and data"
-    )
-    route_remove.add_argument("name")
-    route_remove.add_argument("--owner-repo", required=True)
-    route_remove.add_argument("--environment", required=True)
-    route_remove.add_argument("--app-slug", required=True)
-    route_remove.add_argument("--json", action="store_true")
-    route_remove.add_argument("--yes", action="store_true")
-
-    platform = subparsers.add_parser(
-        "platform",
-        help="Shared Ubuntu box platform operations; never registers or removes application routes",
-    )
-    platform_sub = platform.add_subparsers(dest="command", required=True)
-    platform_status_parser = platform_sub.add_parser(
-        "status", help="Read shared host-platform state without remote writes"
-    )
-    platform_status_parser.add_argument("name")
-    platform_status_parser.add_argument("--json", action="store_true")
-    platform_doctor_parser = platform_sub.add_parser(
-        "doctor", help="Read shared host-platform readiness and next action"
-    )
-    platform_doctor_parser.add_argument("name")
-    platform_doctor_parser.add_argument("--json", action="store_true")
-    proxy_peer = platform_sub.add_parser(
-        "peer-inspect",
-        help="Read exact managed Caddy peer identity and review required application convergence",
-    )
-    proxy_peer.add_argument("name")
-    proxy_peer.add_argument("--configured-peer", help="Exact peer IP currently trusted by this application")
-    proxy_peer.add_argument("--previous-container-id", help="Previously reviewed Caddy container ID")
-    proxy_peer.add_argument("--previous-network-id", help="Previously reviewed Docker network ID")
-    proxy_peer.add_argument("--json", action="store_true")
-    for command in ("install", "upgrade"):
-        change = platform_sub.add_parser(
-            command,
-            help=(
-                "Install shared host platform on a fresh target"
-                if command == "install"
-                else "Upgrade an already Kit-owned shared host platform"
-            ),
-        )
-        change.add_argument("name")
-        change.add_argument("--json", action="store_true")
-        change.add_argument("--yes", action="store_true")
 
     return parser
 
@@ -447,7 +320,7 @@ def main(argv: list[str] | None = None) -> int:
                     "After '--' supply a Deployment Kit group/subcommand, not a "
                     "Python or project-forge-deploy launcher. Example: "
                     f"project-forge-deploy target agent-session {args.name} -- "
-                    f"environment setup status {args.name} --json. "
+                    f"publish environment-status --environment staging --json. "
                     "For a local executable, use 'target agent-run' instead."
                 )
             from .agent_session import target_agent_session
@@ -501,30 +374,6 @@ def main(argv: list[str] | None = None) -> int:
             return _set_address(args)
         if args.group == "target" and args.command == "address-clear":
             return _clear_address(args)
-        if args.group == "route" and args.command == "inventory":
-            _print(route_inventory(args.name), as_json=args.json)
-            return 0
-        if args.group == "route" and args.command in {"register", "remove"}:
-            return _route_change(args)
-        if args.group == "platform" and args.command == "status":
-            _print(platform_status(args.name), as_json=args.json)
-            return 0
-        if args.group == "platform" and args.command == "doctor":
-            _print(platform_doctor(args.name), as_json=args.json)
-            return 0
-        if args.group == "platform" and args.command == "peer-inspect":
-            _print(
-                platform_proxy_peer(
-                    args.name,
-                    configured_peer=args.configured_peer,
-                    previous_container_id=args.previous_container_id,
-                    previous_network_id=args.previous_network_id,
-                ),
-                as_json=args.json,
-            )
-            return 0
-        if args.group == "platform" and args.command in {"install", "upgrade"}:
-            return _platform_change(args)
         raise DeploymentKitError("Unsupported command.")
     except DeploymentKitError as error:
         print(f"ERROR: {error}", file=sys.stderr)

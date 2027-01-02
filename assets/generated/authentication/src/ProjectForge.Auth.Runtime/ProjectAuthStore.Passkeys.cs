@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Globalization;
+using System.Linq;
 using System.Security.Cryptography;
 using Microsoft.Data.Sqlite;
 
@@ -22,24 +23,7 @@ public sealed partial class ProjectAuthStore
     private const int MaximumPasskeysPerAccount = 10;
     private const int MaximumOptionBytes = 32768;
 
-    /// <summary>
-    /// Explicit opt-in migration. This deliberately keeps the original Project
-    /// auth PRAGMA user_version=1: a reviewed feature-off rollback to an older
-    /// Google-only runtime continues to read its existing account/session tables.
-    /// No Production process calls this until feature activation is authorized.
-    /// </summary>
-    public void InitializePasskeySchema()
-    {
-        if (_localStoreId is not null)
-            throw new InvalidOperationException("Local existing-store mode requires explicit schema migration.");
-        using var db = Open();
-        using (var version = Sql(db, null, "PRAGMA user_version;"))
-        {
-            if (Convert.ToInt32(version.ExecuteScalar(), CultureInfo.InvariantCulture) != 1)
-                throw new InvalidOperationException("An initialized Project Auth v1 store is required.");
-        }
-        using var tx = db.BeginTransaction(deferred: false);
-        using (var cmd = Sql(db, tx, """
+    private const string PasskeySchema = """
             CREATE TABLE IF NOT EXISTS passkey_schema (
                 singleton INTEGER PRIMARY KEY CHECK (singleton=1),
                 version INTEGER NOT NULL CHECK (version=1)
@@ -78,13 +62,91 @@ public sealed partial class ProjectAuthStore
             CREATE INDEX IF NOT EXISTS ix_passkey_ceremonies_expiry
                 ON passkey_ceremonies(expires_utc);
             INSERT OR IGNORE INTO passkey_schema(singleton,version) VALUES(1,1);
-            """)) cmd.ExecuteNonQuery();
-        using (var version = Sql(db, tx, "SELECT version FROM passkey_schema WHERE singleton=1"))
-        {
-            if (Convert.ToInt32(version.ExecuteScalar(), CultureInfo.InvariantCulture) != 1)
-                throw new InvalidOperationException("Unsupported passkey schema version.");
-        }
+            """;
+
+    /// <summary>Initialize passkeys and Google step-up evidence offline in an explicitly enrolled regular store.</summary>
+    public void InitializeRegularPasskeys()
+    {
+        RequireRegularPasskeyStore();
+        using var db = OpenDatabase();
+        using var tx = db.BeginTransaction(deferred: false);
+        RequireApplicationPolicy(db, tx);
+        if (ReadRegularPasskeySchema(db, tx).Count != 0)
+            throw new InvalidOperationException("Explicit initialization requires a store without existing passkey objects.");
+        RequireRegularAuthSchema(db, tx, passkeys: false);
+        using var create = Sql(db, tx, PasskeySchema + PasskeyStepUpSchema);
+        create.ExecuteNonQuery();
         tx.Commit();
+    }
+
+    /// <summary>Check that the enrolled regular store has the exact preinitialized passkey schema without writing.</summary>
+    public void VerifyRegularPasskeys(bool enabled)
+    {
+        RequireRegularPasskeyStore();
+        using var db = OpenDatabase(readOnly: true);
+        using var tx = db.BeginTransaction(deferred: true);
+        RequireApplicationPolicy(db, tx);
+        var hasPasskeys = ReadRegularPasskeySchema(db, tx).Count != 0;
+        if (enabled && !hasPasskeys)
+            throw new InvalidOperationException("Initialize passkeys offline before serving this store.");
+        RequireRegularAuthSchema(db, tx, hasPasskeys);
+    }
+
+    private void RequireRegularPasskeyStore()
+    {
+        if (_applicationPolicy is null || _localStoreId is not null || _allowEphemeralDevLoopback)
+            throw new InvalidOperationException("An explicitly enrolled regular Auth store is required.");
+    }
+
+    private SqliteConnection OpenPasskeyStore()
+    {
+        RequireRegularPasskeyStore();
+        return OpenCheckedDatabase();
+    }
+
+    private static void RequireRegularAuthSchema(
+        SqliteConnection db, SqliteTransaction tx, bool passkeys, string? ephemeralStoreId = null)
+    {
+        using var version = Sql(db, tx, "PRAGMA main.user_version;");
+        using var expected = new SqliteConnection("Data Source=:memory:;Pooling=False");
+        expected.Open();
+        using var reference = expected.BeginTransaction();
+        using var create = Sql(expected, reference, AuthV1Schema + AuthPolicySchema
+            + (passkeys ? PasskeySchema + PasskeyStepUpSchema : ""));
+        create.ExecuteNonQuery();
+        if (ephemeralStoreId is not null)
+        {
+            using var markerSchema = Sql(expected, reference,
+                EphemeralIdentitySchema(ephemeralStoreId.Length));
+            markerSchema.ExecuteNonQuery();
+        }
+        if (version.ExecuteScalar() is not 1L ||
+            !ReadEnrollmentAuthSchema(db, tx, includePolicy: true)
+                .SequenceEqual(ReadEnrollmentAuthSchema(expected, reference, includePolicy: true)) ||
+            !ReadRegularPasskeySchema(db, tx).SequenceEqual(ReadRegularPasskeySchema(expected, reference)))
+            throw new InvalidOperationException("Regular Auth schema does not match the supported schema.");
+        if (passkeys)
+        {
+            using var marker = Sql(db, tx, "SELECT singleton,version FROM main.passkey_schema;");
+            using var row = marker.ExecuteReader();
+            if (!row.Read() || row.GetValue(0) is not 1L || row.GetValue(1) is not 1L || row.Read())
+                throw new InvalidOperationException("Invalid regular passkey schema marker.");
+        }
+    }
+
+    private static List<(string Type, string Name, string? Definition)> ReadRegularPasskeySchema(
+        SqliteConnection db, SqliteTransaction tx)
+    {
+        using var schema = Sql(db, tx, """
+            SELECT type,name,sql FROM main.sqlite_schema WHERE
+              lower(name) GLOB 'passkey_*' OR lower(tbl_name) GLOB 'passkey_*'
+            ORDER BY type,name;
+            """);
+        using var rows = schema.ExecuteReader();
+        var result = new List<(string, string, string?)>();
+        while (rows.Read())
+            result.Add((rows.GetString(0), rows.GetString(1), rows.IsDBNull(2) ? null : rows.GetString(2)));
+        return result;
     }
 
     private static bool SessionMatches(SqliteConnection db, SqliteTransaction tx,
@@ -103,8 +165,9 @@ public sealed partial class ProjectAuthStore
 
     public byte[] GetOrCreatePasskeyUserHandle(string accountId, string sessionToken, DateTimeOffset now)
     {
-        using var db = Open();
+        using var db = OpenPasskeyStore();
         using var tx = db.BeginTransaction(deferred: false);
+        RequireApplicationPolicy(db, tx);
         if (!SessionMatches(db, tx, accountId, sessionToken, now))
             throw new UnauthorizedAccessException("Approved session required.");
         var handle = RandomNumberGenerator.GetBytes(32);
@@ -129,8 +192,9 @@ public sealed partial class ProjectAuthStore
             (purpose == "registration" && (string.IsNullOrWhiteSpace(accountId) || sessionToken is null)) ||
             (purpose == "authentication" && (accountId is not null || sessionToken is not null)))
             throw new ArgumentException("Invalid passkey ceremony.");
-        using var db = Open();
+        using var db = OpenPasskeyStore();
         using var tx = db.BeginTransaction(deferred: false);
+        RequireApplicationPolicy(db, tx);
         if (purpose == "registration" && !SessionMatches(db, tx, accountId!, sessionToken!, now))
             throw new UnauthorizedAccessException("Approved session required.");
         var token = NewToken();
@@ -157,8 +221,9 @@ public sealed partial class ProjectAuthStore
     {
         if (cookieToken is null || !TokenPattern.IsMatch(cookieToken) ||
             purpose is not ("registration" or "authentication")) return null;
-        using var db = Open();
+        using var db = OpenPasskeyStore();
         using var tx = db.BeginTransaction(deferred: false);
+        RequireApplicationPolicy(db, tx);
         using var query = Sql(db, tx, """
             SELECT options_json,account_id,session_hash,expires_utc
             FROM passkey_ceremonies WHERE token_hash=$hash AND purpose=$purpose
@@ -193,7 +258,7 @@ public sealed partial class ProjectAuthStore
 
     public IReadOnlyList<ProjectPasskeyCredential> ListPasskeys(string accountId)
     {
-        using var db = Open();
+        using var db = OpenPasskeyStore();
         using var cmd = Sql(db, null, """
             SELECT credential_id,account_id,user_handle,public_key,sign_count,
                    backup_eligible,backed_up,revoked_utc,label,created_utc,last_used_utc
@@ -215,7 +280,7 @@ public sealed partial class ProjectAuthStore
     public ProjectPasskeyCredential? FindActivePasskey(byte[] credentialId)
     {
         if (credentialId is null || credentialId.Length is < 16 or > 1024) return null;
-        using var db = Open();
+        using var db = OpenPasskeyStore();
         using var cmd = Sql(db, null, """
             SELECT c.credential_id,c.account_id,c.user_handle,c.public_key,
                    c.sign_count,c.backup_eligible,c.backed_up,c.revoked_utc,
@@ -240,8 +305,9 @@ public sealed partial class ProjectAuthStore
             string.IsNullOrWhiteSpace(label) || label.Length > 64 ||
             (backedUp && !backupEligible))
             throw new ArgumentException("Invalid verified passkey credential.");
-        using var db = Open();
+        using var db = OpenPasskeyStore();
         using var tx = db.BeginTransaction(deferred: false);
+        RequireApplicationPolicy(db, tx);
         // A verified WebAuthn response is not sufficient to enroll a key:
         // the *same* session must still carry recent verified Google proof
         // at the moment the credential is committed. This check shares the
@@ -280,8 +346,9 @@ public sealed partial class ProjectAuthStore
     internal ProjectAuthResult FinishVerifiedPasskeyAssertion(byte[] credentialId,
         uint originalCounter, uint verifiedCounter, bool backedUp, DateTimeOffset now)
     {
-        using var db = Open();
+        using var db = OpenPasskeyStore();
         using var tx = db.BeginTransaction(deferred: false);
+        RequireApplicationPolicy(db, tx);
         using var find = Sql(db, tx, """
             SELECT c.account_id,c.sign_count,c.backup_eligible,c.backed_up
             FROM passkey_credentials c JOIN accounts a ON a.id=c.account_id

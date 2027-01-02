@@ -8,10 +8,6 @@
       "destination": "tools/project-forge-deployment/project-forge-deploy.py"
     },
     {
-      "source": "distribution/local-compose-caddy-start.sh",
-      "destination": "tools/project-forge-deployment/local-compose-caddy-start.sh"
-    },
-    {
       "source": "src/project_forge_deployment/__init__.py",
       "destination": "tools/project-forge-deployment/project_forge_deployment/__init__.py"
     },
@@ -32,54 +28,6 @@
       "destination": "tools/project-forge-deployment/project_forge_deployment/access_diagnosis.py"
     },
     {
-      "source": "src/project_forge_deployment/app_cli.py",
-      "destination": "tools/project-forge-deployment/project_forge_deployment/app_cli.py"
-    },
-    {
-      "source": "src/project_forge_deployment/app_deployment.py",
-      "destination": "tools/project-forge-deployment/project_forge_deployment/app_deployment.py"
-    },
-    {
-      "source": "src/project_forge_deployment/app_runtime.py",
-      "destination": "tools/project-forge-deployment/project_forge_deployment/app_runtime.py"
-    },
-    {
-      "source": "src/project_forge_deployment/app_runtime_remote.py",
-      "destination": "tools/project-forge-deployment/project_forge_deployment/app_runtime_remote.py"
-    },
-    {
-      "source": "src/project_forge_deployment/app_runtime_workstation.py",
-      "destination": "tools/project-forge-deployment/project_forge_deployment/app_runtime_workstation.py"
-    },
-    {
-      "source": "src/project_forge_deployment/box_platform.py",
-      "destination": "tools/project-forge-deployment/project_forge_deployment/box_platform.py"
-    },
-    {
-      "source": "src/project_forge_deployment/box_platform_assets.py",
-      "destination": "tools/project-forge-deployment/project_forge_deployment/box_platform_assets.py"
-    },
-    {
-      "source": "src/project_forge_deployment/box_platform_remote.py",
-      "destination": "tools/project-forge-deployment/project_forge_deployment/box_platform_remote.py"
-    },
-    {
-      "source": "src/project_forge_deployment/cloudflare_api.py",
-      "destination": "tools/project-forge-deployment/project_forge_deployment/cloudflare_api.py"
-    },
-    {
-      "source": "src/project_forge_deployment/cloudflare_ingress.py",
-      "destination": "tools/project-forge-deployment/project_forge_deployment/cloudflare_ingress.py"
-    },
-    {
-      "source": "src/project_forge_deployment/cloudflare_ingress_remote.py",
-      "destination": "tools/project-forge-deployment/project_forge_deployment/cloudflare_ingress_remote.py"
-    },
-    {
-      "source": "src/project_forge_deployment/cloudflare_route_apply.py",
-      "destination": "tools/project-forge-deployment/project_forge_deployment/cloudflare_route_apply.py"
-    },
-    {
       "source": "src/project_forge_deployment/cli.py",
       "destination": "tools/project-forge-deployment/project_forge_deployment/cli.py"
     },
@@ -94,18 +42,6 @@
     {
       "source": "src/project_forge_deployment/environment_cli.py",
       "destination": "tools/project-forge-deployment/project_forge_deployment/environment_cli.py"
-    },
-    {
-      "source": "src/project_forge_deployment/environment_isolation.py",
-      "destination": "tools/project-forge-deployment/project_forge_deployment/environment_isolation.py"
-    },
-    {
-      "source": "src/project_forge_deployment/environment_probe.py",
-      "destination": "tools/project-forge-deployment/project_forge_deployment/environment_probe.py"
-    },
-    {
-      "source": "src/project_forge_deployment/environment_setup.py",
-      "destination": "tools/project-forge-deployment/project_forge_deployment/environment_setup.py"
     },
     {
       "source": "src/project_forge_deployment/errors.py",
@@ -124,16 +60,16 @@
       "destination": "tools/project-forge-deployment/project_forge_deployment/application_publication_status.py"
     },
     {
-      "source": "src/project_forge_deployment/deployment_evidence_handoff.py",
-      "destination": "tools/project-forge-deployment/project_forge_deployment/deployment_evidence_handoff.py"
+      "source": "src/project_forge_deployment/publish_cli.py",
+      "destination": "tools/project-forge-deployment/project_forge_deployment/publish_cli.py"
     },
     {
-      "source": "src/project_forge_deployment/hybrid_enrollment.py",
-      "destination": "tools/project-forge-deployment/project_forge_deployment/hybrid_enrollment.py"
+      "source": "src/project_forge_deployment/publish_cockpit.py",
+      "destination": "tools/project-forge-deployment/project_forge_deployment/publish_cockpit.py"
     },
     {
-      "source": "src/project_forge_deployment/shared_gateway_core.py",
-      "destination": "tools/project-forge-deployment/project_forge_deployment/shared_gateway_core.py"
+      "source": "src/project_forge_deployment/compose_update.py",
+      "destination": "tools/project-forge-deployment/project_forge_deployment/compose_update.py"
     },
     {
       "source": "src/project_forge_deployment/release_reconciliation.py",
@@ -148,76 +84,12 @@
       "destination": "tools/project-forge-deployment/project_forge_deployment/release_attestation_signer.py"
     },
     {
-      "source": "src/project_forge_deployment/release_attestation_postapply.py",
-      "destination": "tools/project-forge-deployment/project_forge_deployment/release_attestation_postapply.py"
-    },
-    {
       "source": "src/project_forge_deployment/home_lab.py",
       "destination": "tools/project-forge-deployment/project_forge_deployment/home_lab.py"
     },
     {
-      "source": "src/project_forge_deployment/image_transfer.py",
-      "destination": "tools/project-forge-deployment/project_forge_deployment/image_transfer.py"
-    },
-    {
-      "source": "src/project_forge_deployment/ingress_cli.py",
-      "destination": "tools/project-forge-deployment/project_forge_deployment/ingress_cli.py"
-    },
-    {
       "source": "src/project_forge_deployment/keys.py",
       "destination": "tools/project-forge-deployment/project_forge_deployment/keys.py"
-    },
-    {
-      "source": "src/project_forge_deployment/local_cli.py",
-      "destination": "tools/project-forge-deployment/project_forge_deployment/local_cli.py"
-    },
-    {
-      "source": "src/project_forge_deployment/workstation_gateway.py",
-      "destination": "tools/project-forge-deployment/project_forge_deployment/workstation_gateway.py"
-    },
-    {
-      "source": "src/project_forge_deployment/local_extensions.py",
-      "destination": "tools/project-forge-deployment/project_forge_deployment/local_extensions.py"
-    },
-    {
-      "source": "src/project_forge_deployment/local_https_auth.py",
-      "destination": "tools/project-forge-deployment/project_forge_deployment/local_https_auth.py"
-    },
-    {
-      "source": "src/project_forge_deployment/local_https_schema_migration.py",
-      "destination": "tools/project-forge-deployment/project_forge_deployment/local_https_schema_migration.py"
-    },
-    {
-      "source": "src/project_forge_deployment/local_rollout.py",
-      "destination": "tools/project-forge-deployment/project_forge_deployment/local_rollout.py"
-    },
-    {
-      "source": "src/project_forge_deployment/local_runtime.py",
-      "destination": "tools/project-forge-deployment/project_forge_deployment/local_runtime.py"
-    },
-    {
-      "source": "src/project_forge_deployment/local_spec.py",
-      "destination": "tools/project-forge-deployment/project_forge_deployment/local_spec.py"
-    },
-    {
-      "source": "src/project_forge_deployment/local_sqlite.py",
-      "destination": "tools/project-forge-deployment/project_forge_deployment/local_sqlite.py"
-    },
-    {
-      "source": "src/project_forge_deployment/local_scope.py",
-      "destination": "tools/project-forge-deployment/project_forge_deployment/local_scope.py"
-    },
-    {
-      "source": "src/project_forge_deployment/local_volume.py",
-      "destination": "tools/project-forge-deployment/project_forge_deployment/local_volume.py"
-    },
-    {
-      "source": "src/project_forge_deployment/local_volume_runtime.py",
-      "destination": "tools/project-forge-deployment/project_forge_deployment/local_volume_runtime.py"
-    },
-    {
-      "source": "src/project_forge_deployment/local_volume_sqlite.py",
-      "destination": "tools/project-forge-deployment/project_forge_deployment/local_volume_sqlite.py"
     },
     {
       "source": "src/project_forge_deployment/portable_profile.py",
@@ -240,116 +112,12 @@
       "destination": "tools/project-forge-deployment/project_forge_deployment/profiles.py"
     },
     {
-      "source": "src/project_forge_deployment/project_topology.py",
-      "destination": "tools/project-forge-deployment/project_forge_deployment/project_topology.py"
-    },
-    {
-      "source": "src/project_forge_deployment/proof_receipt.py",
-      "destination": "tools/project-forge-deployment/project_forge_deployment/proof_receipt.py"
-    },
-    {
-      "source": "src/project_forge_deployment/proxy_peer.py",
-      "destination": "tools/project-forge-deployment/project_forge_deployment/proxy_peer.py"
-    },
-    {
-      "source": "src/project_forge_deployment/auth_recovery_guard.py",
-      "destination": "tools/project-forge-deployment/project_forge_deployment/auth_recovery_guard.py"
-    },
-    {
-      "source": "src/project_forge_deployment/auth_live_restore_preflight.py",
-      "destination": "tools/project-forge-deployment/project_forge_deployment/auth_live_restore_preflight.py"
-    },
-    {
-      "source": "src/project_forge_deployment/auth_recovery_capture.py",
-      "destination": "tools/project-forge-deployment/project_forge_deployment/auth_recovery_capture.py"
-    },
-    {
-      "source": "src/project_forge_deployment/auth_recovery_lifecycle.py",
-      "destination": "tools/project-forge-deployment/project_forge_deployment/auth_recovery_lifecycle.py"
-    },
-    {
-      "source": "src/project_forge_deployment/auth_recovery_schedule.py",
-      "destination": "tools/project-forge-deployment/project_forge_deployment/auth_recovery_schedule.py"
-    },
-    {
-      "source": "src/project_forge_deployment/auth_recovery_retention.py",
-      "destination": "tools/project-forge-deployment/project_forge_deployment/auth_recovery_retention.py"
-    },
-    {
-      "source": "src/project_forge_deployment/recovery_scope.py",
-      "destination": "tools/project-forge-deployment/project_forge_deployment/recovery_scope.py"
-    },
-    {
-      "source": "src/project_forge_deployment/remote_auth_reservation.py",
-      "destination": "tools/project-forge-deployment/project_forge_deployment/remote_auth_reservation.py"
-    },
-    {
-      "source": "src/project_forge_deployment/remote_auth_boot.py",
-      "destination": "tools/project-forge-deployment/project_forge_deployment/remote_auth_boot.py"
-    },
-    {
-      "source": "src/project_forge_deployment/remote_auth_driver.py",
-      "destination": "tools/project-forge-deployment/project_forge_deployment/remote_auth_driver.py"
-    },
-    {
-      "source": "src/project_forge_deployment/remote_auth_state.py",
-      "destination": "tools/project-forge-deployment/project_forge_deployment/remote_auth_state.py"
-    },
-    {
-      "source": "src/project_forge_deployment/remote_auth_public.py",
-      "destination": "tools/project-forge-deployment/project_forge_deployment/remote_auth_public.py"
-    },
-    {
-      "source": "src/project_forge_deployment/remote_auth_public_scope.py",
-      "destination": "tools/project-forge-deployment/project_forge_deployment/remote_auth_public_scope.py"
-    },
-    {
-      "source": "src/project_forge_deployment/remote_auth_public_session.py",
-      "destination": "tools/project-forge-deployment/project_forge_deployment/remote_auth_public_session.py"
-    },
-    {
-      "source": "src/project_forge_deployment/registry_access.py",
-      "destination": "tools/project-forge-deployment/project_forge_deployment/registry_access.py"
-    },
-    {
-      "source": "src/project_forge_deployment/registry_cli.py",
-      "destination": "tools/project-forge-deployment/project_forge_deployment/registry_cli.py"
-    },
-    {
-      "source": "src/project_forge_deployment/route_registry.py",
-      "destination": "tools/project-forge-deployment/project_forge_deployment/route_registry.py"
-    },
-    {
-      "source": "src/project_forge_deployment/route_registry_remote.py",
-      "destination": "tools/project-forge-deployment/project_forge_deployment/route_registry_remote.py"
-    },
-    {
-      "source": "src/project_forge_deployment/safe_diagnostics.py",
-      "destination": "tools/project-forge-deployment/project_forge_deployment/safe_diagnostics.py"
-    },
-    {
       "source": "src/project_forge_deployment/security.py",
       "destination": "tools/project-forge-deployment/project_forge_deployment/security.py"
     },
     {
-      "source": "src/project_forge_deployment/sqlite_adapter.py",
-      "destination": "tools/project-forge-deployment/project_forge_deployment/sqlite_adapter.py"
-    },
-    {
-      "source": "src/project_forge_deployment/sqlite_adapter_remote.py",
-      "destination": "tools/project-forge-deployment/project_forge_deployment/sqlite_adapter_remote.py"
-    },
-    {
       "source": "src/project_forge_deployment/sqlite_image_conformance.py",
       "destination": "tools/project-forge-deployment/project_forge_deployment/sqlite_image_conformance.py"
-    },
-    {
-      "source": "src/project_forge_deployment/sqlite_cli.py",
-      "destination": "tools/project-forge-deployment/project_forge_deployment/sqlite_cli.py"
-    },
-    {
-      "source": "src/project_forge_deployment/sqlite_import_recovery.py",
-      "destination": "tools/project-forge-deployment/project_forge_deployment/sqlite_import_recovery.py"
     },
     {
       "source": "src/project_forge_deployment/sqlite_schema.py",
@@ -360,76 +128,12 @@
       "destination": "tools/project-forge-deployment/project_forge_deployment/ssh.py"
     },
     {
-      "source": "src/project_forge_deployment/teardown.py",
-      "destination": "tools/project-forge-deployment/project_forge_deployment/teardown.py"
-    },
-    {
-      "source": "src/project_forge_deployment/teardown_cli.py",
-      "destination": "tools/project-forge-deployment/project_forge_deployment/teardown_cli.py"
-    },
-    {
-      "source": "src/project_forge_deployment/teardown_remote.py",
-      "destination": "tools/project-forge-deployment/project_forge_deployment/teardown_remote.py"
-    },
-    {
-      "source": "src/project_forge_deployment/topology_cli.py",
-      "destination": "tools/project-forge-deployment/project_forge_deployment/topology_cli.py"
-    },
-    {
       "source": "src/project_forge_deployment/trust.py",
       "destination": "tools/project-forge-deployment/project_forge_deployment/trust.py"
     },
     {
-      "source": "docs/CLOUDFLARE_INGRESS.md",
-      "destination": "docs/project-forge/CLOUDFLARE_INGRESS.md"
-    },
-    {
       "source": "docs/DEVELOPER_ENVIRONMENTS.md",
       "destination": "docs/project-forge/DEVELOPER_ENVIRONMENTS.md"
-    },
-    {
-      "source": "docs/LOCAL_WORKSTATION_EXTENSIONS.md",
-      "destination": "docs/project-forge/LOCAL_WORKSTATION_EXTENSIONS.md"
-    },
-    {
-      "source": "docs/WORKSPACE_INSTANCES.md",
-      "destination": "docs/project-forge/WORKSPACE_INSTANCES.md"
-    },
-    {
-      "source": "docs/ENVIRONMENT_PROOF.md",
-      "destination": "docs/project-forge/ENVIRONMENT_PROOF.md"
-    },
-    {
-      "source": "docs/PROJECT_TOPOLOGY_BINDING.md",
-      "destination": "docs/project-forge/PROJECT_TOPOLOGY_BINDING.md"
-    },
-    {
-      "source": "docs/RECOVERY_READINESS.md",
-      "destination": "docs/project-forge/RECOVERY_READINESS.md"
-    },
-    {
-      "source": "docs/SQLITE_ADAPTER.md",
-      "destination": "docs/project-forge/SQLITE_ADAPTER.md"
-    },
-    {
-      "source": "docs/LOCAL_APPLICATION_DEPLOYMENT.md",
-      "destination": "docs/project-forge/LOCAL_APPLICATION_DEPLOYMENT.md"
-    },
-    {
-      "source": "docs/images/developer-environment-journey.svg",
-      "destination": "docs/project-forge/images/developer-environment-journey.svg"
-    },
-    {
-      "source": "docs/images/personal-environment-architecture.svg",
-      "destination": "docs/project-forge/images/personal-environment-architecture.svg"
-    },
-    {
-      "source": "docs/images/project-environment-model.svg",
-      "destination": "docs/project-forge/images/project-environment-model.svg"
-    },
-    {
-      "source": "src/project_forge_deployment/tunnel.py",
-      "destination": "tools/project-forge-deployment/project_forge_deployment/tunnel.py"
     }
   ]
 }

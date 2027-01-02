@@ -76,7 +76,7 @@ test('npm publish reruns exact canonical and assembled recovery safety before pu
   assert.match(workflow, /python-version: '3\.11'/);
 });
 
-test('package-owned safety tests target packaged code and all four handoff risk areas', () => {
+test('successor package excludes retired Auth recovery modules and preserves handoff safety coverage', () => {
   const fixture = read('test/fixtures/test_packaged_deployment_recovery_safety.py');
   const components = JSON.parse(read('assets/components.json'));
   const distribution = JSON.parse(read('assets/deployment/distribution.json'));
@@ -84,6 +84,9 @@ test('package-owned safety tests target packaged code and all four handoff risk 
     'assets/generated/deployment');
   const mappings = new Map(distribution.mappings.map(x => [x.source, x.destination]));
   for (const module of ['auth_recovery_lifecycle', 'auth_recovery_retention']) {
+    assert.equal(mappings.has(`src/project_forge_deployment/${module}.py`), false);
+  }
+  for (const module of ['compose_update', 'private_image_publication', 'sqlite_image_conformance']) {
     assert.equal(mappings.get(`src/project_forge_deployment/${module}.py`),
       `tools/project-forge-deployment/project_forge_deployment/${module}.py`);
   }

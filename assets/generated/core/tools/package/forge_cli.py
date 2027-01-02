@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+from collections.abc import Callable
 from contextlib import contextmanager
 from datetime import datetime, timezone
 import difflib
@@ -52,6 +53,7 @@ RULESET_RULE_TYPES = {
     "required_code_scanning", "required_deployments", "required_linear_history",
     "required_signatures", "required_status_checks", "update", "workflows",
 }
+pr_fallback_checks: Callable[[Path, str, int, dict[str, dict]], set[str]] | None = None
 
 
 def fail(message: str) -> None:
@@ -173,6 +175,159 @@ def launch_model_choices(registry: dict, role: str) -> list[str]:
             and all(isinstance(item, str) and item for item in candidates)):
         fail("Model-routing registry has no implement tier choices")
     return [default, *(item for item in candidates if item != default)]
+
+
+
+# Advisory policy only. This command deliberately has no provider, telemetry,
+# launch, git or network adapter and never asserts installed availability.
+ROUTING_FIELDS = {
+    "phase": ("analyze", "plan", "implement", "review", "unblock", "deliver", "work", "unknown"),
+    "workKind": ("deterministic", "mechanical", "substantive", "unknown"),
+    "complexity": ("low", "medium", "high", "unknown"),
+    "risk": ("LIGHT", "STANDARD", "ELEVATED", "unknown"),
+    "host": ("native", "github-first", "unknown"),
+}
+ROUTING_MODEL = re.compile(
+    r"(?:gpt-[0-9]+(?:\.[0-9]+)?-(?:sol|luna|terra|astra|nano|codex)"
+    r"|claude-(?:sonnet|opus|haiku|fable)-[0-9]+(?:\.[0-9]+)?"
+    r"|gemini-[0-9]+(?:\.[0-9]+)?-(?:carbon|pro|flash))\Z"
+)
+
+
+def routing_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            fail("Duplicate routing JSON field")
+        result[key] = value
+    return result
+
+
+def routing_request(raw: str) -> dict:
+    if not isinstance(raw, str) or len(raw.encode("utf-8")) > 1024:
+        fail("Invalid routing request")
+    try:
+        value = json.loads(raw, object_pairs_hook=routing_object)
+    except (ValueError, RecursionError):
+        fail("Invalid routing request")
+    if (not isinstance(value, dict) or set(value) != {"version", *ROUTING_FIELDS}
+            or type(value["version"]) is not int or value["version"] != 1
+            or any(not isinstance(value[k], str) or value[k] not in choices
+                   for k, choices in ROUTING_FIELDS.items())):
+        fail("Unsupported routing request")
+    return value
+
+
+def routing_advice(root: Path, raw: str) -> dict:
+    req = routing_request(raw)
+    # Read only the same registry the launchers use. Fail closed on invalid or
+    # excessive data, without reflecting arbitrary local registry content.
+    try:
+        path = registry_path(root)
+        if not path.resolve().is_relative_to(root.resolve()):
+            fail("Routing registry is outside selected workspace")
+        with path.open("rb") as stream:
+            payload = stream.read(65537)
+        if len(payload) > 65536:
+            fail("Routing registry exceeds limit")
+        registry = json.loads(payload, object_pairs_hook=routing_object)
+        if (not isinstance(registry, dict) or type(registry.get("schemaVersion")) is not int
+                or registry["schemaVersion"] != 1):
+            fail("Unsupported routing registry")
+        fast, impl, review, arch = (model_for(registry, tier) for tier in
+                                     ("fast_exec", "implement", "review", "architect"))
+        implementation = launch_model_choices(registry, "implement")
+        recovery = launch_model_choices(registry, "unblock")
+        architect = registry["tiers"]["architect"]
+        architect_choices = architect.get("candidates") if isinstance(architect, dict) else [arch]
+        if not isinstance(architect_choices, list) or arch not in architect_choices:
+            fail("Invalid architect candidates")
+        ids = [fast, impl, review, arch, *implementation, *recovery, *architect_choices]
+        if len(ids) > 32 or any(not isinstance(x, str) or len(x) > 80
+                                or not ROUTING_MODEL.fullmatch(x) for x in ids):
+            fail("Invalid routing registry model")
+        if any(len(values) != len(set(values)) or len(values) > 12
+               for values in (implementation, recovery, architect_choices)):
+            fail("Ambiguous routing registry choices")
+        exceptional = set(architect_choices) - {arch}
+        if exceptional.intersection((fast, impl, review)):
+            fail("Conflicting ordinary and exceptional preferences")
+    except (ValueError, TypeError, KeyError, OSError, RecursionError):
+        fail("Routing policy unavailable")
+
+    phase, kind, complexity, risk, host = (req[k] for k in
+        ("phase", "workKind", "complexity", "risk", "host"))
+    requires_review = True if phase == "review" or risk == "ELEVATED" else None if risk == "unknown" else False
+    native_required = None if risk == "unknown" else risk == "ELEVATED"
+    effort = {"low": "medium", "medium": "medium", "high": "high"}.get(complexity)
+    reasons = []
+    model, choices = None, []
+    status = "no-recommendation"
+    if native_required and host == "github-first":
+        reasons.append("native-required")
+    elif phase == "review":
+        model, choices = review, []
+        reasons.append("independent-review")
+    elif kind == "deterministic" and phase != "unknown":
+        # This advice concerns a deterministic action only; required review
+        # and all work-item gates remain separately applicable.
+        status = "deterministic"
+        reasons.append("deterministic-first")
+    elif phase in ("analyze", "plan"):
+        if phase == "analyze" and kind == "mechanical" and complexity == "low" and risk in ("LIGHT", "STANDARD"):
+            model = fast
+            reasons.append("simple-triage")
+        else:
+            model = arch
+            reasons.append("analysis-planning")
+    elif phase in ("implement", "work"):
+        if kind == "mechanical" and complexity in ("low", "medium") and risk in ("LIGHT", "STANDARD") and fast in implementation:
+            model = fast
+            reasons.append("mechanical")
+        else:
+            model = impl
+            reasons.append("implementation")
+        # Fast execution is not offered as a routine alternative on difficult
+        # or consequential work. Candidate membership is launcher policy.
+        choices = [x for x in implementation if x != model and x not in exceptional and
+                   (x != fast or (kind == "mechanical" and complexity in ("low", "medium") and risk in ("LIGHT", "STANDARD")))]
+    elif phase == "unblock":
+        model = arch
+        choices = [x for x in recovery if x not in (model, fast) and x not in exceptional]
+        reasons.append("bounded-recovery")
+    else:
+        reasons.append("insufficient-context")
+    # An exceptional architect candidate is not an ordinary launch choice.
+    # Do not infer model tiers from identifier names or propose Carbon rescue.
+    if model is not None:
+        status = "policy-preference"
+    if status != "policy-preference":
+        effort = None
+    if requires_review and "independent-review" not in reasons:
+        reasons.append("independent-review")
+    if native_required and "native-required" not in reasons:
+        reasons.append("native-required")
+    if risk == "unknown" or host == "unknown":
+        reasons.append("route-unverified")
+    reasons.append("session-continuity")
+    return {
+        "version": 1, "request": req, "status": status,
+        "model": model, "suggestedEffort": effort, "alternatives": choices,
+        "modelAvailability": "unknown" if model is not None else "not-applicable",
+        "effortAvailability": "unknown" if model is not None else "not-applicable",
+        "policyDigest": sha256(json.dumps(registry["tiers"], sort_keys=True,
+                                          separators=(",", ":")).encode("utf-8")),
+        "reasonCodes": reasons, "independentReviewRequiredByRoleOrRisk": requires_review,
+        "nativeRequiredByRisk": native_required, "adaptiveEvidence": "insufficient",
+    }
+
+
+def add_routing_advice_parser(commands, *, source=False):
+    parser = commands.add_parser("routing-advice", help="Read-only policy guidance; no model launch")
+    parser.add_argument("--request", required=True, metavar="JSON")
+    parser.add_argument("--json", action="store_true", required=True)
+    if not source:
+        parser.add_argument("--root", type=Path, default=Path.cwd())
 
 
 def jsonc_tokens(text: str) -> list[dict]:
@@ -3610,26 +3765,6 @@ def doc_impact_hints(root: Path) -> list[dict]:
                 "include it in ship --allow-path when persistence contracts change."
             ),
         })
-    rollout = root / "LOCAL_ROLLOUT.json"
-    refuse_symlink_components(root, rollout)
-    if rollout.is_file():
-        local_deploy_doc = root / "docs/project-forge/LOCAL_APPLICATION_DEPLOYMENT.md"
-        refuse_symlink_components(root, local_deploy_doc)
-        companion = (
-            " alongside docs/architecture/DATA.md" if has_data_doc else ""
-        )
-        hints.append({
-            "path": "docs/project-forge/LOCAL_APPLICATION_DEPLOYMENT.md",
-            "trigger": "LOCAL_ROLLOUT.json",
-            "exists": local_deploy_doc.is_file(),
-            "kind": "local-rollout-migration-guide",
-            "when": "enrolled https://localhost schema, migration, or rollout changes",
-            "guidance": (
-                "LOCAL_ROLLOUT.json is present; consult "
-                "docs/project-forge/LOCAL_APPLICATION_DEPLOYMENT.md"
-                f"{companion} when planning enrolled local HTTPS schema or rollout upgrades."
-            ),
-        })
     return hints
 
 
@@ -4242,6 +4377,25 @@ def missing_spec_evidence_payload(receipt: dict, pr: dict | None) -> dict:
     )
 
 
+class GitHubObservationFailed(ValueError):
+    """Failed GitHub read carrying a bounded class, never the raw CLI output."""
+
+    def __init__(self, message: str, returncode: int, detail: str):
+        super().__init__(message)
+        self.classification = github_failure_class(returncode, detail)
+
+
+def github_failure_class(returncode: int, detail: str) -> str:
+    # Rate limits arrive as 403, so recognize them before denial.
+    if re.search(r"rate limit|HTTP (?:429|50[0234])\b|error connecting to|connection (?:reset|refused)"
+                 r"|TLS handshake timeout|i/o timeout", detail, re.I):
+        return "transient-observation"
+    # gh exits 4 when authentication is required.
+    if returncode == 4 or re.search(r"HTTP 40[13]\b|Resource not accessible by|Bad credentials", detail, re.I):
+        return "policy-denied"
+    return "observation-unavailable"
+
+
 def gh_json(root: Path, repo: str, args: list[str], *,
             accepted_codes: tuple[int, ...] = (0,)) -> object:
     if shutil.which("gh") is None:
@@ -4255,7 +4409,7 @@ def gh_json(root: Path, repo: str, args: list[str], *,
     except ValueError as exc:
         raise ValueError("GitHub observation failed") from exc
     if result.returncode not in accepted_codes:
-        fail("GitHub observation failed")
+        raise GitHubObservationFailed("GitHub observation failed", result.returncode, result.stderr or "")
     if (not result.stdout.strip()
             and args[:2] == ["pr", "checks"]
             and result.returncode == 1
@@ -4281,6 +4435,9 @@ def gh_api_response(root: Path, endpoint: str) -> tuple[int, object | None]:
         r"(?m)^HTTP/\S+\s+(\d{3})[^\r\n]*\r?\n", result.stdout,
     ))
     if not status_lines:
+        if result.returncode:
+            raise GitHubObservationFailed(
+                "GitHub policy observation failed", result.returncode, result.stderr or "")
         fail("GitHub policy response status is unavailable")
     status_line = status_lines[-1]
     status = int(status_line.group(1))
@@ -4299,7 +4456,9 @@ def gh_api_response(root: Path, endpoint: str) -> tuple[int, object | None]:
                 in str(payload.get("message") or "")):
             return 404, None
     if result.returncode or status != 200:
-        fail("GitHub policy observation failed")
+        raise GitHubObservationFailed(
+            "GitHub policy observation failed", result.returncode,
+            f"HTTP {status} {body_text}\n{result.stderr or ''}")
     if separator is None:
         fail("GitHub policy response body is unavailable")
     try:
@@ -5135,6 +5294,8 @@ def required_checks(root: Path, repo: str, number: int) -> tuple[str, list[dict]
     if expected and (set(observed) - expected):
         fail("Observed required checks differ from configured branch policy")
     target_names = expected or set(observed)
+    if not expected and pr_fallback_checks is not None:
+        target_names = pr_fallback_checks(root, repo, number, observed)
     checks = []
     for name in sorted(target_names):
         item = observed.get(name)
@@ -5612,10 +5773,12 @@ def delivery_status(
                 result["failureDigest"] = existing_digest
         return result
     except (ValueError, OSError, KeyError, TypeError, subprocess.SubprocessError) as exc:
-        return delivery_payload(
+        payload = delivery_payload(
             "BLOCKED", error=str(exc),
             next_action="Resolve the reported evidence gap, then request a fresh status.",
         )
+        payload["observationFailure"] = observation_failure_class(exc)
+        return payload
 
 
 def delivery_issue(root: Path, repo: str, selector: str) -> dict:
@@ -6837,6 +7000,21 @@ def _rerun_attempt_observed(
 ) -> bool:
     if not checks:
         return False
+    exact = snapshot.get("exactTarget")
+    if exact:
+        rid = exact["runId"]
+        info = gh_json(root, repo, ["api", f"repos/{repo}/actions/runs/{rid}"])
+        if (not isinstance(info, dict) or str(info.get("id")) != rid
+                or info.get("path") != exact["workflow"]
+                or (info.get("head_repository") or {}).get("full_name") != repo
+                or info.get("head_sha") != exact["head"] or info.get("head_branch") != exact["branch"]
+                or info.get("run_attempt") != exact["attempt"] + 1 or info.get("status") != "completed"
+                or (check_state == "PASS" and info.get("conclusion") != "success")):
+            return False
+        by_name = {item.get("name"): item for item in checks}
+        return all(name in by_name and extract_actions_run_id(by_name[name].get("url")) == rid
+                   and by_name[name].get("bucket") not in {"pending", "skipping"}
+                   for name in snapshot["priorChecks"])
     seen = observed_checks if observed_checks is not None else set()
     prior_attempts = snapshot.get("priorAttempts") or {}
     run_status_cache: dict[str, tuple[int | None, str]] = {}
@@ -6922,6 +7100,21 @@ def _rerun_attempt_observed(
     return True
 
 
+def cockpit_pr_workflow_context(repo: str, work_item: str, head: str, pr: int, checks: list[dict]) -> dict:
+    """Display-only correlation for an already validated PR subject."""
+    ids = set()
+    for item in checks:
+        url = item.get("url")
+        if isinstance(url, str) and url.startswith(f"https://github.com/{repo}/actions/runs/"):
+            run_id = extract_actions_run_id(url)
+            if run_id:
+                ids.add(int(run_id))
+    return {"schemaVersion": 1, "workItem": work_item, "contexts": [{
+        "repo": repo, "head": head, "pr": pr, "event": "pull_request",
+        "phase": "Required PR CI", "runIds": sorted(ids), "discover": True,
+    }]}
+
+
 def watch_pr_checks_loop(
     root: Path, receipt: dict, pr_number: int, *,
     work_item: str | None = None, emit=None,
@@ -6960,6 +7153,9 @@ def watch_pr_checks_loop(
                 time.sleep(poll_interval)
                 continue
         if emit:
+            emit("workflow_context", **cockpit_pr_workflow_context(
+                repo, receipt["subject"], receipt["head"], pr_number, checks,
+            ))
             for item in checks:
                 emit(
                     "ci_poll",
@@ -6986,75 +7182,166 @@ def watch_pr_checks_loop(
         time.sleep(poll_interval)
 
 
-def rerun_failed_ci_jobs(root: Path, repo: str, pr_number: int, head_sha: str, emit=None) -> dict:
-    _, checks = required_checks(root, repo, pr_number)
+class RecoveryObservationUnavailable(ValueError):
+    def __init__(self, classification: str):
+        super().__init__("Exact CI observation unavailable; refresh before continuing")
+        self.classification = classification
+
+
+def observation_failure_class(exc: BaseException) -> str:
+    cause: BaseException | None = exc
+    seen: set[int] = set()
+    while cause is not None and id(cause) not in seen:
+        if isinstance(cause, GitHubObservationFailed):
+            return cause.classification
+        if isinstance(cause, (TimeoutError, ConnectionError, subprocess.TimeoutExpired)):
+            return "transient-observation"
+        seen.add(id(cause))
+        cause = cause.__cause__
+    return "observation-unavailable"
+
+
+def ci_rerun_marker(root: Path, repo: str, target: dict) -> Path:
+    # A GitHub run ID is repository-scoped, regardless of the cockpit or release stage.
+    key = sha256(json.dumps([repo, str(target["runId"]), target["attempt"]]).encode("utf-8"))
+    directory = receipt_directory(root).parent
+    marker = directory / "ci-rerun-attempts" / key
+    refuse_symlink_components(directory.parent, marker)
+    return marker
+
+
+def ci_rerun_requested(root: Path, repo: str, target: dict) -> bool:
+    try:
+        ci_rerun_marker(root, repo, target).lstat()
+    except FileNotFoundError:
+        return False
+    return True
+
+
+def claim_ci_rerun(root: Path, repo: str, target: dict) -> None:
+    marker = ci_rerun_marker(root, repo, target)
+    marker.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    try:
+        marker.mkdir(mode=0o700)
+    except FileExistsError:
+        fail("CI rerun already requested for this attempt; reconcile the exact run before dispatching again")
+
+
+def delivery_rerun_target(root: Path, subject: dict, checks: list[dict]) -> dict | None:
+    repo = subject["repo"]
+    pr = (subject.get("pr") or {}).get("number")
+    if type(pr) is not int or not pr or not checks:
+        return None
     failing_items = [
         item for item in checks
-        if item.get("bucket") in {"fail", "cancel", "skipping"}
+        if item.get("bucket") in {"fail", "cancel"}
     ]
-    prior_failed_urls = sorted({
-        str(item["url"])
-        for item in failing_items
-        if item.get("url")
-    })
-    run_ids: list[str] = []
-    for item in failing_items:
-        run_id = extract_actions_run_id(item.get("url"))
-        if run_id and run_id not in run_ids:
-            run_ids.append(run_id)
-    if not run_ids:
-        runs = gh_json(root, repo, [
-            "run", "list", "--commit", head_sha, "--json", "databaseId,conclusion", "--limit", "20",
-        ])
-        if isinstance(runs, list):
-            for entry in runs:
-                if isinstance(entry, dict) and entry.get("conclusion") in {"failure", "cancelled", "timed_out"}:
-                    rid = str(entry.get("databaseId") or "")
-                    if rid.isdigit() and rid not in run_ids:
-                        run_ids.append(rid)
-    if not run_ids:
-        fail("No failed GitHub Actions workflow runs were found for this exact PR head")
-    prior_attempts: dict[str, int | None] = {}
-    for rid in run_ids:
-        try:
-            info = gh_json(root, repo, ["run", "view", rid, "--json", "attempt"])
-            prior_attempts[rid] = (
-                info["attempt"]
-                if isinstance(info, dict) and type(info.get("attempt")) is int
-                else None
-            )
-        except ValueError:
-            prior_attempts[rid] = None
-    run_id_set = set(run_ids)
-    matched_failing = [
-        item for item in failing_items
-        if extract_actions_run_id(item.get("url")) in run_id_set
-    ]
-    tracked_items = matched_failing if matched_failing else failing_items
+    urls = [item.get("url") for item in failing_items]
+    ids = {extract_actions_run_id(url) for url in urls
+           if isinstance(url, str) and url.startswith(f"https://github.com/{repo}/actions/runs/")}
+    if len(ids) != 1 or any(not isinstance(url, str)
+                            or not url.startswith(f"https://github.com/{repo}/actions/runs/")
+                            for url in urls):
+        return None
+    rid = next(iter(ids))
+    if rid is None:
+        return None
+    info = gh_json(root, repo, ["api", f"repos/{repo}/actions/runs/{rid}"])
+    if not isinstance(info, dict):
+        raise RecoveryObservationUnavailable("observation-unavailable")
+    workflow = info.get("path")
+    attempt = info.get("run_attempt")
+    prs = info.get("pull_requests")
+    if (str(info.get("id")) != rid or info.get("event") != "pull_request"
+            or info.get("status") != "completed"
+            or info.get("conclusion") not in {"failure", "cancelled", "timed_out"}
+            or (info.get("head_repository") or {}).get("full_name") != repo
+            or info.get("head_sha") != subject["head"] or info.get("head_branch") != subject["branch"]
+            or not isinstance(workflow, str) or not re.fullmatch(r"\.github/workflows/[\w.-]+\.ya?ml", workflow)
+            or workflow == ".github/workflows/npm-publish.yml"
+            or type(attempt) is not int or attempt < 1
+            or not isinstance(prs, list) or not any(
+                row.get("number") == pr and (row.get("head") or {}).get("sha") == subject["head"]
+                and (row.get("base") or {}).get("sha") == subject["base"]
+                for row in prs if isinstance(row, dict))):
+        raise RecoveryObservationUnavailable("stale-observation")
+    job_ids = set()
+    for url in urls:
+        match = re.fullmatch(rf"https://github\.com/{re.escape(repo)}/actions/runs/{rid}/job/([1-9]\d*)(?:\?pr={pr})?", url)
+        if not match:
+            raise RecoveryObservationUnavailable("observation-unavailable")
+        job_ids.add(int(match[1]))
+    jobs = gh_json(root, repo, ["api", f"repos/{repo}/actions/runs/{rid}/attempts/{attempt}/jobs?per_page=100"])
+    rows = jobs.get("jobs") if isinstance(jobs, dict) else None
+    if not isinstance(rows, list) or jobs.get("total_count") != len(rows) or len(rows) > 100:
+        raise RecoveryObservationUnavailable("observation-unavailable")
+    if not job_ids <= {row.get("id") for row in rows if isinstance(row, dict)
+                       and row.get("head_sha") == subject["head"] and row.get("status") == "completed"
+                       and row.get("conclusion") in {"failure", "cancelled", "timed_out"}}:
+        raise RecoveryObservationUnavailable("stale-observation")
+    return {"runId": rid, "attempt": attempt, "workflow": workflow}
+
+
+def delivery_failed_ci_identity(root: Path, subject: dict, checks: list[dict]) -> list[dict]:
+    repo = subject["repo"]
+    groups: dict[str, list[dict]] = {}
+    for item in checks:
+        if item["bucket"] not in {"fail", "cancel"}:
+            continue
+        url = item.get("url")
+        run_id = extract_actions_run_id(url)
+        if not run_id or not url.startswith(f"https://github.com/{repo}/actions/runs/"):
+            return []
+        groups.setdefault(run_id, []).append(item)
+    observed = []
+    for _, group in sorted(groups.items()):
+        target = delivery_rerun_target(root, subject, group)
+        if target is None:
+            return []
+        observed.append({
+            **target,
+            "checks": sorted((row["name"], row["bucket"], row.get("state") or "", row["url"]) for row in group),
+        })
+    return observed
+
+
+def rerun_failed_ci_jobs(root: Path, subject: dict, expected_target: dict, emit=None) -> dict:
+    repo = subject["repo"]
+    pr_number = subject["pr"]["number"]
+    state, checks = required_checks(root, repo, pr_number)
+    if state != "FAILED" or delivery_rerun_target(root, subject, checks) != expected_target:
+        fail("Failed CI identity or attempt changed; refresh before continuing")
+    pr = get_pr(root, repo, pr_number)
+    if (pr.get("state") != "OPEN" or pr.get("headRefOid") != subject["head"]
+            or pr.get("baseRefOid") != subject["base"] or live_branch_sha(root, "main") != subject["base"]):
+        fail("PR head or base changed; refresh before continuing")
+    rid = expected_target["runId"]
     prior_checks = {
         str(item["name"]): {
-            "url": str(item["url"]) if item.get("url") else None,
-            "runId": extract_actions_run_id(item.get("url")),
+            "url": item["url"], "runId": rid,
         }
-        for item in tracked_items
-        if item.get("name")
+        for item in checks if item.get("bucket") in {"fail", "cancel"}
     }
-    for rid in run_ids:
-        if emit:
-            emit("substep", message=f"Re-running failed jobs in GitHub Actions run #{rid}…")
+    claim_ci_rerun(root, repo, expected_target)
+    if emit:
+        emit("substep", message=f"Re-running failed jobs in GitHub Actions run #{rid}…")
+    try:
         res = run(["gh", "run", "rerun", rid, "--repo", repo, "--failed"], root, timeout=45, check=False)
-        if res.returncode:
-            detail = (res.stderr or res.stdout or "").strip()
-            fail(f"Unable to re-run Actions run #{rid}: {detail[:300]}")
-    slug = work_item_from_branch(get_pr(root, repo, pr_number)["headRefName"]) or "pr"
-    if (root / ".git").exists():
+        acknowledged = res.returncode == 0
+    except ValueError:
+        acknowledged = False
+    slug = subject["workItem"]
+    if acknowledged:
         bump_receipt_counter(root, slug, "ciReruns")
-    clear_failure_digest(root, "ci", slug)
+        clear_failure_digest(root, "ci", slug)
+    elif emit:
+        emit("substep", message="CI rerun response was not acknowledged; observing the exact run without dispatching again.")
     return {
-        "runIds": run_ids,
-        "priorFailedUrls": prior_failed_urls,
-        "priorAttempts": prior_attempts,
+        "runIds": [rid],
+        "priorFailedUrls": sorted({item["url"] for item in prior_checks.values()}),
+        "priorAttempts": {rid: expected_target["attempt"]},
         "priorChecks": prior_checks,
+        "exactTarget": {**expected_target, "head": subject["head"], "branch": subject["branch"]},
     }
 
 
@@ -7146,6 +7433,19 @@ def completed_cockpit_delivery_report(
     return report
 
 
+def recovery_projection(classification: str, *, safe_action: str | None = None,
+                        request: dict | None = None) -> dict:
+    if classification == "policy-denied":
+        safe_action = None  # A denial is never retried; it needs the Builder.
+    return {
+        "classification": classification,
+        "level": "advisor" if request else ("deterministic" if safe_action else "observe"),
+        "actor": "engine" if safe_action else "builder",
+        "safeAction": safe_action,
+        "request": request,
+    }
+
+
 def build_cockpit_delivery_report(
     root: Path, *, work_item: str | None = None, pr_number: int | None = None,
     source: bool = False, emit=None, strict_work_item: bool = False,
@@ -7160,10 +7460,19 @@ def build_cockpit_delivery_report(
                 work_item = None
         except ValueError:
             pass
-    inventory = discover_receipt_inventory(root, repo)
-    report = delivery_status(
-        root, pr_number, work_item=work_item, allow_idle=True,
-    )
+    try:
+        inventory = discover_receipt_inventory(root, repo)
+    except GitHubObservationFailed as exc:
+        inventory = {key: [] for key in ("active", "missing", "changedSpec", "housekeeping")}
+        report = delivery_payload(
+            "BLOCKED", error=str(exc),
+            next_action="Resolve the reported evidence gap, then request a fresh status.",
+        )
+        report["observationFailure"] = exc.classification
+    else:
+        report = delivery_status(
+            root, pr_number, work_item=work_item, allow_idle=True,
+        )
     state = report["state"]
     subject = report.get("subject")
     selected_slug = subject["workItem"] if subject else None
@@ -7240,6 +7549,9 @@ def build_cockpit_delivery_report(
     headline = f"Delivery: {state}"
     detail = report.get("error") or report.get("nextAction") or ""
 
+    rerun_target = None
+    rerun_observation = None
+    failed_ci_identity = []
     if state == "IDLE":
         headline = "Up to date — no pending deliveries"
         detail = f"Repository {repo} is clean with no active unmerged delivery receipts."
@@ -7299,7 +7611,23 @@ def build_cockpit_delivery_report(
             if copilot_info["available"] else
             {"id": "copy-fix-ci", "label": "Copy CI-Fix Prompt"}
         )
-        secondary_action = {"id": "rerun-ci", "label": "↻ Re-run Failed CI Jobs (0 Tokens)"}
+        try:
+            rerun_target = delivery_rerun_target(root, subject, checks) if subject else None
+            if rerun_target and ci_rerun_requested(root, repo, rerun_target):
+                rerun_observation, rerun_target = "rerun-unresolved", None
+                detail = "A rerun was already requested for this exact attempt. Reconcile the run before continuing."
+            elif (not rerun_target and subject and receipt and str(subject["workItem"]).isdigit()
+                  and not any(item["bucket"] == "pending" for item in checks)):
+                failed_ci_identity = delivery_failed_ci_identity(root, subject, checks)
+                if any(ci_rerun_requested(root, repo, item) for item in failed_ci_identity):
+                    rerun_observation = "rerun-unresolved"
+                    detail = "A rerun was already requested for a failed attempt. Reconcile the run before continuing."
+        except RecoveryObservationUnavailable as exc:
+            rerun_observation = exc.classification
+        except ValueError as exc:
+            rerun_observation = observation_failure_class(exc)
+        if rerun_target:
+            secondary_action = {"id": "rerun-ci", "label": "↻ Re-run Failed CI Jobs (0 Tokens)"}
     elif state == "PR_READY_TO_MERGE":
         headline = f"PR #{pr_num} passed required checks — Ready to merge"
         detail = "Squash-merges the verified PR, fast-forwards local main, deletes the work branch, and archives the spec."
@@ -7333,14 +7661,53 @@ def build_cockpit_delivery_report(
         "reviewHead": (review or {}).get("head"),
         "reviewVerdict": (review or {}).get("verdict"),
         "updateCandidate": report.get("updateCandidate"),
+        "rerunTarget": rerun_target,
+        "rerunObservation": rerun_observation,
+        "failedCI": failed_ci_identity,
     }
     subject_digest = sha256(json.dumps(identity_basis, sort_keys=True).encode("utf-8"))
+    recovery = None
+    if state == "PR_CHECKS_FAILED":
+        if rerun_target:
+            recovery = recovery_projection("eligible-ci-failure", safe_action="rerun-ci")
+        elif rerun_observation or any(item.get("bucket") == "pending" for item in checks):
+            recovery = recovery_projection(rerun_observation or "observation-unavailable", safe_action="refresh")
+        elif (subject and str(subject["workItem"]).isdigit() and receipt and failed_ci_identity
+              and any(item.get("bucket") == "fail" for item in checks)):
+            recovery = recovery_projection("unknown", request={
+                "version": 1, "repository": repo, "workItem": int(subject["workItem"]), "releaseVersion": None,
+                "head": subject["head"], "runId": None, "attempt": None, "stage": "delivery",
+                "risk": receipt["risk"].lower(), "failureClass": "unknown",
+                "evidence": [
+                    {"id": "check-status", "expected": "passed", "observed": "failed"},
+                    {"id": "check-error", "expected": "none", "observed": "unclassified-check-failure"},
+                ],
+                "attemptedIds": [], "permittedIds": ["inspect-checks", "request-builder-review", "stop"],
+            })
+        else:
+            recovery = recovery_projection("ci-not-verified", safe_action="inspect-checks")
+    elif state in {"COMPLETE", "IDLE", "POST_MERGE_CLEANUP"}:
+        recovery = recovery_projection("already-complete", safe_action=action["id"] if action else None)
+    elif state == "NEEDS_REBASE":
+        recovery = recovery_projection("stale-observation", safe_action="rebase")
+    elif state in {"AWAITING_REVIEW", "PR_READY_TO_MERGE"}:
+        recovery = recovery_projection("human-action")
+    elif state == "MISSING_EVIDENCE":
+        recovery = recovery_projection("missing-evidence")
+    elif state == "BLOCKED":
+        classification = report.get("observationFailure") or "blocked-unverified"
+        recovery = recovery_projection(classification, safe_action="refresh" if report.get("observationFailure") else None)
     return {
         "cockpitState": state,
         "state": state,
         "subject": subject_digest,
         "repo": repo,
         "deliverySubject": subject,
+        "workflowContext": cockpit_pr_workflow_context(
+            subject["repo"], subject["workItem"], subject["head"], pr_num, checks,
+        ) if subject and pr_num and state in {
+            "PR_CHECKS_PENDING", "PR_CHECKS_FAILED", "PR_READY_TO_MERGE",
+        } else None,
         "headline": headline,
         "detail": detail,
         "error": report.get("error"),
@@ -7359,6 +7726,8 @@ def build_cockpit_delivery_report(
         "copilot": copilot_info,
         "action": action,
         "secondaryAction": secondary_action,
+        "rerunTarget": rerun_target,
+        "triage": recovery,
         "urls": urls,
     }
 
@@ -7530,12 +7899,12 @@ def orchestrate_delivery(
         )
 
     if phase == "rerun-ci":
-        if before["cockpitState"] != "PR_CHECKS_FAILED" or not cur_pr_num:
+        if before["cockpitState"] != "PR_CHECKS_FAILED" or not cur_pr_num or not before.get("rerunTarget"):
             fail("PR checks are not in a failed state")
         if emit:
             emit("progress", phase="rerun_ci")
         rerun_snapshot = rerun_failed_ci_jobs(
-            root, receipt["repo"], int(cur_pr_num), receipt["head"], emit=emit,
+            root, subject, before["rerunTarget"], emit=emit,
         )
         if emit:
             emit("progress", phase="watch_ci")
@@ -8144,11 +8513,7 @@ def reconstruct_package_update(root: Path, base: str, target: dict):
         }
 
 
-@contextmanager
-def observe_package_update(root: Path, version: str | None = None,
-                           expected_integrity: str | None = None):
-    root = root.resolve()
-    state = git_state(root)
+def refuse_source_package_update(root: Path) -> None:
     source_registry = root / "config/platform-development.json"
     if source_registry.is_symlink():
         fail("Source workspace registry symlink refused")
@@ -8159,6 +8524,46 @@ def observe_package_update(root: Path, version: str | None = None,
             raise ValueError("Workspace registry is invalid") from exc
         if isinstance(registry, dict) and registry.get("kind") == "project-forge-internal-development-registry":
             fail("Source is not a consumer package-update workspace")
+
+
+def update_component_attribution(root: Path, base: str, candidate_root: Path,
+                                 paths: list[str]) -> dict[str, str]:
+    """Only attribute paths named by verified component baseline inventories."""
+    groups: dict[str, set[str]] = {}
+    for name in ("core", "deployment", "authentication", "feedback", "release-notes"):
+        baseline = name.upper().replace("-", "_") + "_BASELINE.json"
+        inventories = []
+        try:
+            if committed_update_state(root, base, baseline) is not None:
+                inventories.append(json.loads(subprocess_bytes(root, "show", base + ":" + baseline)))
+            file = candidate_root / baseline
+            refuse_symlink_components(candidate_root, file)
+            if file.is_file():
+                inventories.append(json.loads(file.read_text(encoding="utf-8")))
+            for data in inventories:
+                rows = data.get("managedPaths")
+                if not isinstance(rows, list):
+                    continue
+                for row in rows:
+                    if isinstance(row, dict) and isinstance(row.get("path"), str):
+                        relative = safe_relative(row["path"])
+                        groups.setdefault(relative, set()).add(name)
+            if inventories:
+                groups.setdefault(baseline, set()).add(name)
+        except (ValueError, OSError, TypeError, KeyError, AttributeError, subprocess.SubprocessError):
+            # Metadata grouping is advisory; no guessed attribution.
+            for names in groups.values():
+                names.discard(name)
+    return {path: next(iter(groups[path])) if len(groups.get(path, set())) == 1 else "unclassified"
+            for path in paths}
+
+
+@contextmanager
+def observe_package_update(root: Path, version: str | None = None,
+                           expected_integrity: str | None = None):
+    root = root.resolve()
+    state = git_state(root)
+    refuse_source_package_update(root)
     repo = verified_origin(root)
     if git_operations_active(root):
         fail("A Git operation is in progress")
@@ -8280,7 +8685,48 @@ def observe_package_update(root: Path, version: str | None = None,
             {"path": path, "before": candidate["base"][path], "after": candidate["final"][path]}
             for path in paths if path in baseline_names and candidate["base"][path] != candidate["final"][path]
         ]
+        counts = {operation: sum(row["operation"] == operation for row in operations)
+                  for operation in ("add", "modify", "delete")}
+        workspace_id = sha256(os.fsencode(str(root)))
+        # Include exact worktree/index evidence for a reviewed resume, not just the version.
+        observed = {path: {"worktree": update_file_state(root, path),
+                           "index": index_update_state(root, path)} for path in paths}
+        for path, values in observed.items():
+            if committed:
+                if any(value != candidate["final"][path] for value in values.values()):
+                    fail("Update checkout changed during preview")
+            else:
+                permitted = (candidate["base"][path], candidate["package"][path], candidate["final"][path])
+                if any(value not in permitted for value in values.values()):
+                    fail("Update checkout changed during preview")
+        if (git(root, "branch", "--show-current") != state["branch"]
+                or git(root, "rev-parse", "HEAD") != state["head"]
+                or local_branch_sha(root, "main") != base):
+            fail("Verified update checkout changed during preview")
+        update_branch_head = local_branch_sha(root, branch)
+        candidate["observedReview"] = observed
+        digest_basis = {
+            "schemaVersion": 1, "workspaceId": workspace_id, "repo": repo.lower(),
+            "base": base, "checkoutBranch": state["branch"], "checkoutHead": state["head"],
+            "version": target["version"], "integrity": target["integrity"],
+            "publicCommit": target["publicCommit"], "stableVersion": target.get("stableVersion"),
+            "profile": installed["profile"], "installedVersion": installed["version"],
+            "components": target["components"], "branch": branch, "updateBranchHead": update_branch_head,
+            "scope": sorted(candidate["scope"]), "candidateBase": candidate["base"],
+            "candidatePackage": candidate["package"], "candidateFinal": candidate["final"],
+            "observed": observed,
+        }
         payload = {
+            "previewSchemaVersion": 1,
+            "previewDigest": sha256(json.dumps(digest_basis, sort_keys=True, separators=(",", ":")).encode("utf-8")),
+            "workspaceId": workspace_id, "installedVersion": installed["version"],
+            "profile": installed["profile"], "checkoutBranch": state["branch"],
+            "checkoutHead": state["head"], "updateBranchHead": update_branch_head, "operationCounts": counts,
+            "componentRevisions": [{"component": name,
+                                   "before": installed["components"][name].get("revision"),
+                                   "after": revision} for name, revision in sorted(target["components"].items())],
+            "operationComponents": update_component_attribution(root, base, candidate_root,
+                                                                  [row["path"] for row in operations]),
             "status": "READY" if receipt is not None else (
                 "PREVIEW" if operations or any(changed.values()) else "NOOP"
             ),
@@ -8290,6 +8736,9 @@ def observe_package_update(root: Path, version: str | None = None,
             "branch": branch, "subject": subject, "head": receipt["head"] if receipt else head,
             "resumable": bool(committed or any(changed.values())),
             "operations": operations, "baselineDeltas": baseline_deltas, "writes": False,
+            "verifiedReceipt": ({key: receipt[key] for key in
+                                 ("kind", "subject", "repo", "branch", "base", "head", "integrity")}
+                                if receipt is not None else None),
         }
         yield payload, candidate
 
@@ -8347,20 +8796,110 @@ def check_update_checkout(root: Path, branch: str, head: str, candidate: dict,
             fail("Update path changed during application: " + path)
 
 
+UPDATE_STAGES = ("observe", "prepare_branch", "apply_package", "migrate_consumer",
+                 "apply_readiness", "verify_update", "commit_and_receipt")
+
+
+@contextmanager
+def package_update_mutex(root: Path, *, apply: bool):
+    """Serialize native updates using only an OS-held lock; no durable operation state."""
+    root = root.resolve()
+    # Check eligibility before creating even an empty Git metadata file.
+    git_state(root)
+    refuse_source_package_update(root)
+    common = Path(git(root, "rev-parse", "--path-format=absolute", "--git-common-dir"))
+    if not common.is_absolute() or not common.is_dir() or common.is_symlink():
+        fail("Cannot coordinate update in verified Git metadata")
+    lock = common / "project-forge-update.lock"
+    if lock.is_symlink():
+        fail("Update coordination path is unsafe")
+    flags = os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    fd = None
+    try:
+        try:
+            fd = os.open(lock, flags | (os.O_CREAT if apply else 0), 0o600)
+        except FileNotFoundError:
+            if apply:
+                raise
+            # Status on a never-updated workspace must create nothing.
+            yield
+            return
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size != 0
+                or not os.path.samestat(info, lock.lstat())):
+            fail("Update coordination path is unsafe")
+        try:
+            if os.name == "nt":
+                import msvcrt
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            elif os.name == "posix":
+                import fcntl
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            else:
+                fail("Update coordination is unsupported on this host")
+        except OSError as exc:
+            raise ValueError("Another package update may be active; refresh after it finishes") from exc
+        yield
+    finally:
+        if fd is not None:
+            # Closing the descriptor releases the lock, including process exit.
+            # Never delete the inode: another process may already have opened it.
+            os.close(fd)
+
+
 def update_workflow(root: Path, *, apply: bool = False, version: str | None = None,
-                    expected_integrity: str | None = None) -> dict:
+                    expected_integrity: str | None = None, expected_preview: str | None = None,
+                    progress=None) -> dict:
+    try:
+        with package_update_mutex(root, apply=apply):
+            return _update_workflow_locked(root, apply=apply, version=version,
+                                           expected_integrity=expected_integrity,
+                                           expected_preview=expected_preview, progress=progress)
+    except (ValueError, OSError, KeyError, TypeError, subprocess.SubprocessError) as exc:
+        return {"status": "FAILED", "error": str(exc), "failedStep": "observe",
+                "completedSteps": [], "recoverable": True,
+                "nextAction": "Refresh status after resolving the workspace or active update."}
+
+
+def _update_workflow_locked(root: Path, *, apply: bool, version: str | None,
+                            expected_integrity: str | None, expected_preview: str | None,
+                            progress=None) -> dict:
     completed: list[str] = []
     step = "observe"
     preview: dict = {}
+
+    def emit(stage, state):
+        if progress is not None:
+            progress(stage, state)
+
+    def complete(stage):
+        completed.append(stage)
+        emit(stage, "completed")
+
     try:
+        emit(step, "started")
         with observe_package_update(root, version, expected_integrity) as (preview, candidate):
+            if expected_preview is not None and (not SHA256_RE.fullmatch(expected_preview)
+                    or expected_preview != preview.get("previewDigest")):
+                fail("Verified update preview changed; refresh and confirm again")
+            emit(step, "completed")
             if not apply or preview["status"] in {"NOOP", "READY"}:
                 return {**preview, "completedSteps": completed, "failedStep": None}
             root = root.resolve()
             base, branch, head = preview["base"], preview["branch"], preview["head"]
             original_branch = git(root, "branch", "--show-current")
+            if (original_branch != preview["checkoutBranch"] or git(root, "rev-parse", "HEAD") != preview["checkoutHead"]
+                    or local_branch_sha(root, "main") != base or live_branch_sha(root, "main") != base
+                    or local_branch_sha(root, branch) != preview["updateBranchHead"]):
+                fail("Verified update checkout changed; refresh and confirm again")
             index = {path: index_update_state(root, path) for path in candidate["paths"]}
+            if expected_preview is not None and any(
+                {"worktree": update_file_state(root, path), "index": index[path]} != candidate["observedReview"][path]
+                for path in candidate["paths"]
+            ):
+                fail("Verified update file state changed; refresh and confirm again")
             step = "prepare_branch"
+            emit(step, "started")
             if original_branch != branch:
                 branch_head = local_branch_sha(root, branch)
                 if branch_head not in {None, base}:
@@ -8383,9 +8922,10 @@ def update_workflow(root: Path, *, apply: bool = False, version: str | None = No
                 head = branch_head or base
                 index = {path: index_update_state(root, path) for path in candidate["paths"]}
             check_update_checkout(root, branch, head, candidate, index)
-            completed.append(step)
+            complete(step)
             if head == base:
                 step = "apply_package"
+                emit(step, "started")
                 for path in candidate["paths"]:
                     check_update_checkout(root, branch, head, candidate, index)
                     current = update_file_state(root, path)
@@ -8396,8 +8936,9 @@ def update_workflow(root: Path, *, apply: bool = False, version: str | None = No
                     materialize_update_file(
                         root, path, current, candidate["package"][path], candidate["packageRoot"],
                     )
-                completed.append(step)
+                complete(step)
                 step = "migrate_consumer"
+                emit(step, "started")
                 for path in candidate["paths"]:
                     check_update_checkout(root, branch, head, candidate, index)
                     current = update_file_state(root, path)
@@ -8406,13 +8947,15 @@ def update_workflow(root: Path, *, apply: bool = False, version: str | None = No
                     if current != candidate["package"][path]:
                         fail("Migration cannot resume from this path state: " + path)
                     materialize_update_file(root, path, current, candidate["final"][path], candidate["root"])
-                completed.append(step)
+                complete(step)
             else:
-                completed.extend(["apply_package", "migrate_consumer"])
+                complete("apply_package")
+                complete("migrate_consumer")
             check_update_checkout(root, branch, head, candidate, index)
             if any(update_file_state(root, path) != candidate["final"][path] for path in candidate["paths"]):
                 fail("Update tree differs from the verified candidate")
             step = "apply_readiness"
+            emit(step, "started")
             checks = validate_baselines(root, allow_standalone=True)
             if not checks:
                 fail("Managed-baseline verification is unavailable")
@@ -8433,8 +8976,9 @@ def update_workflow(root: Path, *, apply: bool = False, version: str | None = No
                 fail("Managed readiness needs action; inspect setup readiness before retrying")
             if preview["resumable"] and console.get("state") == "already-complete":
                 console = {**console, "reloadSuggested": True}
-            completed.append(step)
+            complete(step)
             step = "verify_update"
+            emit(step, "started")
             check_update_checkout(root, branch, head, candidate, index)
             validate_baselines(root, allow_standalone=True)
             scan_candidate_blobs(root, base, head, candidate["scope"])
@@ -8443,8 +8987,9 @@ def update_workflow(root: Path, *, apply: bool = False, version: str | None = No
             if (local_branch_sha(root, "main") != base or live_branch_sha(root, "main") != base
                     or any(update_file_state(root, path) != candidate["final"][path] for path in candidate["paths"])):
                 fail("Update candidate or main changed during verification")
-            completed.append(step)
+            complete(step)
             step = "commit_and_receipt"
+            emit(step, "started")
             if head == base:
                 if not candidate["scope"]:
                     if candidate["paths"]:
@@ -8475,9 +9020,11 @@ def update_workflow(root: Path, *, apply: bool = False, version: str | None = No
                 validated_spec=(None, None), kind="package-update",
                 package_integrity=preview["integrity"],
             )
-            completed.append(step)
+            complete(step)
             return {**preview, "status": "READY", "head": head, "writes": True,
                     "receipt": receipt, "readiness": console,
+                    "verifiedReceipt": {key: receipt[key] for key in
+                                        ("kind", "subject", "repo", "branch", "base", "head", "integrity")},
                     "completedSteps": completed, "failedStep": None}
     except (ValueError, OSError, KeyError, TypeError, subprocess.SubprocessError) as exc:
         return {**preview, "status": "FAILED", "error": str(exc),
@@ -8753,8 +9300,9 @@ WORKFLOW_V2 = """# Project Instructions
 <!-- project-forge:workflow-rules:start -->
 Constitution #1/#2/#6: one-owner home default; smallest conventional solution; no OS/process/lock ceremony for disposable/localhost DX without concrete risk.
 
-Read full authoritative Issue/brief and necessary callers/contracts/tests; implementation/review: read matching approved spec. Repository commands: `forge_cli.py preflight [<ID>]`; `branch <ID>` after approval.
+Read full authoritative Issue/brief and necessary callers/contracts/tests; implementation/review: read matching approved spec. Run `forge_cli.py preflight [<ID>]` after analysis; `branch <ID>` after approval.
 Ordinary features skip `docs/project-forge/*.md`; isolate test data; preserve `CORE_BASELINE.json` and `PROJECT_FORGE_BASELINE.json`.
+New work: load `/analyze-work-item` or `$analyze-work-item` first (lightweight when clear); skip only for typo-level edits, unchanged already-analyzed work, or approved-spec resume; state why. New behavior or files are not trivial. Before resuming a spec, diff its scoped paths from its base. Reassess material changes.
 Use `/design` or `$design`, `/plan-work-item` or `$plan-work-item`, `/implement-work-item` or `$implement-work-item`, `/unblock` or `$unblock`, `/review-work-item` or `$review-work-item`, `/learn` or `$learn`.
 New consumer specs: 60 lines max; Source: 120 lines; existing approved consumer specs retain the 120-line CLI compatibility guard. Preserve Issue-resident authority; local-docs uses `.project-forge/spec-<slug>.md`. Include `## Ticket Coverage`, `Permanent Docs Impact:`; full ticket unless explicit partial-slice consent. Stop for **Approve Spec**; genuine approval required; stay within scope. No automatic background chat.
 **LIGHT / STANDARD:** focused or structured self-review, scoped preparation, green CI. **ELEVATED:** explicit plan approval, fresh-context `/review-work-item`, meaningful pre-PR acceptance.
@@ -8772,8 +9320,8 @@ COPILOT_INSTRUCTIONS_V2 = """# Copilot Instructions
 Follow `AGENTS.md` and `WORKFLOW.md`.
 
 - Read the full authoritative Issue/brief and necessary callers/contracts/tests; before implementation or review read the matching approved spec. Skip `docs/project-forge/*.md` during ordinary feature work.
-- Run `python3 tools/project-forge-core/forge_cli.py preflight [<ID>]`; `branch <ID>` after approval.
-- Use Workflow v2 skills (`/design`, `/plan-work-item`, `/implement-work-item`, `/unblock`, `/review-work-item`, `/learn`).
+- Run `python3 tools/project-forge-core/forge_cli.py preflight [<ID>]` after analysis; `branch <ID>` after approval.
+- Default to the owning repository's `/analyze-work-item` for new work (lightweight when clear). Skip only genuinely trivial work, unchanged previously analyzed work or approved-spec resume; state why. Reassess material changes. Use Workflow v2 skills (`/design`, `/plan-work-item`, `/implement-work-item`, `/unblock`, `/review-work-item`, `/learn`).
 - New consumer specs: 60 lines max; Source: 120 lines; existing approved consumer specs retain the 120-line CLI compatibility guard. Preserve Issue-resident authority; local-docs uses `.project-forge/spec-<slug>.md`. Include `## Ticket Coverage` and `Permanent Docs Impact:`; full ticket unless explicit partial-slice consent. Require genuine approval and stay within scope.
 - Use `forge_cli.py ship` for scoped local commits and `forge_cli.py deliver` for separate PR and merge gates; use scoped `.github/instructions/*` files rather than global prose.
 - Never silently slice scope, switch models mid-session, merge, deploy, or run destructive Git actions without the human gate.
@@ -11501,28 +12049,19 @@ def build_parser() -> argparse.ArgumentParser:
     backlog_parser.add_argument("--json", action="store_true")
     backlog_parser.add_argument("--root", type=Path, default=Path.cwd())
 
-    deploy_parser = commands.add_parser("deploy")
-    deploy_parser.add_argument("environment")
-    deploy_parser.add_argument("--root", type=Path, default=Path.cwd())
-    deploy_parser.add_argument("--app-slug")
-    deploy_parser.add_argument("--local-environment")
-    deploy_mode = deploy_parser.add_mutually_exclusive_group(required=True)
-    for mode in ("status", "prepare", "apply"):
-        deploy_mode.add_argument(f"--{mode}", action="store_true")
-    deploy_parser.add_argument("--stop", action="store_true")
-    deploy_parser.add_argument("--no-build", action="store_true")
-    deploy_parser.add_argument("--image")
-    deploy_parser.add_argument("--expected-state")
-    deploy_parser.add_argument("--remote-plan", type=Path)
-    deploy_parser.add_argument("--publication-run-id", type=int)
-    deploy_parser.add_argument("--successor-review", type=Path)
-    window = deploy_parser.add_mutually_exclusive_group()
-    window.add_argument("--backup-window")
-    window.add_argument("--no-backup-window", action="store_true")
-    deploy_parser.add_argument("--without-backup", action="store_true")
-    deploy_parser.add_argument("--public-freeze", default="")
-    deploy_parser.add_argument("--json", action="store_true")
+    publish_parser = commands.add_parser("publish")
+    publish_parser.add_argument("action", choices=("status", "publish-preview", "publish-apply", "receipt",
+                                                "reconcile", "failed-run", "clear-failed",
+                                                "environment-status", "deploy-preview", "deploy-apply"))
+    publish_parser.add_argument("--root", type=Path, default=Path.cwd())
+    publish_parser.add_argument("--run-id", type=int)
+    publish_parser.add_argument("--environment", choices=("local", "staging", "production"))
+    publish_parser.add_argument("--expected-preview")
+    publish_parser.add_argument("--confirmation-stdin", action="store_true")
+    publish_parser.add_argument("--stream", action="store_true")
+    publish_parser.add_argument("--json", action="store_true")
 
+    add_routing_advice_parser(commands)
     setup_parser = commands.add_parser("setup")
     setup_mode = setup_parser.add_mutually_exclusive_group()
     setup_mode.add_argument("--check", action="store_true")
@@ -11533,10 +12072,11 @@ def build_parser() -> argparse.ArgumentParser:
     usage_parser = commands.add_parser("usage")
     usage_parser.add_argument("--days", type=int)
     attribution_mode = usage_parser.add_mutually_exclusive_group()
-    attribution_mode.add_argument("--attribution", choices=("enable", "disable", "status"))
+    attribution_mode.add_argument("--attribution", choices=("enable", "disable", "status", "retention-status", "retention-upgrade"))
     attribution_mode.add_argument("--attribution-report", action="store_true")
     attribution_mode.add_argument("--attribution-setup-status", action="store_true", help=argparse.SUPPRESS)
     attribution_mode.add_argument("--attribution-setup-enable", metavar="REPOSITORY", help=argparse.SUPPRESS)
+    attribution_mode.add_argument("--cockpit-report", metavar="JSON", help="Versioned local cockpit query; requires --json")
     usage_parser.add_argument("--issue", type=int)
     usage_parser.add_argument("--workstation", action="store_true")
     usage_parser.add_argument("--all-workspaces", action="store_true")
@@ -11634,7 +12174,10 @@ def build_parser() -> argparse.ArgumentParser:
     workflow_mode.add_argument("--apply", action="store_true")
     workflow_parser.add_argument("--version")
     workflow_parser.add_argument("--expected-integrity")
-    workflow_parser.add_argument("--json", action="store_true")
+    workflow_parser.add_argument("--expected-preview")
+    workflow_output = workflow_parser.add_mutually_exclusive_group()
+    workflow_output.add_argument("--json", action="store_true")
+    workflow_output.add_argument("--stream", action="store_true")
     workflow_parser.add_argument("--root", type=Path, default=Path.cwd())
 
     migrate_parser = commands.add_parser("migrate-consumer")
@@ -11657,258 +12200,6 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def local_rollout_declaration(root: Path) -> dict:
-    path = root / "LOCAL_ROLLOUT.json"
-    if not path.is_file() or path.is_symlink() or not git(root, "ls-files", "--", path.name):
-        fail("No tracked LOCAL_ROLLOUT.json declares this Project's dedicated enrollment and build.")
-    value = json.loads(path.read_text(encoding="utf-8"))
-    if (not isinstance(value, dict) or set(value) != {"appSlug", "environment", "build"}
-            or any(not isinstance(value[key], str) or not re.fullmatch(r"[a-z0-9][a-z0-9-]*", value[key])
-                   for key in ("appSlug", "environment"))
-            or not isinstance(value["build"], dict)
-            or set(value["build"]) not in ({"context", "dockerfile"}, {"context", "dockerfile", "prepareScript"})
-            or any(not isinstance(item, str) or not item for item in value["build"].values())):
-        fail("Invalid dedicated local rollout declaration.")
-    return value
-
-
-def _local_rollout_staging_prefix(root: Path, app_slug: str, environment: str) -> str:
-    scope = hashlib.sha256(f"{root}\0{app_slug}\0{environment}".encode()).hexdigest()
-    return f"pf-rollout/{scope}:"
-
-
-def build_local_rollout_image(root: Path, commit: str, build: dict, *, staging_tag: str) -> str:
-    import tarfile
-
-    with external_temp_dir(root) as directory:
-        temp = Path(directory)
-        snapshot = temp / "source"
-        snapshot.mkdir()
-        archive = temp / "source.tar"
-        run(["git", "archive", "--format=tar", "--output", str(archive), commit], root, timeout=120)
-        with tarfile.open(archive, "r:") as source:
-            source.extractall(snapshot, filter="data")
-        prepare = build.get("prepareScript")
-        if prepare:
-            script = snapshot / safe_relative(prepare)
-            if script.resolve() != script or not script.is_file():
-                fail("The declared preparation script is not a regular file in the exact commit snapshot.")
-            run([sys.executable, "-B", str(script)], snapshot, timeout=1200)
-        context = snapshot if build["context"] == "." else snapshot / safe_relative(build["context"])
-        dockerfile = snapshot / safe_relative(build["dockerfile"])
-        if (context.resolve() != context or not context.is_dir()
-                or dockerfile.resolve() != dockerfile or not dockerfile.is_file()
-                or not dockerfile.is_relative_to(context)):
-            fail("The declared Dockerfile and context must be contained in the prepared commit snapshot.")
-        if any(os.environ.get(key) for key in ("DOCKER_HOST", "DOCKER_CONTEXT", "BUILDX_BUILDER")):
-            fail("The dedicated rollout build requires the default local Docker engine.")
-        iid = temp / "image-id"
-        run(["docker", "--context", "default", "build", "--iidfile", str(iid), "--tag", staging_tag,
-             "-f", str(dockerfile), str(context)], snapshot, timeout=1200)
-        if not iid.is_file() or iid.is_symlink():
-            fail("The declared build did not return an immutable image ID.")
-        image = iid.read_text(encoding="ascii").strip()
-        if not re.fullmatch(r"sha256:[0-9a-f]{64}", image):
-            fail("The declared build returned a malformed image ID.")
-        if run(["docker", "--context", "default", "image", "inspect", "--format", "{{.Id}}", staging_tag],
-               snapshot).stdout.strip() != image:
-            fail("The exact built image is not available on the default local Docker engine.")
-        return image
-
-
-def deploy_local(root: Path, args: argparse.Namespace) -> int:
-    if args.environment != "local":
-        fail("Remote deployment is not supported by this workflow; no local fallback was attempted.")
-    if git(root, "rev-parse", "--show-toplevel") != str(root):
-        fail("Run deployment from the exact Project root.")
-    helper = root / "tools/project-forge-deployment/project-forge-deploy.py"
-    if not helper.is_file() or helper.resolve() != helper:
-        fail("The installed Deployment Kit is unavailable; update the Project before retrying.")
-    base = [sys.executable, "-B", str(helper), "local", "https"]
-    declaration = local_rollout_declaration(root) if not args.app_slug else None
-    app_slug = args.app_slug or declaration["appSlug"]
-    environment = args.local_environment or (declaration["environment"] if declaration else "development")
-    scope = ["--owner-repo", github_repository(root), "--app-slug", app_slug,
-             "--environment", environment, "--json"]
-
-    def invoke(action: str, *extra: str) -> tuple[dict, int]:
-        result = run([*base, action, *scope, *extra], root, timeout=1800, check=False)
-        if result.returncode and "invalid choice" in result.stderr and "rollout-" in result.stderr:
-            fail("The installed Deployment Kit does not support dedicated local rollout; update the Project before retrying.")
-        try:
-            response = json.loads(result.stdout)
-        except ValueError:
-            fail(result.stderr.strip()[-1000:] or "The installed Deployment Kit did not return rollout evidence.")
-        if not isinstance(response, dict) or (result.returncode and not response.get("failedStep")):
-            fail("The installed Deployment Kit refused the dedicated local rollout.")
-        return response, result.returncode
-
-    def emit(result: dict) -> None:
-        print(json.dumps(result, indent=None if args.json else 2, sort_keys=True))
-
-    if args.status:
-        commit = git(root, "rev-parse", "HEAD")
-        dirty = bool(git(root, "status", "--porcelain"))
-        evidence, _ = invoke("rollout-status")
-        blockers = list(evidence.get("blockers") or [])
-        if dirty and "dirty-working-tree" not in blockers:
-            blockers.append("dirty-working-tree")
-        evidence.update(
-            sourceCommit=commit,
-            workingTreeClean=not dirty,
-            unbuiltImage=None,
-            blockers=blockers,
-        )
-        emit(evidence)
-        return 0
-    extra: list[str] = []
-    prefix = "rollout-stop" if args.stop else "rollout"
-    if not args.stop:
-        if git(root, "status", "--porcelain"):
-            fail("Deploy requires a clean Project checkout to identify the exact source commit.")
-        commit = git(root, "rev-parse", "HEAD")
-        if args.no_build:
-            if args.image:
-                if not re.fullmatch(r"sha256:[0-9a-f]{64}", args.image):
-                    fail("--no-build requires an exact previously built --image ID.")
-                image = args.image
-            else:
-                recorded = invoke("rollout-status")[0].get("appImage")
-                if not isinstance(recorded, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", recorded):
-                    fail("--no-build requires an exact supplied --image or recorded enrolled image ID.")
-                image = recorded
-        else:
-            if args.expected_state or args.image:
-                fail("Applying an already prepared subject requires --no-build and its exact image.")
-            declaration = declaration or local_rollout_declaration(root)
-            if declaration["appSlug"] != app_slug or declaration["environment"] != environment:
-                fail("The selected enrollment does not match the declared build scope.")
-            committed = json.loads(git(root, "show", f"{commit}:LOCAL_ROLLOUT.json"))
-            if committed != declaration:
-                fail("The rollout declaration changed; retry from a clean commit.")
-            print("Preparing one declared local build and temporary read-only jobs; no runtime or data changes.",
-                  file=sys.stderr, flush=True)
-            staging_tag = _local_rollout_staging_prefix(root, app_slug, environment) + uuid.uuid4().hex
-            image = build_local_rollout_image(root, commit, declaration["build"], staging_tag=staging_tag)
-        extra = ["--image", image, "--source-commit", commit]
-    expected = args.expected_state
-    if args.prepare or expected is None:
-        evidence, _ = invoke(prefix + "-prepare", *extra)
-        if args.prepare:
-            emit(evidence)
-            return 0
-        if not sys.stdin.isatty():
-            fail("Noninteractive apply requires the expected state of a confirmed rollout.")
-        print(json.dumps(evidence, indent=2, sort_keys=True), file=sys.stderr)
-        if input("Type APPLY to confirm these exact effects: ").strip() != "APPLY":
-            fail("Local rollout was not authorized.")
-        expected = evidence.get("expectedState")
-    if not isinstance(expected, str) or not re.fullmatch(r"[0-9a-f]{64}", expected):
-        fail("Local rollout requires an exact confirmation digest.")
-    if not args.stop and (git(root, "rev-parse", "HEAD") != extra[-1] or git(root, "status", "--porcelain")):
-        fail("The Project source changed before apply; prepare and confirm again.")
-    result, code = invoke(prefix + "-apply", *extra, "--expected-state", expected)
-    if (not args.stop and code == 0 and result.get("activeImageTag") == f"pf-enrolled/{app_slug}:{environment}"
-            and not any(os.environ.get(key) for key in ("DOCKER_HOST", "DOCKER_CONTEXT"))):
-        docker = ["docker", "--context", "default", "image"]
-        inspect = ["inspect", "--format", "{{.Id}}"]
-        staged = json.loads(run([*docker, "inspect", "--format", "{{json .RepoTags}}", image], root).stdout)
-        if not isinstance(staged, list) or any(not isinstance(tag, str) for tag in staged):
-            fail("Docker did not return exact image tag evidence; staging references were preserved.")
-        match = re.compile(re.escape(_local_rollout_staging_prefix(root, app_slug, environment)) + r"[0-9a-f]{32}")
-        for tag in staged:
-            if match.fullmatch(tag):
-                if (run([*docker, *inspect, result["activeImageTag"]], root).stdout.strip() != image
-                        or run([*docker, *inspect, tag], root).stdout.strip() != image):
-                    fail("Rollout image references changed; refusing to remove staging tags.")
-                run([*docker, "rm", tag], root)
-    emit(result)
-    return code
-
-
-def deploy_remote(root: Path, args: argparse.Namespace) -> int:
-    if args.environment == "local" or args.stop or args.no_build or args.image or args.app_slug or args.local_environment:
-        fail("Protected remote deployment does not accept local build or stop options.")
-    if git(root, "rev-parse", "--show-toplevel") != str(root):
-        fail("Run deployment from the exact Project root.")
-    helper = root / "tools/project-forge-deployment/project-forge-deploy.py"
-    if not helper.is_file() or helper.resolve() != helper:
-        fail("The installed Deployment Kit is unavailable; update the Project before retrying.")
-    repository = github_repository(root)
-    production = args.environment == "production"
-    if args.environment != "production" and re.search(r"(?:^|-)(?:prod|production)(?:-|$)", args.environment):
-        fail("Production remote deployment requires the exact production environment.")
-    base = [sys.executable, "-B", str(helper), "remote-auth"]
-    flags = ["--plan", str(args.remote_plan.expanduser().absolute()), "--owner-repo", repository,
-             "--environment", args.environment]
-    if production:
-        flags.append("--production")
-
-    def invoke(action: str, extra: list[str]) -> dict:
-        result = run([*base, action, *flags, *extra], root, timeout=900, check=False)
-        if result.returncode:
-            fail(result.stderr.strip()[-1000:] or "The installed Deployment Kit refused the remote rollout.")
-        try:
-            response = json.loads(result.stdout)
-        except ValueError:
-            fail("The installed Deployment Kit did not return protected remote rollout evidence.")
-        if not isinstance(response, dict):
-            fail("The installed Deployment Kit returned malformed remote rollout evidence.")
-        return response
-
-    def emit(response: dict) -> int:
-        print(json.dumps(response, sort_keys=True, indent=None if args.json else 2))
-        return 0
-
-    if args.status:
-        if any((args.publication_run_id, args.successor_review, args.expected_state, args.backup_window,
-                args.no_backup_window, args.without_backup, args.public_freeze)):
-            fail("Remote deployment status does not accept successor or rollout settings.")
-        return emit(invoke("rollout-status", []))
-    if (not isinstance(args.publication_run_id, int) or args.publication_run_id <= 0
-            or production != (args.successor_review is not None)):
-        fail("Specify an exact publication run and, for Production, its accepted successor recovery review.")
-    if bool(args.backup_window) == args.no_backup_window:
-        fail("Select --backup-window or explicitly declare --no-backup-window.")
-    if args.prepare and args.expected_state:
-        fail("Only apply accepts --expected-state.")
-    if git(root, "status", "--porcelain"):
-        fail("Remote deploy requires a clean Project checkout to identify the exact source commit.")
-    commit = git(root, "rev-parse", "HEAD")
-    extra = ["--publication-run-id", str(args.publication_run_id), "--source-commit", commit]
-    if args.successor_review:
-        extra.extend(("--successor-review", str(args.successor_review.expanduser().absolute())))
-    extra.extend(("--backup-window", args.backup_window) if args.backup_window else ("--no-backup-window",))
-    if args.without_backup:
-        extra.append("--without-backup")
-    if args.public_freeze:
-        extra.extend(("--freeze", args.public_freeze))
-    plan = invoke("rollout-prepare", extra)
-    expected = plan.get("expectedState")
-    intent = plan.get("rolloutIntent")
-    if (not isinstance(expected, str) or not re.fullmatch(r"[0-9a-f]{64}", expected)
-            or not isinstance(intent, dict) or type(intent.get("restorePublic")) is not bool
-            or plan.get("production") is not production or plan.get("sourceCommit") != commit):
-        fail("The installed Deployment Kit did not return the exact remote rollout review subject.")
-    if args.prepare:
-        return emit(plan)
-    if args.expected_state is not None and args.expected_state != expected:
-        fail("Remote rollout subject changed; prepare and review the new plan.")
-    if not sys.stdin.isatty():
-        fail("Remote rollout apply requires one interactive confirmation of the exact reviewed plan.")
-    write = "[PRODUCTION WRITE]" if production else "[APP DEPLOY WRITE]"
-    app = "[PRODUCTION APP DEPLOY]" if production else "[APP DEPLOY WRITE]"
-    route = "[PUBLIC INGRESS ROUTE WRITE]" if intent["restorePublic"] else ""
-    phrase = " ".join(dict.fromkeys(token for token in (write, app, route) if token))
-    print(json.dumps(plan, sort_keys=True, indent=2), file=sys.stderr)
-    if input(f"Type {phrase} to confirm this exact remote rollout: ").strip() != phrase:
-        fail("Remote rollout was not authorized.")
-    if git(root, "rev-parse", "HEAD") != commit or git(root, "status", "--porcelain"):
-        fail("The reviewed Project checkout changed before remote rollout apply.")
-    return emit(invoke("rollout", [*extra, "--expected-state", expected, "--write-authorize", write,
-                                   "--authorize", app, "--route-authorize", route]))
-
-
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -11925,13 +12216,29 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 print(format_backlog_report(result))
             return 0
-        if args.command == "deploy":
-            if args.remote_plan is not None:
-                return deploy_remote(root, args)
-            if any((args.publication_run_id, args.successor_review, args.backup_window, args.no_backup_window,
-                    args.without_backup, args.public_freeze)):
-                fail("Protected remote deploy options require --remote-plan.")
-            return deploy_local(root, args)
+        if args.command == "publish":
+            if (root / "config/platform-development.json").exists():
+                fail("Source is not a consumer publication workspace")
+            if Path(git(root, "rev-parse", "--show-toplevel")).resolve() != root:
+                fail("Select the exact Project root")
+            helper = root / "tools/project-forge-deployment/project-forge-deploy.py"
+            if not helper.is_file() or helper.resolve() != helper:
+                fail("Installed Deployment helper unavailable; use existing Project Forge update guidance")
+            command = [sys.executable, "-B", str(helper), "publish", args.action, "--root", str(root)]
+            for flag, value in (("--run-id", args.run_id), ("--environment", args.environment),
+                                ("--expected-preview", args.expected_preview)):
+                if value is not None:
+                    command.extend((flag, str(value)))
+            for flag, value in (("--stream", args.stream), ("--json", args.json),
+                                ("--confirmation-stdin", args.confirmation_stdin)):
+                if value:
+                    command.append(flag)
+            # STDIN is either the native human input or internal VS Code confirmation;
+            # streams are not buffered or reinterpreted by Core.
+            return subprocess.run(command, cwd=root, check=False).returncode
+        if args.command == "routing-advice":
+            print(json.dumps(routing_advice(root, args.request), sort_keys=True))
+            return 0
         if args.command == "setup":
             result = setup(root, apply=args.apply)
             if args.json:
@@ -12079,13 +12386,34 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(result, indent=2, sort_keys=True))
             return 0
         if args.command == "update-workflow":
-            if args.expected_integrity is not None and not args.apply:
-                fail("--expected-integrity requires --apply")
+            if (args.expected_integrity is not None or args.expected_preview is not None) and not args.apply:
+                fail("Expected update identity requires --apply")
+            if args.expected_preview is not None and (not args.version or not args.expected_integrity
+                    or not SHA256_RE.fullmatch(args.expected_preview)):
+                fail("Exact update preview requires version, integrity and preview digest")
+            if args.stream and args.apply and args.expected_preview is None:
+                fail("Streamed apply requires an exact confirmed preview digest")
+            def stage_event(stage, state):
+                # Loss of a presentation stream must not abort native writes.
+                try:
+                    print(json.dumps({"schemaVersion": 1, "event": "stage", "stage": stage, "state": state}),
+                          flush=True)
+                except BrokenPipeError:
+                    pass
+            options = {}
+            if args.expected_preview is not None:
+                options["expected_preview"] = args.expected_preview
+            if args.stream:
+                options["progress"] = stage_event
             result = update_workflow(
                 root, apply=args.apply, version=args.version,
-                expected_integrity=args.expected_integrity,
+                expected_integrity=args.expected_integrity, **options,
             )
-            print(json.dumps(result, indent=2 if args.json else None, sort_keys=True))
+            if args.stream:
+                print(json.dumps({"schemaVersion": 1, "event": "result", "report": result},
+                                 sort_keys=True), flush=True)
+            else:
+                print(json.dumps(result, indent=2 if args.json else None, sort_keys=True))
             return 2 if result["status"] == "FAILED" else 0
         if args.command == "sync-issues":
             if args.overwrite and not args.apply:

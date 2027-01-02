@@ -6,8 +6,9 @@ applyTo: "**"
 <!-- project-forge:workflow-rules:start -->
 Constitution #1/#2/#6: one-owner home default; smallest conventional solution; no OS/process/lock ceremony for disposable/localhost DX without concrete risk.
 
-Read full authoritative Issue/brief and necessary callers/contracts/tests; implementation/review: read matching approved spec. Repository commands: `forge_cli.py preflight [<ID>]`; `branch <ID>` after approval.
+Read full authoritative Issue/brief and necessary callers/contracts/tests; implementation/review: read matching approved spec. Run `forge_cli.py preflight [<ID>]` after analysis; `branch <ID>` after approval.
 Ordinary features skip `docs/project-forge/*.md`; isolate test data; preserve `CORE_BASELINE.json` and `PROJECT_FORGE_BASELINE.json`.
+New work: load `/analyze-work-item` or `$analyze-work-item` first (lightweight when clear); skip only for typo-level edits, unchanged already-analyzed work, or approved-spec resume; state why. New behavior or files are not trivial. Before resuming a spec, diff its scoped paths from its base. Reassess material changes.
 Use `/design` or `$design`, `/plan-work-item` or `$plan-work-item`, `/implement-work-item` or `$implement-work-item`, `/unblock` or `$unblock`, `/review-work-item` or `$review-work-item`, `/learn` or `$learn`.
 New consumer specs: 60 lines max; Source: 120 lines; existing approved consumer specs retain the 120-line CLI compatibility guard. Preserve Issue-resident authority; local-docs uses `.project-forge/spec-<slug>.md`. Include `## Ticket Coverage`, `Permanent Docs Impact:`; full ticket unless explicit partial-slice consent. Stop for **Approve Spec**; genuine approval required; stay within scope. No automatic background chat.
 **LIGHT / STANDARD:** focused or structured self-review, scoped preparation, green CI. **ELEVATED:** explicit plan approval, fresh-context `/review-work-item`, meaningful pre-PR acceptance.

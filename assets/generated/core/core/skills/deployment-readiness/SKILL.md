@@ -15,3 +15,5 @@ Resolve one exact environment, purpose, placement, isolation, exposure, and bind
 - Deferred: report `DEPLOYMENT INTENTIONALLY DEFERRED`.
 
 Separate target prerequisites from application artifact, persistence, route, and post-deploy proof. Report `ENVIRONMENT READY TO DEPLOY` only when applicable prerequisites are verified. After deployment, retain `POST-DEPLOY VALIDATION PENDING` until live validation is observed. No readiness result authorizes a write or Production.
+
+For app-owned Compose, verify the Project's `deploy/home/compose.yaml` and environment configuration, the exact private release receipt, persistent data/key mounts, port and subnet availability, and a retained compatible rollback image. Refuse retired deployment targets without silently converting them.

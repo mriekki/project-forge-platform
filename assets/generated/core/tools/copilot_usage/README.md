@@ -372,8 +372,8 @@ native Copilot database. Usage rows are deduplicated by locally keyed identities
 only for exact opted-in roots; native repository conflicts are withheld.
 Reconciliation advances in bounded pages and cyclically rechecks older pages
 within the active enrollment window. Repeat on-demand reports when pending.
-There is no background collector and no backfill before opt-in. Retention is
-180 days, capped at 1,000,000 usage-event records; expired evidence is pruned
+There is no background collector and no backfill before opt-in. Version-1 retention is
+180 days (24 calendar months after explicit version-2 activation), capped at 1,000,000 usage-event records; expired evidence is pruned
 during successful reconciliation. Large histories can take several seconds to
 report. If capacity or a reconciliation budget is reached, unexpired evidence
 is preserved and the report is incomplete. If the retained summary itself
@@ -390,3 +390,86 @@ combine already persisted data from enrolled roots; only the invoking root is
 refreshed, and other roots may be stale. Disabled workspaces retain private
 history within retention but are excluded while disabled. No GitHub, network,
 or AI calls are used. Actual GitHub Issue open/closed status is not inferred.
+
+## Usage & Cost Cockpit reporting contract (Stage 2)
+
+The existing Source or consumer `usage` command accepts a bounded versioned
+JSON argument with `--cockpit-report` and requires `--json`. For example, append
+these switches to the appropriate local CLI prefix documented above:
+
+```bash
+usage --cockpit-report '{"version":1,"period":"30d","group":"model","trendByModel":true}' --json
+usage --cockpit-report '{"version":1,"scope":"portfolio","group":"repository"}' --json
+usage --cockpit-report '{"version":1,"action":"refresh","period":"7d"}' --json
+```
+
+The first two are read-only and do not open the native provider database.
+The explicit refresh invokes existing bounded reconciliation for the invoking
+workspace only. Other enrolled roots can remain stale; no workspace is
+automatically enrolled or refreshed. Scope defaults to the invoking trusted,
+opted-in repository (including enrolled worktrees), and portfolio must be
+explicit. An optional canonical lowercase `repository` in portfolio selects
+one already-enrolled project; an Issue filter always requires one repository.
+
+Request version 1 accepts `period` (today, 7d, 30d, 90d, 180d, 12m, 24m,
+custom), `start` and `end` (inclusive ISO calendar dates for custom, within
+24 calendar months), optional `model`, `phase` (null selects unknown phase),
+`issue` (positive integer), and `session` (existing pseudonymous report alias).
+`group` is repository, issue, model, phase or session; `page` defaults to 1 and
+`pageSize` to 50 (maximum 100). `trendByModel` is an optional boolean.
+Unknown or duplicate fields, invalid types, out-of-scope selectors and mixed
+legacy switches are refused. No user-defined SQL, paths or raw session IDs.
+
+Response schemaVersion 1 includes current and prior UTC window boundaries
+(and local offsets), totals, per-field known/missing counters, scope coverage,
+workspace freshness/enrollment, page rows and hasMore, daily/weekly/monthly
+observed trend buckets, optional model series (up to 12 ranked known models,
+explicit unknown model and clearly marked remaining-models series), and an
+Issue's separate retained cumulative totals (ignoring date/model/phase/session
+filters). The current partial day's comparison ends at the equivalent prior
+local time; retention/enrollment limitations and missing cost evidence qualify
+comparability. A prior comparison also requires every enrolled root to have been
+refreshed through the selected window (within the last hour for a window ending
+now), and is withheld when the equivalent prior local time is skipped or repeated
+by a daylight-saving change. No observations are not proof of zero usage. Distinct session
+counts cannot be summed across overlapping groups or buckets. Trend buckets
+with no observed events are omitted. Requested 12/24-month windows disclose
+clipping to the actual 180-day retention; this slice does not change storage.
+An unavailable or timed-out report never returns partial numeric results as
+if complete. All results are bounded by the current event capacity and the
+existing 15-second query budget; narrower periods can be used for large
+histories. No external/network or AI calls.
+
+Stage 4 analytics reuse the existing version-1 report groups (issue, repository,
+model, phase, session) and per-counter coverage. Session pages and session
+filters fail closed on ambiguous display aliases anywhere in the authorized
+retained scope, including outside the selected page/period. The existing
+session-key index is used for bounded prefix checks; no schema or retention
+change. Full keys never leave SQLite.
+
+### Stage 5: explicitly activated longer retention
+
+Version 1 remains the default (180 days); the upgraded version 2 uses 24
+host-local calendar months including the current partial day. Both retain
+the existing 1,000,000-event and association caps and bounded operations.
+The upgrade does not backfill expired history: the prior eligibility cutoff
+is an enduring transition floor until the new calendar cutoff passes it.
+Legacy Issue and cockpit reports expose the versioned policy and earliest
+eligible history; missing history is not zero spend.
+
+Native acceptance only: use `usage --attribution retention-status --json` from
+an enrolled workspace to inspect aggregate counts, date extent, recent peak
+daily observations, allocated bytes and free disk, without modifying the
+database. Assess actual capacity and verify that every local client and hook
+supports v2. Stop older VS Code windows, hooks and CLI processes (including
+in-flight operations). Only after explicit owner approval, invoke
+`usage --attribution retention-upgrade --json` from the native workspace.
+The transaction makes an exclusive owner-private
+`attribution.sqlite3.pre-retention-v2` recovery copy, verifies it, and fences
+old readers with SQLite user_version 2. The recovery copy is sensitive local
+data: never commit, sync or upload it. A busy store, existing backup, invalid
+schema or failed verification refuses activation. If activation fails after
+backup verification, preserve the copy and obtain native recovery guidance;
+never overwrite it. No automatic downgrade or restore; preserve new
+observations if recovery is needed. No activation through Setup, refresh,
+upgrade/install or reports.

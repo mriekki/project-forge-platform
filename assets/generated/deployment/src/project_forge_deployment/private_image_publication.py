@@ -75,11 +75,13 @@ def check_private_package(expected, package):
     return package["id"]
 
 
-def check_prepublication(expected, *, repository, branch, checkout, ci, dispatch, package, image):
+def check_prepublication(expected, *, repository, branch, checkout, ci, dispatch, package, image,
+                         initial_lookup=None):
     """Compare acquired records. Reacquire source and package just before push.
 
-    Only already-existing private packages are supported. A 404/absent
-    package does not prove that first publication will be private.
+    Existing private packages are the default. First publication requires the
+    authenticated 404 for the exact private Project package path; visibility
+    must still be verified after push.
     """
     expected = record(expected)
     canonical = scope(expected.get("ownerRepo"), expected.get("packageName"),
@@ -111,7 +113,19 @@ def check_prepublication(expected, *, repository, branch, checkout, ci, dispatch
             and dispatch.get("requestedCommit") == commit
             and all(positive_int(dispatch.get(key)) for key in ("runId", "attempt", "buildNumber")),
             "Exact manually dispatched release context required.")
-    package_id = check_private_package(expected, package)
+    if initial_lookup is None:
+        package_id = check_private_package(expected, package)
+    else:
+        owner = record(repository.get("owner"))
+        owner_name = owner_repo.split("/")[0]
+        kind = {"User": "users", "Organization": "orgs"}.get(owner.get("type"))
+        endpoint = f"{kind}/{owner_name}/packages/container/{expected['packageName']}"
+        require(package is None and repository.get("private") is True
+                and repository.get("visibility") == "private" and kind is not None
+                and owner.get("login") == owner_name and initial_lookup == {
+                    "status": 404, "endpoint": endpoint, "registry": expected["registry"],
+                }, "First publication requires an exact package 404 for the verified private Project.")
+        package_id = None
     image_id = image.get("builtImageId")
     require(matches(DIGEST, image_id) and image.get("inspectedImageId") == image_id,
             "Inspected image must match the exact built image ID.")
@@ -138,6 +152,7 @@ def check_prepublication(expected, *, repository, branch, checkout, ci, dispatch
     return {**expected, "defaultBranch": default, "projectCiRunId": ci["id"],
             "releaseWorkflowRunId": dispatch["runId"], "releaseAttempt": dispatch["attempt"],
             "buildNumber": dispatch["buildNumber"], "packageId": package_id,
+            **({"initialPackageAbsence": True} if initial_lookup is not None else {}),
             "localImageId": image_id, "tag": tag,
             "evidenceAuthority": "caller-supplied-unverified", "comparisonOnly": True,
             "publicationAuthorized": False, "authorizesMutation": False}
@@ -207,7 +222,9 @@ def check_published_records(expected, *, prepublication, refreshed, package,
             and prepublication.get("authorizesMutation") is False,
             "Prepublication records changed or have conflicting authority.")
     require(all(positive_int(prepublication.get(key)) for key in
-                ("packageId", "projectCiRunId", "releaseWorkflowRunId", "releaseAttempt", "buildNumber"))
+                ("projectCiRunId", "releaseWorkflowRunId", "releaseAttempt", "buildNumber"))
+            and (prepublication.get("initialPackageAbsence") is True and prepublication.get("packageId") is None
+                 or "initialPackageAbsence" not in prepublication and positive_int(prepublication.get("packageId")))
             and matches(DIGEST, prepublication.get("localImageId")),
             "Invalid prepublication identity fields.")
     expected_tag = (expected["registry"] + ":sha-" + expected["commit"] + "-run-"
@@ -215,7 +232,8 @@ def check_published_records(expected, *, prepublication, refreshed, package,
                     + str(prepublication["releaseAttempt"]))
     require(prepublication.get("tag") == expected_tag and len(expected_tag.rsplit(":", 1)[1]) <= 128,
             "Invalid prepublication release tag.")
-    require(check_private_package(expected, package) == prepublication.get("packageId"),
+    package_id = check_private_package(expected, package)
+    require(prepublication.get("initialPackageAbsence") is True or package_id == prepublication.get("packageId"),
             "Registry package changed after attempted publication.")
     require(pushed_tag == prepublication.get("tag"), "Unexpected release tag.")
     require(matches(DIGEST, tag_digest) and tag_digest == manifest_digest,
@@ -229,7 +247,7 @@ def check_published_records(expected, *, prepublication, refreshed, package,
             "releaseAttempt": prepublication["releaseAttempt"],
             "releaseVersion": expected["releaseVersion"], "platform": expected["platform"],
             "localImageId": config_digest, "image": expected["registry"] + "@" + manifest_digest,
-            "tag": pushed_tag, "packageId": prepublication["packageId"],
+            "tag": pushed_tag, "packageId": package_id,
             "reportedVisibility": "private", "comparison": "reported-record-match",
             "evidenceAuthority": "caller-supplied-unverified", "comparisonOnly": True,
             "publicationAuthorized": False, "publicationVerified": False,

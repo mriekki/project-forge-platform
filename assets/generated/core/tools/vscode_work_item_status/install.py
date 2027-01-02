@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import shutil
@@ -13,6 +14,47 @@ from typing import Any
 HERE = Path(__file__).resolve().parent
 SOURCE = HERE / "extension"
 MANIFEST = SOURCE / "package.json"
+
+COCKPIT_VENDOR = (
+    "echarts.min.js", "tabulator.min.js", "tabulator.min.css",
+    "LICENSE-echarts.txt", "NOTICE-echarts.txt", "LICENSE-tabulator.txt",
+)
+EXPECTED_FILES = (
+    "package.json", "extension.js", "console.js", "operational_cockpit.cjs", "update_cockpit.cjs",
+    "publish_cockpit.cjs", "console.svg", "README.md",
+    "cockpit/host.cjs", "cockpit/analyst-sdk.cjs", "cockpit/recovery-sdk.cjs", "cockpit/contract.cjs", "cockpit/index.html",
+    "cockpit/cockpit.js", "cockpit/cockpit.css", "cockpit/asset-manifest.json",
+    "cockpit/analytics.js", "cockpit/metadata.cjs",
+    *(f"cockpit/vendor/{name}" for name in COCKPIT_VENDOR),
+)
+
+
+def regular_file(root: Path, name: str) -> bool:
+    target = root / name
+    try:
+        return (not root.is_symlink() and target.is_file()
+                and target.resolve() == root.resolve() / name
+                and not target.is_symlink())
+    except OSError:
+        return False
+
+
+def complete_files(root: Path) -> bool:
+    try:
+        if not all(regular_file(root, name) for name in EXPECTED_FILES):
+            return False
+        manifest = json.loads((root / "cockpit/asset-manifest.json").read_text(encoding="utf-8"))
+        files = manifest["files"]
+        if set(files) != set(COCKPIT_VENDOR):
+            return False
+        for name in COCKPIT_VENDOR:
+            data = (root / "cockpit/vendor" / name).read_bytes()
+            if files[name] != {"sha256": hashlib.sha256(data).hexdigest(), "bytes": len(data)}:
+                return False
+        return True
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return False
+
 
 
 def load_manifest() -> dict[str, Any]:
@@ -90,7 +132,6 @@ def status(root: Path) -> dict[str, Any]:
         parts = value.split(".")
         return tuple(map(int, parts)) if len(parts) == 3 and all(p.isdigit() for p in parts) else ()
 
-    expected = ("package.json", "extension.js", "console.js", "console.svg", "README.md")
     wanted = numeric_version(version)
     newer = []
     older = []
@@ -113,14 +154,14 @@ def status(root: Path) -> dict[str, Any]:
                 and (data.get("publisher"), data.get("name"), data.get("version"))
                 == ("project-forge", "project-forge-work-item-status", version)
                 and any(isinstance(c, dict) and c.get("command") == "projectForge.console.build" for c in commands)
-                and all((target / name).is_file() for name in expected)
+                and complete_files(target)
             )
         except (OSError, ValueError, TypeError, AttributeError):
             files_present = False
     else:
-        files_present = not target.is_symlink() and target.is_dir() and all(
-            (target / name).is_file() and (target / name).read_bytes() == (SOURCE / name).read_bytes()
-            for name in expected
+        files_present = complete_files(SOURCE) and complete_files(target) and all(
+            (target / name).read_bytes() == (SOURCE / name).read_bytes()
+            for name in EXPECTED_FILES
         )
     return {
         "extensionId": extension_id,
@@ -141,8 +182,6 @@ def install(root: Path) -> dict[str, Any]:
     root.mkdir(parents=True, exist_ok=True)
     target = extension_target(root)
 
-    if not SOURCE.is_dir():
-        raise RuntimeError(f"Missing Project Forge VS Code extension source: {SOURCE}")
 
     existing = status(root)
     if existing["status"] == "files-present":
@@ -150,9 +189,17 @@ def install(root: Path) -> dict[str, Any]:
     if existing.get("newerInstalled"):
         raise RuntimeError("Newer managed extension present but incomplete or unverified; preserve it and reconcile through normal setup/update.")
 
+    if not complete_files(SOURCE):
+        raise RuntimeError("Incomplete Project Forge VS Code extension source; preserve installed extension")
+
     with tempfile.TemporaryDirectory(prefix="project-forge-vscode-", dir=str(root)) as tmp:
         staged = Path(tmp) / target.name
-        shutil.copytree(SOURCE, staged)
+        for name in EXPECTED_FILES:
+            destination = staged / name
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(SOURCE / name, destination)
+        if not complete_files(staged):
+            raise RuntimeError("Incomplete staged Project Forge VS Code extension")
         if target.exists():
             shutil.rmtree(target)
         staged.rename(target)
